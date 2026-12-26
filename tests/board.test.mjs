@@ -1,0 +1,166 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { BoardQueue } from "../src/board/queue.ts";
+const flush = () => new Promise((r) => setTimeout(r, 0));
+function harness() {
+  const accounts = Array.from({ length: 6 }, (_, i) => ({
+    providerId: i === 5 ? "other" : "muse",
+    uuid: String(i),
+    alias: "A" + i,
+    authState: "authenticated",
+  }));
+  const data = { accounts, cueDirectChats: [], stateVersion: 1 };
+  const calls = [];
+  const update = (id, status) => {
+    data.cueDirectChats = data.cueDirectChats.filter(
+      (c) => c.accountUuid !== id,
+    );
+    data.cueDirectChats.push({
+      accountUuid: id,
+      providerId: "muse",
+      messages: [
+        { role: "user", content: "prompt" },
+        { role: "assistant", status },
+      ],
+    });
+    data.stateVersion++;
+  };
+  const q = new BoardQueue({
+    send: async (id, text) => {
+      calls.push([id, text]);
+      update(id, "sending");
+      return structuredClone(data);
+    },
+    read: async () => data,
+  });
+  q.update(data);
+  return { data, q, calls, update };
+}
+const tasks = {
+  0: "one",
+  1: "two",
+  2: "three",
+  3: "four",
+  4: "five",
+  5: "other",
+};
+test("five different assignments and no cross-provider dispatch", async () => {
+  const { q, calls } = harness();
+  q.enqueue(tasks);
+  q.enqueue(tasks);
+  await flush();
+  assert.deepEqual(calls, Object.entries(tasks).slice(0, 5));
+  assert.equal(q.rows().filter((r) => r.phase === "running").length, 5);
+});
+test("limit applies to live replies, not only IPC, and approvals occupy slots", async () => {
+  const { q, data, calls, update } = harness();
+  q.setLimit(2);
+  q.enqueue(tasks);
+  await flush();
+  assert.equal(calls.length, 2);
+  update("0", "waiting_approval");
+  q.update(data);
+  assert.equal(q.count, 3);
+  assert.equal(q.rows()[0].phase, "review");
+  update("0", "done");
+  q.update(data);
+  await flush();
+  assert.deepEqual(calls[2], ["2", "three"]);
+  assert.equal(q.count, 2);
+});
+test("pause, remove, skip logout and ignore empty prompts", async () => {
+  const { q, data, calls } = harness();
+  q.pause(true);
+  q.enqueue({ ...tasks, 4: "  " });
+  q.remove("1");
+  data.accounts[2].authState = "logged_out";
+  q.update(data);
+  q.pause(false);
+  await flush();
+  assert.deepEqual(calls, [
+    ["0", "one"],
+    ["3", "four"],
+  ]);
+});
+test("offline or deleted accounts never receive queued messages", () => {
+  const { q, data, calls } = harness();
+  q.pause(true);
+  q.enqueue(tasks);
+  data.accounts = [];
+  q.update(data);
+  q.pause(false);
+  assert.equal(q.count, 0);
+  assert.equal(calls.length, 0);
+});
+test("older snapshots cannot reopen busy slots", async () => {
+  const { q, data, calls } = harness();
+  const old = structuredClone(data);
+  q.setLimit(1);
+  q.enqueue(tasks);
+  await flush();
+  q.update(old);
+  await flush();
+  assert.equal(calls.length, 1);
+});
+test("send failure restores draft, does not retry and does not block next job", async () => {
+  const { data } = harness();
+  let attempts = 0;
+  const q = new BoardQueue({
+    send: async () => {
+      attempts++;
+      throw Error("connection failed");
+    },
+    read: async () => data,
+  });
+  const restored = [];
+  q.restore = (id, text) => restored.push([id, text]);
+  q.update(data);
+  q.setLimit(1);
+  q.enqueue({ 0: "one", 1: "two" });
+  await flush();
+  await q.refresh();
+  assert.equal(attempts, 2);
+  assert.equal(q.rows()[0].phase, "error");
+  assert.deepEqual(restored, [
+    ["0", "one"],
+    ["1", "two"],
+  ]);
+});
+test("failed refresh prevents unverified dispatch", async () => {
+  const { data } = harness();
+  let calls = 0;
+  const q = new BoardQueue({
+    send: async () => {
+      calls++;
+      return data;
+    },
+    read: async () => {
+      throw Error("offline");
+    },
+  });
+  q.update(data);
+  await q.refresh();
+  q.enqueue(tasks);
+  q.pause(false);
+  assert.equal(calls, 0);
+  assert.ok(q.warning);
+});
+test("a changed conversation returns the queued task without sending it", async () => {
+  const { q, data, calls } = harness();
+  const restored = [];
+  q.restore = (id, text) => restored.push([id, text]);
+  q.pause(true);
+  q.enqueue({ 0: "private" });
+  data.cueDirectChats.push({
+    providerId: "muse",
+    accountUuid: "0",
+    activeTopicId: "other",
+    messages: [],
+  });
+  q.update(data);
+  q.pause(false);
+  await flush();
+  assert.deepEqual(calls, []);
+  assert.deepEqual(restored, [["0", "private"]]);
+  assert.equal(q.rows()[0].phase, "error");
+});

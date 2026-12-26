@@ -1,0 +1,5 @@
+{
+  "default": "../../src/board/art/mark.png",
+  "bg_color": "#191e27",
+  "android_fg": "android-foreground.svg"
+}

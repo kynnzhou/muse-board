@@ -1,0 +1,233 @@
+import type {
+  AccountRecord,
+  CueDirectChatRecord,
+  GroupChatMessage,
+  ManagerSnapshot,
+} from "../types";
+
+export type BoardState = Pick<
+  ManagerSnapshot,
+  "accounts" | "cueDirectChats" | "stateVersion"
+> & Partial<Pick<ManagerSnapshot, "warmAccounts">>;
+export type Phase =
+  | "idle"
+  | "disconnected"
+  | "queued"
+  | "sending"
+  | "running"
+  | "review"
+  | "error"
+  | "done";
+export type Job = {
+  account: AccountRecord;
+  phase: Phase;
+  prompt: string;
+  message?: GroupChatMessage;
+  error?: string;
+};
+export type Context = [string, string, string];
+function contextOf(state: BoardState | undefined, id: string): Context {
+  const chat = state?.cueDirectChats?.find(
+    (c) => c.providerId === "muse" && c.accountUuid === id,
+  );
+  return [
+    chat?.activeTopicId ?? "",
+    chat?.threadUrl ?? "",
+    chat?.messages.at(-1)?.id ?? "",
+  ];
+}
+export interface Transport {
+  send(id: string, content: string, context: Context): Promise<BoardState>;
+  read(): Promise<BoardState>;
+}
+const pending = new Set(["sending", "streaming", "waiting_approval", "queued"]);
+export const busy = (phase: Phase) =>
+  ["running", "sending", "review", "queued"].includes(phase);
+
+function jobFor(account: AccountRecord, chat?: CueDirectChatRecord): Job {
+  const messages = chat?.messages ?? [];
+  const replies = messages.filter((m) => m.role === "assistant");
+  const message = replies.find((m) => pending.has(m.status)) ?? replies.at(-1);
+  const prompt = message
+    ? (messages
+        .slice(0, messages.indexOf(message))
+        .reverse()
+        .find((m) => m.role === "user")?.content ?? "")
+    : "";
+  let phase: Phase = "idle";
+  if (message?.status === "waiting_approval") phase = "review";
+  else if (message && pending.has(message.status)) phase = "running";
+  else if (account.authState !== "authenticated") phase = "disconnected";
+  else if (message?.status === "error" || message?.status === "needs_auth")
+    phase = "error";
+  else if (message?.status === "done") phase = "done";
+  return {
+    account,
+    message,
+    phase,
+    prompt,
+    error: message?.error ?? undefined,
+  };
+}
+
+// The queue stays in memory and is never replayed on restart.
+export class BoardQueue {
+  private state?: BoardState;
+  private waiting = new Map<string, { text: string; context: Context }>();
+  private sending = new Map<string, string>();
+  private errors = new Map<string, string>();
+  private paused = false;
+  private reading = false;
+  private limit = 5;
+  private transport: Transport;
+  changed: () => void = () => {};
+  warning = "";
+  constructor(transport: Transport) {
+    this.transport = transport;
+  }
+  hasOpenWebview(id: string) {
+    return this.state?.warmAccounts?.some(a => a.providerId === "muse" && a.uuid === id) ?? false;
+  }
+  get max() {
+    return this.limit;
+  }
+  get stopped() {
+    return this.paused;
+  }
+  get count() {
+    return this.waiting.size;
+  }
+  get active() {
+    return this.sending.size;
+  }
+  setLimit(n: number) {
+    if (Number.isInteger(n) && n >= 1 && n <= 10) this.limit = n;
+    this.advance();
+  }
+  pause(value: boolean) {
+    this.paused = value;
+    this.advance();
+  }
+  remove(id: string) {
+    this.waiting.delete(id);
+    this.advance();
+  }
+  update(state: BoardState) {
+    if ((state.stateVersion ?? 0) < (this.state?.stateVersion ?? 0)) return;
+    this.state = state;
+    const ids = new Set(
+      state.accounts.filter((a) => a.providerId === "muse").map((a) => a.uuid),
+    );
+    for (const id of this.waiting.keys())
+      if (!ids.has(id)) this.waiting.delete(id);
+    for (const id of this.errors.keys())
+      if (!ids.has(id)) this.errors.delete(id);
+    this.advance();
+  }
+  private base() {
+    const chats = new Map(
+      (this.state?.cueDirectChats ?? [])
+        .filter((c) => c.providerId === "muse")
+        .map((c) => [c.accountUuid, c]),
+    );
+    return (this.state?.accounts ?? [])
+      .filter((a) => a.providerId === "muse")
+      .map((a) => jobFor(a, chats.get(a.uuid)));
+  }
+  rows(): Job[] {
+    return this.base().map((row) => {
+      const id = row.account.uuid;
+      const prompt = this.sending.get(id) ?? this.waiting.get(id)?.text;
+      if (prompt)
+        return {
+          ...row,
+          prompt,
+          message: undefined,
+          error: undefined,
+          phase: this.sending.has(id) ? "sending" : "queued",
+        };
+      if (this.errors.has(id) && !busy(row.phase))
+        return { ...row, phase: "error", error: this.errors.get(id) };
+      return row;
+    });
+  }
+  contextKey(id: string) {
+    return JSON.stringify(contextOf(this.state, id));
+  }
+  enqueue(drafts: Record<string, string>) {
+    const accepted: string[] = [];
+    for (const row of this.rows()) {
+      const id = row.account.uuid;
+      const text = drafts[id]?.trim();
+      if (
+        !text ||
+        text.length > 60000 ||
+        busy(row.phase) ||
+        row.account.authState !== "authenticated"
+      )
+        continue;
+      this.errors.delete(id);
+      this.waiting.set(id, { text, context: contextOf(this.state, id) });
+      accepted.push(id);
+    }
+    this.advance();
+    return accepted;
+  }
+  async refresh() {
+    if (this.reading) return;
+    this.reading = true;
+    try {
+      const state = await this.transport.read();
+      this.warning = "";
+      this.update(state);
+    } catch {
+      this.warning = "无法读取最新状态，已暂停派发。请刷新后继续。";
+      this.pause(true);
+    } finally {
+      this.reading = false;
+    }
+  }
+  restore: (id: string, text: string) => void = () => {};
+  private advance() {
+    if (!this.paused && !this.warning && this.waiting.size) {
+      const rows = this.base();
+      const occupied = new Set([
+        ...this.sending.keys(),
+        ...rows.filter((r) => busy(r.phase)).map((r) => r.account.uuid),
+      ]);
+      for (const [id, { text, context }] of this.waiting) {
+        const current = contextOf(this.state, id);
+        const row = rows.find((r) => r.account.uuid === id);
+        if (
+          !row ||
+          row.account.authState !== "authenticated" ||
+          occupied.has(id) ||
+          current.some((item, i) => item !== context[i])
+        ) {
+          this.waiting.delete(id);
+          this.restore(id, text);
+          this.errors.set(id, "账号或对话已变，未派发。请检查后再试。");
+          continue;
+        }
+        if (occupied.size >= this.limit) break;
+        occupied.add(id);
+        this.waiting.delete(id);
+        this.sending.set(id, text);
+        void this.dispatch(id, text, context);
+      }
+    }
+    this.changed();
+  }
+  private async dispatch(id: string, text: string, context: Context) {
+    try {
+      const state = await this.transport.send(id, text, context);
+      this.sending.delete(id);
+      this.update(state);
+    } catch (err) {
+      this.sending.delete(id);
+      this.errors.set(id, String(err));
+      this.restore(id, text);
+    }
+    this.advance();
+  }
+}

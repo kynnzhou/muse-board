@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-muse-auto-approval"
+description = "Enables the set_muse_auto_approval command without any pre-configured scope."
+commands.allow = ["set_muse_auto_approval"]
+
+[[permission]]
+identifier = "deny-set-muse-auto-approval"
+description = "Denies the set_muse_auto_approval command without any pre-configured scope."
+commands.deny = ["set_muse_auto_approval"]

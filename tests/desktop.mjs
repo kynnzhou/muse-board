@@ -1,0 +1,162 @@
+import { setupDesktop } from "./desktop-fixture.mjs";
+import { mkdirSync } from "node:fs";
+const shots = process.env.MUSE_SHOTS || "../board-shots";
+mkdirSync(shots, { recursive: true });
+import { chromium } from "playwright-core";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+const browser = await chromium.launch({
+  executablePath:
+    process.env.CHROME_PATH ||
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  headless: true,
+});
+const page = await browser.newPage({ viewport: { width: 1360, height: 860 } });
+page.setDefaultTimeout(3000);
+try {
+  page.on("pageerror", (e) => console.error(e.message));
+  await page.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    const file = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
+    if (url.host !== "mock.local" || file.includes("..")) return route.abort();
+    try {
+      return route.fulfill({
+        body: readFileSync("dist/" + file),
+        contentType: file.endsWith("html")
+          ? "text/html"
+          : file.endsWith("js")
+            ? "application/javascript"
+            : file.endsWith(".css")
+              ? "text/css"
+              : file.endsWith("webp")
+                ? "image/webp"
+                : file.endsWith("png")
+                  ? "image/png"
+                  : "image/svg+xml",
+      });
+    } catch {
+      return route.abort();
+    }
+  });
+  await setupDesktop(page);
+  const click = async (name) =>
+    page
+      .locator(".mb-panel")
+      .getByRole("button", { name, exact: true })
+      .click();
+  const board = () => page.waitForSelector(".mb-panel");
+  await page.goto("http://mock.local/");
+  await board();
+  await page.waitForTimeout(400);
+  assert.ok(
+    await page.locator(".mb-brand img").evaluate((i) => i.naturalWidth > 0),
+  );
+  if (process.env.BOARD_PLATFORM === "windows") {
+    await click("最小化");
+    await click("最大化或还原");
+    await click("关闭窗口");
+    assert.deepEqual(await page.evaluate(() => window.actions), [
+      "minimize",
+      "toggle_maximize",
+      "close",
+    ]);
+    await page.setViewportSize({ width: 760, height: 520 });
+    await page.screenshot({ path: shots + "/win.png" });
+    await page.setViewportSize({ width: 1360, height: 860 });
+  }
+  await click("深色模式");
+  await click("浅色模式");
+  await click("账号管理");
+  const toggle = page.getByRole("switch", { name: "使用浏览器" });
+  await page.locator(".mb-row").first().click();
+  assert.equal(await toggle.isChecked(), false);
+  await toggle.click();
+  await page.waitForSelector('.mb-approval-toggle input:checked');
+  assert.equal(await toggle.isChecked(), true);
+  await page.getByText("本页已点击 2 次").waitFor();
+  const simple = page.getByRole("switch", { name: "脚本模式 · 四种按钮" });
+  await simple.click();
+  await toggle.waitFor({state:"detached"});
+  assert.equal(await simple.isChecked(), true);
+  await page.locator(".mb-row").nth(1).click();
+  assert.equal(await simple.isChecked(), false);
+  await page.locator(".mb-row").first().click();
+  await simple.click();
+  await toggle.waitFor();
+  assert.equal(await toggle.isChecked(), true);
+  await page.locator(".mb-row").nth(1).click();
+  assert.equal(await page.locator(".mb-review-status").count(), 0);
+  assert.equal(await toggle.isChecked(), false);
+  await page.locator(".mb-row").first().click();
+  assert.equal(await toggle.isChecked(), true);
+  await toggle.click();
+  await page.waitForSelector('.mb-approval-toggle input:checked', { state: "detached" });
+  await click("账号设置");
+  await page.waitForSelector("#modal-alias-input");
+  await page.keyboard.press("Escape");
+  await board();
+  await click("任务工作台");
+  await click("新建任务");
+  for (let i = 0; i < 5; i++)
+    await page
+      .locator(".mb-fields textarea")
+      .nth(i)
+      .fill("Task " + i);
+  await page.waitForTimeout(250);
+  await page.screenshot({ path: shots + "/batch.png" });
+  await page.getByRole("button", { name: "核对任务 (5)" }).click();
+  assert.equal(
+    await page.locator(".mb-fields").evaluate((el) => el.scrollTop),
+    0,
+  );
+  await page.getByRole("button", { name: "确认派发" }).click();
+  await page.waitForFunction(() => window.calls.length === 5);
+  const calls = await page.evaluate(() => window.calls);
+  assert.deepEqual(
+    calls,
+    Array.from({ length: 5 }, (_, i) => ({
+      providerId: "muse",
+      uuid: "row-" + i,
+      content: "Task " + i,
+      boardContext: ["", "", ""],
+    })),
+  );
+  await page.waitForFunction(
+    () => document.querySelectorAll("[data-phase=running]").length === 5,
+  );
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(".mb-panel", { state: "detached" });
+  await page.keyboard.press(
+    process.env.BOARD_PLATFORM === "windows"
+      ? "Control+Shift+j"
+      : "Meta+Shift+j",
+  );
+  await page.waitForSelector(".mb-panel");
+  await click("添加账号");
+  await page.waitForSelector("#modal-alias-input");
+  assert.equal(await page.locator("#modal-cookie-import-input").count(), 0);
+  await page.waitForTimeout(450);
+  await page.screenshot({ path: shots + "/add.png" });
+  await page.keyboard.press("Escape");
+  await board();
+  await click("应用设置");
+  await page.waitForSelector(".settings-modal-card");
+  await page.waitForTimeout(400);
+  await page.screenshot({ path: shots + "/settings.png" });
+  await page.keyboard.press("Escape");
+  await board();
+  await click("账号管理");
+  await page.locator(".mb-row").first().click();
+  await click("打开 Muse 网页");
+  await page.waitForFunction(() => window.actions.at(-1)?.cmd === "switch_account");
+  assert.deepEqual(await page.evaluate(() => window.actions.slice(-2)), [
+    {cmd:"set_account_lightweight_chat",args:{providerId:"muse",uuid:"row-0",enabled:false}},
+    {cmd:"switch_account",args:{providerId:"muse",uuid:"row-0"}},
+  ]);
+  console.log("FULL UI PASS");
+} catch (e) {
+  console.log((await page.locator("body").innerText()).slice(0, 360));
+  throw e;
+} finally {
+  await browser.close();
+}

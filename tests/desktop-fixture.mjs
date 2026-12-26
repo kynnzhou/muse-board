@@ -1,0 +1,154 @@
+export async function setupDesktop(page, session = false) {
+  await page.addInitScript(
+    ({ platform, session }) => {
+      const accounts = Array.from({ length: 5 }, (_, i) => ({
+        uuid: "row-" + i,
+        providerId: "muse",
+        alias: "Muse " + (i + 1),
+        authState: "authenticated",
+        createdAtMs: 12,
+        quotaText: "剩余 65%",
+        lightweightChat: true,
+      }));
+      if (session)
+        accounts.forEach((a, i) =>
+          Object.assign(a, {
+            alias: ["CEO007", "文章002", "候补003", "视频001", "研究与策划005"][
+              i
+            ],
+            lightweightChat: false,
+            groupName: i ? "内容团队" : "主力号",
+            authState: i === 4 ? "logged_out" : "authenticated",
+            quotaText: "已用 6% · 12 月 27 日重置 · 另有额外用量",
+            quotaDetail: {
+              planLabel: "每日用量",
+              planValue: "已用 6%",
+              planUsedPercent: [6, 18, 0, 42, 0][i],
+              planSubtext: "12 月 27 日重置",
+              extraUsedPercent: null,
+            },
+            museAutoApproval: { simple: i === 1 || i === 2 || i === 3 },
+          }),
+        );
+      const state = {
+        platform,
+        providers: [
+          {
+            id: "muse",
+            name: "Muse",
+            shortName: "Muse",
+            enabled: true,
+            entryUrl: "https://muse.ai",
+            homepageUrl: "https://muse.ai",
+            verifiedMethods: [],
+            callbackOrigins: [],
+          },
+        ],
+        accounts,
+        selectedProviderId: "muse",
+        activeAccount: null,
+        switchingAccount: null,
+        warmAccounts: [],
+        lastCommitted: null,
+        pendingCleanup: [],
+        conflicts: [],
+        notice: null,
+        modalActive: false,
+        settings: {
+          globalShortcut: "",
+          autoApprove: false,
+          isolateSameProxyKeepAlive: true,
+          silentSyncIntervalMins: 0,
+        },
+        groupChats: [],
+        activeGroupId: null,
+        externalAgents: [],
+        cueDirectChats: [],
+        proxyPools: [],
+        stateVersion: 1,
+      };
+      window.calls = [];
+      window.observed = [];
+      window.actions = [];
+      window.__TAURI_INTERNALS__ = {
+        transformCallback: () => 1,
+        invoke: async (cmd, args) => {
+          if (cmd === "set_desktop_left_pane_width") window.bounds = args;
+          if (cmd === "muse_review_status") window.observed.push(args.uuid);
+          if (cmd === "switch_account")
+            state.activeAccount = {
+              providerId: args.providerId,
+              uuid: args.uuid,
+            };
+          if (cmd === "window_control") {
+            window.actions.push(args.action);
+            return null;
+          }
+          if (cmd === "get_manager_state") return structuredClone(state);
+          if (
+            cmd === "set_account_lightweight_chat" ||
+            cmd === "switch_account"
+          ) {
+            window.actions.push({ cmd, args });
+            if (cmd === "set_account_lightweight_chat") {
+              accounts.find((a) => a.uuid === args.uuid).lightweightChat =
+                args.enabled;
+            }
+            state.stateVersion++;
+            return structuredClone(state);
+          }
+          if (cmd === "muse_review_status") {
+            if (session)
+              return [
+                window.report ||
+                  {
+                    "row-1": "waiting",
+                    "row-2": "manual",
+                    "row-3": "submitted",
+                  }[args.uuid],
+                args.uuid === "row-3" ? 2 : 0,
+              ];
+            return args.uuid === "row-0" ? ["submitted", 2] : ["waiting", 0];
+          }
+          if (cmd === "set_muse_auto_approval") {
+            const a = accounts.find((a) => a.uuid === args.uuid);
+            a.museAutoApproval ??= {
+              browser: false,
+              web: false,
+              receive: false,
+            };
+            a.museAutoApproval[args.kind] = args.enabled;
+            state.stateVersion++;
+            return structuredClone(state);
+          }
+          if (cmd === "send_direct_message") {
+            window.calls.push(args);
+            state.stateVersion++;
+            state.cueDirectChats.push({
+              accountUuid: args.uuid,
+              providerId: "muse",
+              messages: [
+                { role: "user", content: args.content, id: "U" },
+                {
+                  role: "assistant",
+                  id: "R",
+                  content: "",
+                  status: "sending",
+                  createdAtMs: Date.now(),
+                },
+              ],
+            });
+            return structuredClone(state);
+          }
+          if (cmd === "plugin:event|listen") return 1;
+          if (cmd === "set_modal_active") {
+            state.modalActive = args.active;
+            return null;
+          }
+          return null;
+        },
+      };
+    },
+    { platform: process.env.BOARD_PLATFORM || "macos", session },
+  );
+}

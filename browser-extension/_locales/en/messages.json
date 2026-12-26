@@ -1,0 +1,11 @@
+{
+  "extName": {
+    "message": "Muse Board Browser Companion"
+  },
+  "extDesc": {
+    "message": "Connect to local Muse Board Desktop so Muse, Hark, Cue, Dot, Xiaodou and custom models can safely read pages and automate Chrome."
+  },
+  "actionTitle": {
+    "message": "Open Muse Board Side Panel"
+  }
+}

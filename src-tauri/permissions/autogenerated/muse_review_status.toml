@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-muse-review-status"
+description = "Enables the muse_review_status command without any pre-configured scope."
+commands.allow = ["muse_review_status"]
+
+[[permission]]
+identifier = "deny-muse-review-status"
+description = "Denies the muse_review_status command without any pre-configured scope."
+commands.deny = ["muse_review_status"]

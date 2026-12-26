@@ -1,0 +1,687 @@
+/* Muse Board desktop. Native page bounds follow .wx-stage and its header. */
+:root body .desktop-shell.wx-desktop {
+  --wx-border: var(--mb-stroke);
+  --wx-list-bg: var(--mb-pane);
+  --wx-accent: var(--mb-blue);
+  --wx-stage-bg: var(--mb-bg);
+  --wx-header-bg: var(--mb-bg);
+  --wx-drawer-bg: var(--mb-pane);
+  --wx-input-bg: var(--mb-bg);
+  --wx-card-bg: var(--mb-bg);
+  --wx-composer-bg: var(--mb-bg);
+  --wx-list-hover: var(--mb-wash);
+  --wx-list-active: color-mix(in srgb, var(--mb-blue) 11%, var(--mb-pane));
+  padding: 0;
+  gap: 0;
+  background: var(--mb-bg);
+  color: var(--mb-fg);
+  font:
+    14px/1.5 -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    "PingFang SC",
+    "Microsoft YaHei",
+    sans-serif;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+.wx-desktop .lg-blobs {
+  display: none;
+}
+.wx-desktop .wx-workspace-body {
+  gap: 0;
+}
+:root
+  body
+  .wx-desktop
+  :is(.glass-topbar, .wx-middle-col, .wx-stage, .wx-stage-header) {
+  background: var(--mb-bg) !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+:root body .wx-desktop :is(.glass-topbar, .wx-stage-header) {
+  height: 54px;
+  flex: 0 0 54px;
+  min-height: 54px;
+  border-bottom: 1px solid var(--mb-stroke) !important;
+}
+:root body .wx-desktop .glass-topbar {
+  padding: 0 14px 0 var(--wx-topbar-pl);
+  background: var(--mb-pane) !important;
+}
+.wx-desktop .glass-topbar-title {
+  font:
+    650 15px/1.2 -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    sans-serif;
+  letter-spacing: -0.45px;
+  color: var(--mb-fg);
+}
+.wx-desktop .glass-topbar-brand-img {
+  width: 25px;
+  height: 25px;
+  border-radius: 7px;
+  box-shadow: none;
+}
+.wx-desktop .lg-topbar-nav-chips,
+.wx-desktop .glass-topbar-right,
+.wx-desktop .mb-list-controls,
+.wx-desktop .mb-tools,
+.wx-desktop .mb-platform-tools,
+.wx-desktop .mb-foot,
+.wx-desktop .mb-session-heading {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.wx-desktop .lg-topbar-nav-chips {
+  margin-left: 12px;
+  padding: 0;
+  background: none;
+  border: 0;
+  box-shadow: none;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.wx-desktop
+  :is(
+    .mb-menu summary,
+    .mb-platform-tools button,
+    .mb-shield,
+    .mb-tools button,
+    .mb-pane-toggle,
+    .mb-list-controls button,
+    .glass-icon-pill,
+    .lg-topbar-chip,
+    .glass-cmd-pill,
+    .wx-stage-header .wx-hdr-btn,
+    .wx-mode-opt,
+    .glass-seg-btn
+  ) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  cursor: pointer;
+  box-sizing: border-box;
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  border-radius: 7px !important;
+  margin: 0;
+  padding: 0 10px;
+  min-width: 0;
+  height: 31px;
+  color: var(--mb-muted) !important;
+  font-family: inherit;
+  line-height: 1.3;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    background-color 0.14s,
+    color 0.14s;
+  transform: none !important;
+}
+.wx-desktop
+  :is(
+    .mb-tools button,
+    .mb-platform-tools button,
+    .mb-pane-toggle,
+    .mb-list-controls button,
+    .glass-icon-pill,
+    .wx-stage-header .wx-hdr-btn.icon-only,
+    .glass-seg-btn.icon-pill
+  ) {
+  width: 30px;
+  padding: 0;
+  flex: none;
+}
+.wx-desktop
+  :is(
+    .lg-topbar-chip,
+    .mb-list-controls button,
+    .glass-icon-pill,
+    .mb-pane-toggle,
+    .mb-tools button,
+    .mb-shield,
+    .wx-hdr-btn
+  )
+  svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.wx-desktop .mb-pane-toggle {
+  margin-right: 7px;
+}
+.wx-desktop :is(.glass-seg-pill, .wx-mode-seg) {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  background: var(--mb-wash) !important;
+  padding: 2px !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  border-radius: 8px !important;
+}
+.wx-desktop :is(.glass-seg-btn.icon-pill, .wx-mode-opt) {
+  height: 26px;
+  font-size: 12px;
+}
+.wx-desktop :is(.glass-seg-btn, .wx-mode-opt).active {
+  color: var(--mb-fg) !important;
+  background: var(--mb-bg) !important;
+  box-shadow: var(--mb-shadow) !important;
+  border-radius: 6px !important;
+}
+.wx-desktop
+  :is(
+    .lg-topbar-chip,
+    .mb-pane-toggle,
+    .mb-platform-tools button,
+    .glass-icon-pill,
+    .mb-tools button,
+    .mb-list-controls button,
+    .mb-menu summary,
+    .mb-shield,
+    .wx-hdr-btn,
+    .glass-cmd-pill
+  ):hover {
+  background: var(--mb-wash) !important;
+  color: var(--mb-fg) !important;
+}
+.wx-desktop .lg-topbar-chip.active,
+.wx-desktop .mb-list-controls button.active {
+  background: var(--wx-list-active) !important;
+  color: var(--mb-blue) !important;
+  font-weight: 600;
+}
+.wx-desktop :is(button, summary):focus-visible {
+  outline: 2px solid var(--mb-blue);
+  outline-offset: -2px;
+}
+:root body .wx-desktop .wx-middle-col {
+  background: var(--mb-pane) !important;
+  border-right: 1px solid var(--mb-stroke) !important;
+  width: var(--wx-list-w);
+  flex: 0 0 var(--wx-list-w);
+  min-width: 0;
+  gap: 0;
+  padding: 0;
+  box-sizing: border-box;
+  container-type: inline-size;
+}
+:root body .wx-desktop .wx-middle-col.is-collapsed {
+  margin: 0 !important;
+  border: 0 !important;
+  flex-basis: 0 !important;
+  width: 0 !important;
+  visibility: hidden;
+}
+.wx-desktop .mb-session-heading {
+  height: 54px;
+  padding: 0 12px 0 14px;
+  justify-content: space-between;
+  flex: none;
+  position: relative;
+  z-index: 5;
+}
+.wx-desktop .mb-list-controls {
+  gap: 2px;
+}
+.wx-desktop .mb-list-controls #desktop-quick-plus-btn {
+  background: var(--mb-accent) !important;
+  color: white !important;
+  width: 27px;
+  height: 27px;
+  margin-left: 4px;
+}
+.wx-desktop .mb-list-controls #desktop-quick-plus-btn:hover {
+  filter: brightness(1.1);
+}
+.wx-desktop .wx-search-bar {
+  height: 40px;
+  min-height: 0;
+  flex: 0 0 40px;
+  padding: 0 14px 5px;
+  border: 0;
+  background: none;
+}
+.wx-desktop .wx-search-box {
+  height: 33px;
+  background: var(--mb-bg) !important;
+  border: 1px solid var(--mb-stroke) !important;
+  border-radius: 8px;
+  box-shadow: var(--mb-shadow) !important;
+  padding: 0 10px;
+  gap: 8px;
+}
+.wx-desktop .wx-search-box:focus-within {
+  border-color: var(--mb-blue) !important;
+}
+.wx-desktop .wx-search-input {
+  font-size: 13px;
+  color: var(--mb-fg);
+}
+.wx-desktop .wx-search-icon {
+  color: var(--mb-muted);
+}
+.wx-desktop .wx-list-scroll.account-list {
+  display: flex;
+  flex-direction: column;
+  padding: 5px 9px 10px;
+  gap: 4px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--mb-stroke) transparent;
+}
+.wx-desktop .wx-list-scroll.account-list > * {
+  flex-shrink: 0;
+}
+.wx-desktop .mb-menu {
+  min-width: 0;
+  position: relative;
+  z-index: 3;
+}
+.wx-desktop .mb-menu summary {
+  padding: 0 5px;
+  list-style: none;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.wx-desktop .mb-menu summary::-webkit-details-marker {
+  display: none;
+}
+.wx-desktop .mb-menu summary :is(strong, span) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wx-desktop .mb-menu summary strong {
+  font-size: 16px;
+  font-weight: 620;
+  color: var(--mb-fg);
+}
+.wx-desktop .mb-menu summary svg {
+  width: 14px;
+  flex: none;
+}
+.wx-desktop .mb-menu[open] summary svg:last-child {
+  transform: rotate(180deg);
+}
+.wx-desktop .mb-popover {
+  position: absolute;
+  top: calc(100% + 3px);
+  left: 0;
+  width: min(217px, 85cqw);
+  background: var(--mb-bg);
+  box-sizing: border-box;
+  border: 1px solid var(--mb-stroke);
+  padding: 5px;
+  border-radius: 11px;
+  box-shadow: 0 10px 28px #101e3524;
+  max-height: min(50vh, 380px);
+  overflow: auto;
+}
+.wx-desktop .mb-platform-options {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.wx-desktop
+  .mb-popover
+  :is(.mb-platform-options button, [data-account-group-filter]) {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  justify-content: flex-start;
+  width: 100%;
+  height: 33px;
+  min-height: 33px;
+  color: var(--mb-fg);
+  padding: 0 10px;
+  font-size: 13px;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  border-radius: 6px;
+  cursor: pointer;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.wx-desktop .mb-popover .mb-platform-options button:before {
+  display: none;
+}
+.wx-desktop .mb-popover button :is(.wx-rail-icon, .lg-dock-app-tile, img, svg) {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+}
+.wx-desktop .mb-popover button:hover,
+.wx-desktop .mb-popover button.active {
+  background: var(--mb-wash);
+}
+.wx-desktop .mb-platform-tools {
+  border-top: 1px solid var(--mb-stroke);
+  margin-top: 5px;
+  padding-top: 4px;
+}
+.wx-desktop .mb-groups {
+  margin: 0 5px 2px;
+}
+.wx-desktop .mb-groups summary {
+  height: 27px;
+  font-size: 12px;
+}
+.wx-desktop .wx-chat-list {
+  padding: 0;
+  gap: 4px;
+  display: flex;
+  flex-direction: column;
+}
+.wx-desktop .wx-chat-list .wx-chat-row.mb-session {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  position: relative;
+  min-height: 66px;
+  margin: 0;
+  padding: 0;
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  border-radius: 10px !important;
+  transition: background-color 0.14s;
+  transform: none !important;
+}
+.wx-desktop .wx-chat-list .wx-chat-row.mb-session:before,
+.wx-desktop .wx-chat-list .wx-chat-row.mb-session:after {
+  display: none;
+}
+.wx-desktop .wx-chat-list .wx-chat-row.mb-session:hover {
+  background: var(--mb-wash) !important;
+}
+.wx-desktop .wx-chat-list .wx-chat-row.mb-session:is(.active, .is-selected) {
+  background: var(--wx-list-active) !important;
+}
+.wx-desktop .mb-session-main {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  border: 0;
+  flex: 1;
+  min-width: 0;
+  padding: 11px 12px;
+  background: none;
+  color: var(--mb-fg);
+  text-align: left;
+  cursor: pointer;
+  position: relative;
+  font: inherit;
+}
+.mb-face {
+  position: relative;
+  display: block;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  background-size: cover;
+  background-position: 82% center;
+  border-radius: 11px;
+  box-shadow: inset 0 0 0 1px #1721350d;
+}
+.mb-face img {
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  object-fit: cover;
+}
+.mb-session-info {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  gap: 4px;
+}
+.mb-name-line {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.mb-name-line b,
+.mb-usage,
+.mb-signal {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mb-name-line b {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+}
+.mb-name-line svg {
+  width: 13px;
+  color: var(--mb-muted);
+  flex: none;
+}
+.mb-session.active .mb-name-line {
+  color: var(--mb-blue);
+}
+.mb-signal,
+.mb-usage,
+.mb-network {
+  color: var(--mb-muted);
+  font-size: 12px;
+  line-height: 17px;
+}
+.mb-signal:before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  border-radius: 50%;
+  margin: 0 6px 2px 1px;
+  opacity: 0.55;
+}
+.mb-signal[data-tone="ok"]:before {
+  background: var(--mb-green);
+  opacity: 1;
+}
+.mb-signal[data-tone="warn"],
+.mb-usage.low,
+.mb-usage.extra {
+  color: var(--mb-gold);
+}
+.mb-signal[data-tone="error"],
+.mb-usage.limited {
+  color: var(--mb-red);
+}
+.mb-usage {
+  align-self: flex-start;
+  margin-top: 2px;
+  max-width: 34%;
+  font-variant-numeric: tabular-nums;
+}
+.wx-desktop .mb-tools {
+  position: absolute;
+  right: 7px;
+  bottom: 5px;
+  opacity: 0;
+  pointer-events: none;
+  gap: 0;
+}
+.wx-desktop .mb-tools button {
+  width: 26px;
+  height: 25px;
+}
+.wx-desktop .mb-tools svg {
+  width: 14px;
+  height: 14px;
+}
+.wx-desktop .mb-session:is(:hover, :focus-within) .mb-tools {
+  opacity: 1;
+  pointer-events: auto;
+}
+.wx-desktop .mb-network,
+.wx-desktop .mb-shield {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  border: 0;
+  background: none;
+}
+.wx-desktop .mb-network {
+  padding: 10px 9px 4px;
+  margin-top: auto;
+  text-align: left;
+}
+.mb-network span:last-child {
+  margin-left: auto;
+  color: var(--mb-blue);
+}
+.wx-desktop .mb-foot {
+  justify-content: space-around;
+  padding: 10px;
+  border-top: 1px solid var(--mb-stroke);
+}
+.wx-desktop .wx-stage-header {
+  padding: 0 18px 0 22px;
+}
+.wx-desktop .wx-stage-header .wx-stage-title-wrap {
+  gap: 12px;
+}
+.wx-desktop .wx-stage-header .wx-stage-title {
+  font-size: 15px;
+  color: var(--mb-fg);
+  font-weight: 600;
+}
+.wx-desktop .wx-stage-header :is(.wx-brand-tag, .wx-stage-route-pill) {
+  display: none;
+}
+.wx-desktop .wx-stage-header .wx-hdr-presence {
+  box-shadow: none;
+  width: 7px;
+  height: 7px;
+  margin: 0 -4px 0 0;
+}
+.wx-desktop .wx-stage-header .mb-shield {
+  font-size: 12px;
+}
+.wx-desktop .wx-stage-actions {
+  gap: 5px;
+}
+.wx-desktop .wx-plus-menu {
+  top: 48px;
+  right: 10px;
+  z-index: 10;
+}
+@container (max-width:260px) {
+  .wx-desktop .mb-session-main {
+    gap: 8px;
+    padding: 10px 8px;
+  }
+  .mb-face {
+    height: 32px;
+    width: 32px;
+    border-radius: 9px;
+  }
+  .wx-desktop .mb-session:is(:hover, :focus-within) .mb-signal {
+    max-width: 95px;
+  }
+  .wx-desktop .mb-foot .lg-topbar-chip {
+    padding: 0 7px;
+  }
+}
+@media (max-width: 1040px) {
+  .wx-desktop .glass-topbar-title,
+  .wx-desktop .glass-cmd-pill span:first-child {
+    display: none;
+  }
+  .wx-desktop .lg-topbar-nav-chips {
+    margin: 0;
+    gap: 0;
+  }
+  .wx-desktop .lg-topbar-chip {
+    padding: 0 7px;
+  }
+  .wx-desktop .glass-topbar-right {
+    gap: 2px;
+  }
+}
+@media (max-width: 890px) {
+  .wx-desktop .glass-topbar .lg-topbar-chip svg,
+  .wx-desktop .glass-topbar-brand-img {
+    display: none;
+  }
+  .wx-desktop
+    .glass-topbar
+    :is(.glass-cmd-pill, .glass-seg-pill:not(.wx-split-mode-seg)) {
+    display: none;
+  }
+  .wx-desktop .wx-stage-header {
+    padding: 0 9px;
+  }
+  .wx-desktop .wx-stage-header .wx-stage-title-wrap {
+    gap: 8px;
+  }
+}
+
+.wx-desktop .wx-direct-header .mb-shield {
+  font-size: 12px;
+}
+.wx-desktop .mb-session-heading .mb-popover .mb-platform-tools button:after {
+  font-size: 12px;
+  white-space: nowrap;
+}
+.wx-desktop .mb-platform-tools #rail-brain-btn:after {
+  content: "内置大脑";
+}
+.wx-desktop .mb-platform-tools #chat-filter-config-btn:after {
+  content: "分类设置";
+}
+.wx-desktop .mb-menu .mb-popover .mb-platform-tools button {
+  padding: 0 7px;
+  width: auto;
+  height: 30px;
+}
+.wx-desktop .mb-session-heading .mb-platform-tools {
+  justify-content: space-around;
+}
+.wx-desktop .mb-face .wx-badge-dot {
+  top: -4px;
+  right: -5px;
+}
+@media (max-width: 1024px) {
+  .wx-desktop .wx-direct-header .mb-shield span {
+    display: none;
+  }
+}
+@media (max-width: 730px) {
+  .wx-desktop .wx-stage-header .mb-shield span {
+    display: none;
+  }
+  .wx-desktop .wx-stage-header .mb-shield {
+    padding: 0 6px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wx-desktop
+    :is(
+      .mb-session,
+      .mb-tools,
+      .mb-session-main,
+      .mb-list-controls button,
+      .lg-topbar-chip
+    ) {
+    transition: none !important;
+  }
+}
