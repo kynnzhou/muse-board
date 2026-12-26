@@ -45,3 +45,6 @@ src/extensions/local/
 *.exe
 *.zip
 *.app/
+*.key.*
+*.sig
+*.app.tar.gz

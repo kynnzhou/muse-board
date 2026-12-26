@@ -1,7 +1,7 @@
 import { createRoot, type Root } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import type { ManagerSnapshot } from "../types";
-import { BoardQueue } from "./queue";
+import { BoardQueue, busy } from "./queue";
 import { Board, type BoardProps } from "./Board";
 
 let root: Root | undefined;
@@ -16,6 +16,9 @@ const queue = new BoardQueue({
     }),
   read: () => invoke<ManagerSnapshot>("get_manager_state"),
 });
+export function boardHasPendingWork() {
+  return queue.count > 0 || queue.active > 0 || queue.rows().some(row => busy(row.phase));
+}
 export function updateBoard(state: ManagerSnapshot) {
   if (root) queue.update(state);
 }

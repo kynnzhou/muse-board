@@ -131,6 +131,8 @@ export type BoardProps = {
   add(): void;
   visit(id: string, web: boolean): Promise<void>;
   settings?(): void;
+  updates?(): void;
+  updateLabel?: string;
   manage?(id: string): void;
   readReview?: ReadReview;
   approval?(id: string, kind: "simple" | "browser" | "web" | "receive", enabled: boolean): Promise<void>;
@@ -146,6 +148,8 @@ export function Board({
   add,
   visit,
   settings,
+  updates,
+  updateLabel,
   manage,
   readReview,
   approval,
@@ -684,6 +688,13 @@ export function Board({
         </div>
         <div className="mb-bottom">
           {demo && <small title="本地模拟，不连接 Muse">离线演示</small>}
+          {updates && (
+            <Button variant="link" aria-label="检查更新" title={updateLabel || "检查更新"} onClick={updates}>
+              <RefreshCw />
+              <span>{updateLabel || "检查更新"}</span>
+              {updateLabel && <i className="mb-release-dot" />}
+            </Button>
+          )}
           {settings && (
             <Button variant="link" aria-label="应用设置" onClick={settings}>
               <Settings2 />

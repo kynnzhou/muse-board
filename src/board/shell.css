@@ -688,3 +688,37 @@
     transition: none !important;
   }
 }
+
+/* Signed desktop updates */
+.mb-release-action { position:relative }
+.mb-release-dot { display:inline-block; width:7px; height:7px; background:var(--mb-blue); border-radius:50%; margin-left:auto }
+.mb-release-action .mb-release-dot { position:absolute; top:2px; right:2px }
+.wx-desktop .mb-update-entry { cursor:pointer; color:var(--mb-blue); background:none; border:0; font:inherit; font-size:12px; padding:6px 0 }
+.wx-desktop > .inline-modal .modal-card.mb-update {
+  background:var(--mb-bg); color:var(--mb-fg); width:min(456px,calc(100vw - 36px));
+  padding:24px; border:1px solid var(--mb-stroke); border-radius:18px;
+  display:flex; flex-direction:column; gap:18px; max-height:calc(100vh - 44px); overflow:auto;
+  box-sizing:border-box; font-size:13px; line-height:1.55; box-shadow:0 16px 64px #1019312b;
+}
+.mb-update :is(header, footer, .mb-release-version, .mb-release-prefs, label, .mb-release-progress div) { display:flex; align-items:center; gap:10px }
+.mb-update header { gap:14px }
+.mb-update header img { width:48px; height:48px; border-radius:12px }
+.mb-update small, .mb-release-progress div { font-size:12px; color:var(--mb-muted) }
+.mb-update h2 { font-size:20px; font-weight:630; margin:1px 0 0; line-height:1.4; letter-spacing:-.3px }
+.mb-release-version { background:var(--mb-pane); font-variant-numeric:tabular-nums; border-radius:10px; padding:11px 14px; font-weight:500 }
+.mb-release-version b { color:var(--mb-muted); font-weight:400 }
+.mb-release-version strong { color:var(--mb-blue) }
+.mb-release-version small { margin-left:auto }
+.mb-release-notes { white-space:pre-wrap; overflow:auto; overflow-wrap:anywhere; max-height:190px; min-height:54px; line-height:1.8; user-select:text }
+.mb-release-progress progress { width:100%; height:8px; accent-color:var(--mb-accent) }
+.mb-release-progress div, .mb-release-prefs { justify-content:space-between; flex-wrap:wrap }
+.mb-release-prefs label { cursor:pointer; gap:7px; color:var(--mb-muted); font-size:12px }
+.mb-release-prefs input { accent-color:var(--mb-accent); margin:0 }
+.mb-release-prefs button { background:none; border:0; padding:0; color:var(--mb-blue); cursor:pointer; font-size:12px }
+.mb-update p { margin:0; overflow-wrap:anywhere }
+.mb-update-error { color:var(--mb-red) }
+.mb-ready { color:var(--mb-green) }
+.mb-update footer { border-top:1px solid var(--mb-stroke); padding-top:16px; justify-content:flex-end; flex-wrap:wrap }
+.mb-update footer .btn { background:var(--mb-bg); color:var(--mb-fg); border:1px solid var(--mb-stroke); border-radius:9px; padding:8px 16px; font:inherit; font-weight:500; cursor:pointer }
+.mb-update footer .primary { background:var(--mb-accent); border-color:var(--mb-accent); color:white }
+.mb-update footer .btn:hover { filter:brightness(.95) }

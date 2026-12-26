@@ -29,6 +29,10 @@ mod singbox_sidecar;
 mod site_adapters;
 mod storage;
 mod sync_bundle;
+#[cfg(mobile)]
+mod updater;
+#[cfg(desktop)]
+#[path = "desktop_updater.rs"]
 mod updater;
 mod account_verification;
 
@@ -3998,6 +4002,8 @@ pub fn run() {
     });
 
   let builder = tauri::Builder::default();
+  #[cfg(desktop)]
+  let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
 
   let builder = builder.register_uri_scheme_protocol("hotdist", |ctx, req| {
     if ctx.webview_label() != "manager" {
@@ -4093,9 +4099,10 @@ pub fn run() {
         use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
         let toggle_item = MenuItem::with_id(app, "tray_toggle", "显示 / 隐藏窗口", true, None::<&str>)?;
+        let update_item = MenuItem::with_id(app, "tray_update", "检查更新…", true, None::<&str>)?;
         let sep_item = PredefinedMenuItem::separator(app)?;
         let quit_item = MenuItem::with_id(app, "tray_quit", "退出 Muse Board", true, None::<&str>)?;
-        let tray_menu = Menu::with_items(app, &[&toggle_item, &sep_item, &quit_item])?;
+        let tray_menu = Menu::with_items(app, &[&toggle_item, &update_item, &sep_item, &quit_item])?;
         let tray_icon = match app.default_window_icon().cloned() {
           Some(icon) => icon,
           None => tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))?,
@@ -4108,6 +4115,15 @@ pub fn run() {
           .show_menu_on_left_click(false)
           .on_menu_event(move |app_handle, event| match event.id().as_ref() {
             "tray_toggle" => SessionManager::toggle_main_window(app_handle),
+            "tray_update" => {
+              use tauri::Emitter;
+              if let Some(win) = app_handle.get_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+              }
+              let _ = app_handle.emit_to("manager", "muse-check-update", ());
+            }
             "tray_quit" => {
               if let Some(win) = app_handle.get_window("main") {
                 save_desktop_window_state(&win, &win_state_path_tray);

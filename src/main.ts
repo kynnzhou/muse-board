@@ -1,7 +1,8 @@
 /// <reference types="vite/client" />
 // Modified for Muse Board, 2026-12-26.
 import boardLogo from "./board/art/mark.png";
-import { mountBoard, updateBoard } from "./board/mount";
+import { version as appVersion } from "../package.json";
+import { mountBoard, updateBoard, boardHasPendingWork } from "./board/mount";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
@@ -4263,7 +4264,7 @@ function isImeComposingKeyEvent(ev: KeyboardEvent): boolean {
     Date.now() - lastCompositionEndMs < 120
   );
 }
-let lastRenderedUpdateStage: string | null = null;
+
 const copyingCookies = new Set<string>();
 let downloadToast: DownloadNoticeEvent | null = null;
 let downloadToastTimer: number | undefined;
@@ -4356,26 +4357,19 @@ function scheduleDownloadToastDismiss(): void {
   }, 12000);
 }
 
-const updateState: {
-  checking: boolean;
-  installing: boolean;
-  result: UpdateCheckResult | null;
-  progress: UpdateProgressEvent | null;
-  error: string | null;
-  outcomeStatus: string | null;
-  outcomeMessage: string | null;
-  lastCheckedAt: number;
-  lastFailedAt: number;
-} = {
+const updateState = {
   checking: false,
   installing: false,
-  result: null,
-  progress: null,
-  error: null,
-  outcomeStatus: null,
-  outcomeMessage: null,
+  downloading: false,
+  ready: false,
+  result: null as UpdateCheckResult | null,
+  progress: null as UpdateProgressEvent | null,
+  error: "",
   lastCheckedAt: 0,
   lastFailedAt: 0,
+  speed: 0,
+  lastSample: 0,
+  lastBytes: 0,
 };
 
 const scrollOffsets: Record<string, number> = {};
@@ -5326,6 +5320,7 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
               : `<span class="computer-control-dot" aria-hidden="true"></span>`;
           return `<button id="topbar-computer-control-btn" class="glass-icon-pill computer-control-pill ${activeClass}" title="${escapeHtml(tip)}" type="button">${ICON_COMPUTER_CONTROL}${badgeHtml}</button>`;
         })()}
+        <button type="button" data-mb-update class="glass-icon-pill mb-release-action" title="${updateLabel() || "检查更新"}" aria-label="检查更新">${ICON_REFRESH}${updateLabel() ? '<i class="mb-release-dot"></i>' : ""}</button>
         <button id="glass-cmd-palette-btn" class="glass-cmd-pill" title="${tHtml("打开快速命令与搜索")}" type="button">
           <span>${tHtml("命令")}</span>
           <span class="glass-cmd-kbd">${kbdText}</span>
@@ -8687,130 +8682,85 @@ function formatProgressSummary(evt: UpdateProgressEvent): string {
   return pct || transferred;
 }
 
-async function runCheckForUpdates(silent: boolean): Promise<void> {
-  // Upstream packages would replace the private fork and its UI.
-  if (document.documentElement.hasAttribute("data-muse-board")) {
-    if (!silent) { updateState.error = "Muse Board 为独立构建，请用本分支新版升级。"; render(); }
-    return;
+function updateLabel(): string {
+  if (updateState.ready) return "待安装";
+  if (updateState.downloading) return "下载中";
+  return updateState.result?.hasUpdate ? "发现新版本" : "";
+}
+
+async function openUpdates() {
+  if (!snapshot || isMobilePlatform(snapshot.platform)) return;
+  if (!["none", "muse-board", "settings", "update"].includes(modal.kind) || isModalCloseBlocked(modal)) return;
+  if (modal.kind !== "update") await setModal({ kind: "update" });
+  if (!updateState.ready && !updateState.downloading && !updateState.result?.hasUpdate) {
+    await runCheckForUpdates(false);
   }
-  if (updateState.checking || updateState.installing) return;
-  updateState.checking = true;
+}
+async function runCheckForUpdates(silent: boolean): Promise<void> {
+  const u = updateState;
+  if (!snapshot || isMobilePlatform(snapshot.platform) || u.checking || u.installing || u.downloading || u.ready) return;
+  const oldLabel = updateLabel();
+  u.checking = true;
   if (!silent) {
-    updateState.error = null;
-    updateState.outcomeStatus = null;
-    updateState.outcomeMessage = null;
-    if (modal.kind === "update") {
-      rerenderPreservingScroll();
-    }
+    u.error = "";
+    u.result = null;
+    rerenderPreservingScroll();
   }
   try {
     const res = await invoke<UpdateCheckResult>("check_for_updates");
-    updateState.result = res;
-    updateState.error = null;
-    updateState.lastCheckedAt = Date.now();
-    updateState.lastFailedAt = 0;
-    if (res.forceUpdateRequired && modal.kind !== "update") {
-      await setModal({ kind: "update" });
-    }
+    if (!res?.currentVersion) throw new Error("无法读取当前版本");
+    u.result = res;
+    u.error = "";
+    u.lastCheckedAt = Date.now();
+    u.lastFailedAt = 0;
   } catch (err) {
-    updateState.lastFailedAt = Date.now();
-    if (!silent) {
-      updateState.error = String(err);
-    }
+    u.lastFailedAt = Date.now();
+    if (!silent || modal.kind === "update") u.error = String(err);
   } finally {
-    updateState.checking = false;
-    if (
-      !silent ||
-      updateState.result?.hasUpdate ||
-      updateState.result?.hotUpdateAvailable ||
-      updateState.result?.graceUpdateRequired ||
-      updateState.result?.forceUpdateRequired ||
-      modal.kind === "update"
-    ) {
-      rerenderPreservingScroll();
-    }
+    u.checking = false;
+    if (modal.kind === "update" || oldLabel !== updateLabel()) rerenderPreservingScroll();
   }
 }
-
-async function maybeAutoCheckForUpdates(): Promise<void> {
-  if (updateState.checking || updateState.installing) return;
-  const now = Date.now();
-  if (updateState.lastCheckedAt === 0) {
-    if (updateState.lastFailedAt === 0 || now - updateState.lastFailedAt >= 2 * 60 * 1000) {
-      await runCheckForUpdates(true);
-    }
-    return;
-  }
-  const interval = updateState.result?.hasUpdate ? 2 * 60 * 60 * 1000 : 30 * 60 * 1000;
-  if (now - updateState.lastCheckedAt >= interval) {
+async function maybeAutoCheckForUpdates() {
+  const u = updateState;
+  if (document.hidden || localStorage.getItem("muse.autoUpdates") === "off") return;
+  if (Date.now() - Math.max(u.lastCheckedAt, u.lastFailedAt) >= (u.lastFailedAt ? 30 * 60_000 : 24 * 3600_000)) {
     await runCheckForUpdates(true);
   }
 }
-
-async function runDownloadAndInstall(): Promise<void> {
-  const res = updateState.result;
-  if (!res?.downloadUrl || updateState.checking || updateState.installing) return;
-  updateState.installing = true;
-  updateState.error = null;
-  updateState.outcomeStatus = null;
-  updateState.outcomeMessage = null;
-  lastRenderedUpdateStage = "downloading";
-  updateState.progress = {
-    stage: "downloading",
-    downloaded: 0,
-    total: res.size,
-    percent: 0,
-    message: t("正在准备下载..."),
-  };
-  rerenderPreservingScroll();
-  try {
-    const outcome = await invoke<InstallUpdateOutcome>("download_and_install_update", {
-      request: {
-        version: res.latestVersion,
-        downloadUrl: res.downloadUrl,
-        sha256: res.sha256,
-        filename: res.filename,
-      },
-    });
-    updateState.outcomeStatus = outcome.status;
-    updateState.outcomeMessage = outcome.message;
-  } catch (err) {
-    updateState.error = String(err);
-  } finally {
-    updateState.installing = false;
+async function runUpdateAction(action: "download" | "install") {
+  const u = updateState;
+  if (u.checking || u.installing || u.downloading || !u.result?.hasUpdate || u.ready !== (action === "install")) return;
+  if (u.ready && boardHasPendingWork()) {
+    u.error = "还有任务正在运行、等待审批或排队，请处理完再安装。";
     rerenderPreservingScroll();
+    return;
   }
-}
-
-async function runApplyFrontendHotUpdate(): Promise<void> {
-  const res = updateState.result;
-  if (!res?.hotUpdateAvailable || updateState.checking || updateState.installing) return;
-  updateState.installing = true;
-  updateState.error = null;
-  updateState.outcomeStatus = null;
-  updateState.outcomeMessage = null;
-  lastRenderedUpdateStage = "downloading";
-  updateState.progress = {
-    stage: "downloading",
-    downloaded: 0,
-    total: res.hotUpdateChangedBytes ?? 0,
-    percent: 0,
-    message: t("正在应用增量更新..."),
-  };
+  const version = u.result.latestVersion;
+  u.error = "";
+  u.downloading = action === "download";
+  u.installing = !u.downloading;
+  u.speed = u.lastBytes = 0;
+  u.lastSample = performance.now();
+  u.progress = null;
   rerenderPreservingScroll();
   try {
-    const outcome = await invoke<InstallUpdateOutcome>("apply_frontend_hot_update");
-    updateState.outcomeStatus = outcome.status;
-    updateState.outcomeMessage = outcome.message;
-    if (outcome.status === "hot_applied") {
-      window.setTimeout(() => {
-        window.location.reload();
-      }, 450);
+    const outcome = await invoke<InstallUpdateOutcome>("download_and_install_update", { request: { version, action } });
+    if (action === "install" && outcome.status === "restarting") return;
+    if (action === "install" && outcome.status === "busy") {
+      u.error = outcome.message;
+      u.installing = false;
+      return;
     }
-  } catch (err) {
-    updateState.error = String(err);
+    if (action !== "download" || outcome.status !== "ready") throw new Error(outcome.message || "更新未完成");
+    u.ready = true;
+  } catch (e) {
+    u.error = String(e);
+    u.ready = false;
+    u.installing = false;
   } finally {
-    updateState.installing = false;
+    u.downloading = false;
+    u.progress = null;
     rerenderPreservingScroll();
   }
 }
@@ -8818,7 +8768,7 @@ async function runApplyFrontendHotUpdate(): Promise<void> {
 function isModalCloseBlocked(m: ModalMode): boolean {
   if (m.kind === "none") return false;
   if (m.kind === "update") {
-    return updateState.installing || Boolean(updateState.result?.forceUpdateRequired);
+    return updateState.installing;
   }
   if (
     m.kind === "add" ||
@@ -9028,6 +8978,9 @@ async function setModal(
     revealedPasswordInputIds.clear();
   }
   if (!opts?.preserveReturnStack) {
+    if (next.kind === "update" && (modal.kind === "settings" || modal.kind === "muse-board")) {
+      modalReturnStack.push(modal);
+    }
     if (modal.kind === "muse-board" && (next.kind === "add" || next.kind === "settings" || next.kind === "rename")) {
       modalReturnStack.push(modal);
     }
@@ -9256,147 +9209,33 @@ function currentProvider(state: ManagerSnapshot): ProviderInfo {
   );
 }
 
+function updateProgressText(): string {
+  const { progress, speed } = updateState;
+  return progress ? formatProgressSummary(progress) + (speed && progress.stage === "downloading" ? ` · ${formatBytes(speed)}/s` : "") : "";
+}
 function renderUpdateModal(): string {
-  const res = updateState.result;
-  const curVer = res ? res.currentVersion : "...";
-  const hasUpdate = Boolean(res?.hasUpdate);
-  const title = hasUpdate
-    ? t("发现新版本 v{0}", escapeHtml(res!.latestVersion))
-    : t("检查更新");
-
-  const versionRow = res
-    ? `
-      <div class="update-version-row">
-        <span class="update-version-pill">${tHtml("当前 v{0}", escapeHtml(curVer))}</span>
-        ${res.activeHotVersion ? `<span class="update-version-pill">${tHtml("当前热更 {0}", escapeHtml(res.activeHotVersion))}</span>` : ""}
-        ${
-          hasUpdate
-            ? `<span>→</span><span class="update-version-pill latest">${tHtml("最新 v{0}", escapeHtml(res.latestVersion))}</span>`
-            : ""
-        }
-        ${res.size ? `<span class="update-size-label">${escapeHtml(formatBytes(res.size))}</span>` : ""}
-      </div>
-    `
-    : `<div class="modal-desc">${tHtml("正在检查版本信息…")}</div>`;
-
-  let bodyHtml = "";
-  if (res?.forceUpdateRequired && res.minSupportedVersion) {
-    const msg = res.minVersionNotice?.trim()
-      ? tBackend(res.minVersionNotice.trim())
-      : t("当前版本过低，请升级至 v{0} 或以上版本后继续使用", res.minSupportedVersion);
-    bodyHtml += `<div class="update-force-banner" role="alert">${escapeHtml(msg)}</div>`;
-  } else if (res?.graceUpdateRequired && res.minSupportedVersion && res.minVersionEnforceAtMs) {
-    const due = new Date(res.minVersionEnforceAtMs).toLocaleString();
-    const msg = res.minVersionNotice?.trim()
-      ? tBackend(res.minVersionNotice.trim())
-      : t("请在 {0} 前升级至 v{1} 或以上版本，到期后旧版本将停止使用", due, res.minSupportedVersion);
-    bodyHtml += `<div class="update-grace-banner" role="alert">${escapeHtml(msg)}</div>`;
-  }
-
-  if (res?.hotUpdateAvailable && !res.forceUpdateRequired && res.hotUpdateVersion) {
-    const changed = res.hotUpdateChangedFiles ?? 0;
-    const total = res.hotUpdateTotalFiles ?? changed;
-    const bytes = formatBytes(res.hotUpdateChangedBytes ?? 0);
-    bodyHtml += `
-      <div class="update-hot-box">
-        <div class="update-hot-title">${tHtml("增量热更新可用：{0}", escapeHtml(res.hotUpdateVersion))}</div>
-        <div class="update-hot-meta">${tHtml("仅下载 {0}/{1} 个变更文件 · {2}，无需重装", changed, total, escapeHtml(bytes))}</div>
-        ${res.hotUpdateNotes?.trim() ? `<div class="update-hot-meta">${escapeHtml(res.hotUpdateNotes.trim())}</div>` : ""}
-        <div>
-          <button id="update-hot-apply-btn" class="btn primary" type="button" ${updateState.checking || updateState.installing ? "disabled" : ""}>${
-            updateState.installing ? t("更新中...") : t("立即增量热更新")
-          }</button>
-        </div>
-      </div>
-    `;
-  }
-  if (updateState.checking && !res) {
-    bodyHtml = `
-      <div class="update-progress-wrap">
-        <div class="update-progress-track"><div class="update-progress-fill indeterminate"></div></div>
-      </div>
-    `;
-  } else if (res) {
-    const noteText = res.releaseNotes.trim();
-    if (hasUpdate) {
-      bodyHtml += `<div class="update-notes">${escapeHtml(noteText || t("包含稳定性改进与问题修复。"))}</div>`;
-      if (!res.downloadUrl) {
-        bodyHtml += `<div class="modal-desc">${tHtml("当前发布尚未包含本平台自动安装包，请点击「发布页」手动下载。")}</div>`;
-      }
-    } else {
-      bodyHtml += `<div class="modal-desc">${escapeHtml(noteText || t("当前已是最新版本。"))}</div>`;
-    }
-  }
-
-  const prog = updateState.progress;
-  const showProgress =
-    prog &&
-    prog.stage !== "error" &&
-    (updateState.installing ||
-      updateState.outcomeStatus === "restarting" ||
-      prog.stage === "ready");
-  if (showProgress) {
-    lastRenderedUpdateStage = prog.stage;
-    const isIndeterminate = prog.percent === null;
-    const widthStyle = isIndeterminate ? "" : `style="width:${Math.max(0, Math.min(100, prog.percent!))}%"`;
-    bodyHtml += `
-      <div class="update-progress-wrap">
-        <div class="update-progress-meta">
-          <span id="update-progress-text">${escapeHtml(tBackend(prog.message))}</span>
-          <span id="update-progress-pct" class="update-progress-pct">${escapeHtml(formatProgressSummary(prog))}</span>
-        </div>
-        <div class="update-progress-track">
-          <div id="update-progress-bar" class="update-progress-fill ${isIndeterminate ? "indeterminate" : ""}" ${widthStyle}></div>
-        </div>
-      </div>
-    `;
-  }
-
-  if (updateState.outcomeMessage) {
-    bodyHtml += `<div class="update-outcome-box">${escapeHtml(tBackend(updateState.outcomeMessage))}</div>`;
-  }
-  if (updateState.error) {
-    bodyHtml += `<div class="update-error-box">${escapeHtml(tBackend(updateState.error))}</div>`;
-  }
-
-  const canInstall = hasUpdate && Boolean(res?.downloadUrl);
-  const disablePrimary =
-    updateState.checking ||
-    updateState.installing ||
-    updateState.outcomeStatus === "restarting";
-  const primaryBtn = canInstall
-    ? `<button id="update-install-btn" class="btn primary" type="button" ${disablePrimary ? "disabled" : ""}>${
-        updateState.installing
-          ? t("更新中...")
-          : updateState.outcomeStatus === "needs_permission"
-            ? t("已授权，继续安装")
-            : snapshot?.platform === "ios"
-              ? t("前往下载 IPA")
-              : t("立即下载并更新")
-      }</button>`
-    : `<button id="update-recheck-btn" class="btn primary" type="button" ${disablePrimary ? "disabled" : ""}>${
-        updateState.checking ? t("检查中...") : t("重新检查")
-      }</button>`;
-
-  const pageBtn = res?.releasePageUrl
-    ? `<button id="update-open-page-btn" class="btn" type="button">${tHtml("发布页")}</button>`
-    : "";
-
-  return `
-    <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
-      <div class="modal-card">
-        <div class="modal-title">${title}</div>
-        ${versionRow}
-        ${bodyHtml}
-        <div class="modal-footer">
-          ${res?.forceUpdateRequired ? "" : `<button id="modal-cancel-btn" class="btn" type="button" ${updateState.installing ? "disabled" : ""}>${tHtml("关闭")}</button>`}
-
-          ${pageBtn}
-          ${primaryBtn}
-        </div>
-      </div>
-    </div>
-  `;
+  const u = updateState, res = u.result;
+  const working = u.downloading || u.installing || u.checking;
+  const title = u.installing ? "正在安装更新" : u.downloading ? "正在下载新版" : u.checking ? "正在检查更新" : u.ready ? "新版已准备好" : u.error ? "更新未完成" : res?.hasUpdate ? "发现新版本" : res ? "已是最新版本" : "软件更新";
+  const date = res?.pubDate?.slice(0,10);
+  const details = [date, res?.size ? formatBytes(res.size) : null].filter(Boolean).join(" · ");
+  const progress = u.progress;
+  const version = escapeHtml(res?.currentVersion || appVersion);
+  const label = u.ready ? "安装并重启" : res?.hasUpdate ? "下载更新" : u.error ? "重试" : "重新检查";
+  const auto = localStorage.getItem("muse.autoUpdates") !== "off";
+  return `<div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-labelledby="mb-update-title">
+    <section class="modal-card mb-update">
+      <header><img src="${boardLogo}" alt=""/><div><small>Muse Board · 软件更新</small>
+        <h2 id="mb-update-title" aria-live="polite">${title}</h2></div></header>
+      <div class="mb-release-version"><span>v${version}</span>${res?.hasUpdate ? `<b>→</b><strong>v${escapeHtml(res.latestVersion)}</strong>` : ""}<small>${escapeHtml(details)}</small></div>
+      ${res?.hasUpdate && res.releaseNotes ? `<div class="mb-release-notes">${escapeHtml(res.releaseNotes)}</div>` : ""}
+      ${working ? `<div class="mb-release-progress"><progress max="100" ${progress?.percent != null ? `value="${progress.percent}"` : ""}></progress><div><span id="update-progress-text">${escapeHtml(progress?.message || (u.checking ? "正在连接 GitHub" : u.installing ? "即将退出当前版本" : "正在确认版本"))}</span><span id="update-progress-pct">${escapeHtml(updateProgressText())}</span></div></div>` : ""}
+      ${u.ready && !u.installing ? `<p class="mb-ready">签名和版本已验证。安装将退出应用，请先保存草稿并确认网页任务已结束。${snapshot?.platform === "windows" ? "免安装版将转为安装版。" : ""}</p>` : ""}
+      ${u.error ? `<p role="alert" class="mb-update-error">${escapeHtml(u.error)}</p>` : ""}
+      <div class="mb-release-prefs"><label><input type="checkbox" id="mb-auto-check" ${auto ? "checked" : ""}/> 自动检查更新</label><button id="update-open-page-btn" type="button">GitHub 发布页 ↗</button></div>
+      <footer><button id="modal-cancel-btn" class="btn" type="button" ${u.installing ? "disabled" : ""}>${u.downloading ? "后台下载" : res?.hasUpdate ? "稍后" : "关闭"}</button>
+      ${!working ? `${res?.hasUpdate && u.error && !u.ready ? '<button id="update-recheck-btn" class="btn" type="button">重新检查</button>' : ""}<button id="${res?.hasUpdate ? "update-install-btn" : "update-recheck-btn"}" class="btn primary" type="button">${label}</button>` : ""}</footer>
+    </section></div>`;
 }
 
 function supportsAccountProxy(platform: ManagerSnapshot["platform"]): boolean {
@@ -11189,7 +11028,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   )
                   .join("")}
                 <div class="settings-nav-footer">
-                  <span class="settings-nav-link">Muse Board · 0.10.1</span>
+                  <button type="button" data-mb-update class="settings-nav-link mb-update-entry">${updateLabel() || "检查更新"} · v${appVersion}</button>
                 </div>
               </aside>
               <div class="settings-content-col">
@@ -18570,12 +18409,7 @@ function render(): void {
   const isGroupsView = viewMode === "groups";
   const anyGroupNeedsAuth = snapshot.groupChats.some(groupHasNeedsAuth);
   const unreadTotal = totalUnreadCount();
-  const hasAppUpdate = Boolean(
-    updateState.result?.hasUpdate ||
-      updateState.result?.hotUpdateAvailable ||
-      updateState.result?.graceUpdateRequired ||
-      updateState.result?.forceUpdateRequired
-  );
+  const hasAppUpdate = Boolean(updateState.result?.hasUpdate);
   const showMobileGroupStage =
     isMobile &&
     isGroupsView &&
@@ -19594,6 +19428,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const next = await invoke<ManagerSnapshot>("set_muse_auto_approval", { uuid, kind, enabled });
       if (acceptSnapshot(next)) updateBoard(next);
     },
+    updates: () => { void openUpdates(); },
+    updateLabel: updateLabel(),
     settings: () => { void openSettingsModal(); },
     close: () => {
       changeDesktopTab("chats");
@@ -26570,23 +26406,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     rerenderPreservingScroll();
   });
 
-  document.querySelector("#update-recheck-btn")?.addEventListener("click", async () => {
-    await runCheckForUpdates(false);
+  document.querySelectorAll("[data-mb-update]").forEach(el => el.addEventListener("click", () => void openUpdates()));
+  document.querySelector("#mb-auto-check")?.addEventListener("change", ev => {
+    localStorage.setItem("muse.autoUpdates", (ev.currentTarget as HTMLInputElement).checked ? "on" : "off");
   });
-
-  document.querySelector("#update-install-btn")?.addEventListener("click", async () => {
-    await runDownloadAndInstall();
-  });
-
-  document.querySelector("#update-hot-apply-btn")?.addEventListener("click", async () => {
-    await runApplyFrontendHotUpdate();
-  });
-
+  document.querySelector("#update-recheck-btn")?.addEventListener("click", () => void runCheckForUpdates(false));
+  document.querySelector("#update-install-btn")?.addEventListener("click", () => void runUpdateAction(updateState.ready ? "install" : "download"));
   document.querySelector("#update-open-page-btn")?.addEventListener("click", async () => {
-    const pageUrl = updateState.result?.releasePageUrl;
-    if (!pageUrl) return;
     try {
-      await invoke("open_external_url", { url: pageUrl });
+      await invoke("open_external_url", { url: "https://github.com/kynnzhou/muse-board/releases" });
     } catch (err) {
       updateState.error = String(err);
       rerenderPreservingScroll();
@@ -32367,32 +32195,27 @@ async function bootstrap(): Promise<void> {
       "listen:desktop-control-progress"
     ),
     withBootTimeout(
-      listen<UpdateProgressEvent>("update-progress", (event) => {
-    const evt = event.payload;
-    updateState.progress = evt;
-    if (evt.stage === "error") {
-      updateState.error = evt.message;
-    }
-    if (modal.kind !== "update") {
-      return;
-    }
-    const barEl = document.querySelector<HTMLElement>("#update-progress-bar");
-    const textEl = document.querySelector<HTMLElement>("#update-progress-text");
-    const pctEl = document.querySelector<HTMLElement>("#update-progress-pct");
-    if (barEl && textEl && pctEl && lastRenderedUpdateStage === evt.stage && evt.stage !== "error") {
-      textEl.textContent = tBackend(evt.message);
-      pctEl.textContent = formatProgressSummary(evt);
-      if (evt.percent === null) {
-        barEl.classList.add("indeterminate");
-        barEl.style.width = "";
-      } else {
-        barEl.classList.remove("indeterminate");
-        barEl.style.width = `${Math.max(0, Math.min(100, evt.percent))}%`;
-      }
-      return;
-    }
-    lastRenderedUpdateStage = evt.stage;
-    rerenderPreservingScroll();
+      listen("muse-check-update", () => void openUpdates()), 3000, "listen:muse-check-update"
+    ),
+    withBootTimeout(
+      listen<UpdateProgressEvent>("update-progress", ({payload: evt}) => {
+        const u = updateState;
+        if (!u.downloading) return;
+        u.progress = evt;
+        const now = performance.now();
+        if (now - u.lastSample >= 250) {
+          u.speed = Math.max(0,evt.downloaded - u.lastBytes) * 1000 / (now - u.lastSample);
+          u.lastSample = now;
+          u.lastBytes = evt.downloaded;
+        }
+        if (modal.kind !== "update") return;
+        const bar = document.querySelector<HTMLProgressElement>(".mb-release-progress progress");
+        if (bar && evt.percent === null) bar.removeAttribute("value");
+        else if (bar) bar.value = evt.percent ?? 0;
+        const text = document.querySelector("#update-progress-text");
+        const percent = document.querySelector("#update-progress-pct");
+        if (text) text.textContent = evt.message;
+        if (percent) percent.textContent = updateProgressText();
       }),
       3000,
       "listen:update-progress"
@@ -32923,7 +32746,7 @@ async function bootstrap(): Promise<void> {
   requestAnimationFrame(handleDesktopLayoutChange);
   void refreshProxyHealth(snapshot.selectedProviderId);
   setTimeout(() => {
-    void runCheckForUpdates(true);
+    void maybeAutoCheckForUpdates();
   }, 3000);
   window.setInterval(() => {
     void maybeAutoCheckForUpdates();
