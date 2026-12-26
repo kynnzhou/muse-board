@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "../scripts/windows/Diagnose.cmd": "Diagnose.cmd"
+    }
+  }
+}

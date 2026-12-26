@@ -35,6 +35,8 @@ mod updater;
 #[path = "desktop_updater.rs"]
 mod updater;
 mod account_verification;
+#[cfg(windows)]
+mod windows_startup;
 
 use platform::ProxyTestResult;
 use session_manager::{
@@ -120,6 +122,10 @@ async fn get_manager_state(mgr: State<'_, Arc<SessionManager>>) -> Result<Manage
 
 #[tauri::command]
 fn mark_manager_ui_painted(app: AppHandle) {
+  #[cfg(windows)]
+  if !MANAGER_UI_MOUNTED.load(Ordering::SeqCst) {
+    windows_startup::trace("ui painted");
+  }
   #[cfg(desktop)]
   MANAGER_UI_MOUNTED.store(true, Ordering::SeqCst);
   if let Ok(dir) = app.path().app_data_dir() {
@@ -1476,7 +1482,7 @@ async fn set_app_language(
     } else {
       ("显示 / 隐藏窗口", "退出 Muse Board", "Muse Board · 多账号任务看板")
     };
-    let items = app.state::<TrayItems>();
+    let Some(items) = app.try_state::<TrayItems>() else { return Ok(()) };
     items.toggle.set_text(toggle).map_err(|err| err.to_string())?;
     items.quit.set_text(quit).map_err(|err| err.to_string())?;
     if let Some(tray) = app.tray_by_id("main-tray") {
@@ -3984,8 +3990,68 @@ fn try_forward_cue_callback_from_cli() -> bool {
   true
 }
 
+#[cfg(desktop)]
+fn setup_tray(app: &tauri::App, win_state_path: &std::path::Path) -> tauri::Result<()> {
+  use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+  use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+  let toggle_item = MenuItem::with_id(app, "tray_toggle", "显示 / 隐藏窗口", true, None::<&str>)?;
+  let update_item = MenuItem::with_id(app, "tray_update", "检查更新…", true, None::<&str>)?;
+  let sep_item = PredefinedMenuItem::separator(app)?;
+  let quit_item = MenuItem::with_id(app, "tray_quit", "退出 Muse Board", true, None::<&str>)?;
+  let tray_menu = Menu::with_items(app, &[&toggle_item, &update_item, &sep_item, &quit_item])?;
+  let tray_icon = match app.default_window_icon().cloned() {
+    Some(icon) => icon,
+    None => tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))?,
+  };
+  let win_state_path_tray = win_state_path.to_owned();
+  let _tray = TrayIconBuilder::with_id("main-tray")
+    .icon(tray_icon)
+    .menu(&tray_menu)
+    .tooltip("Muse Board · 多账号任务看板")
+    .show_menu_on_left_click(false)
+    .on_menu_event(move |app_handle, event| match event.id().as_ref() {
+      "tray_toggle" => SessionManager::toggle_main_window(app_handle),
+      "tray_update" => {
+        use tauri::Emitter;
+        if let Some(win) = app_handle.get_window("main") {
+          let _ = win.unminimize();
+          let _ = win.show();
+          let _ = win.set_focus();
+        }
+        let _ = app_handle.emit_to("manager", "muse-check-update", ());
+      }
+      "tray_quit" => {
+        if let Some(win) = app_handle.get_window("main") {
+          save_desktop_window_state(&win, &win_state_path_tray);
+        }
+        QUIT_REQUESTED.store(true, Ordering::SeqCst);
+        app_handle.exit(0);
+      }
+      _ => {}
+    })
+    .on_tray_icon_event(|tray, event| {
+      if let TrayIconEvent::Click {
+        button: MouseButton::Left,
+        button_state: MouseButtonState::Up,
+        ..
+      } = event
+      {
+        SessionManager::toggle_main_window(tray.app_handle());
+      }
+    })
+    .build(app)?;
+  app.manage(TrayItems {
+    toggle: toggle_item,
+    quit: quit_item,
+  });
+  Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+  #[cfg(windows)]
+  windows_startup::init();
   let _ = crate::platform::default_rustls_crypto_provider().install_default();
   #[cfg(desktop)]
   if try_forward_cue_callback_from_cli() {
@@ -4001,6 +4067,8 @@ pub fn run() {
       tauri::async_runtime::set(rt.handle().clone());
     });
 
+  #[cfg(windows)]
+  windows_startup::trace("runtime initialized");
   let builder = tauri::Builder::default();
   #[cfg(desktop)]
   let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
@@ -4055,6 +4123,8 @@ pub fn run() {
 
   #[cfg(desktop)]
   let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+    #[cfg(windows)]
+    windows_startup::trace("existing instance activated");
     if let Some(cb_url) = extract_cue_callback_arg(args.iter().map(|s| s.as_str())) {
       if let Some(mgr) = app.try_state::<Arc<SessionManager>>() {
         let mgr_cb = Arc::clone(&mgr);
@@ -4083,8 +4153,26 @@ pub fn run() {
 
   let builder = extensions::register_plugins(builder);
 
+  #[cfg(windows)]
+  windows_startup::trace("initializing desktop plugins");
   builder
     .setup(|app| {
+      #[cfg(windows)]
+      {
+        windows_startup::trace("checking WebView2");
+        match tauri::webview_version() {
+          Ok(v) => {
+            let version: String = v.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+            windows_startup::trace(&format!("WebView2 {version}"));
+          }
+          Err(err) => {
+            windows_startup::trace("WebView2 unavailable");
+            windows_startup::report("未检测到可用的 Microsoft Edge WebView2 运行时。请安装或修复 WebView2 Evergreen 后重试。");
+            return Err(err.into());
+          }
+        }
+        windows_startup::trace("loading local settings");
+      }
       let app_data_dir = app.path().app_data_dir()?;
       let cleanup_dir = app_data_dir.clone();
       #[cfg(desktop)]
@@ -4095,61 +4183,19 @@ pub fn run() {
 
       #[cfg(desktop)]
       {
-        use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-        use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-
-        let toggle_item = MenuItem::with_id(app, "tray_toggle", "显示 / 隐藏窗口", true, None::<&str>)?;
-        let update_item = MenuItem::with_id(app, "tray_update", "检查更新…", true, None::<&str>)?;
-        let sep_item = PredefinedMenuItem::separator(app)?;
-        let quit_item = MenuItem::with_id(app, "tray_quit", "退出 Muse Board", true, None::<&str>)?;
-        let tray_menu = Menu::with_items(app, &[&toggle_item, &update_item, &sep_item, &quit_item])?;
-        let tray_icon = match app.default_window_icon().cloned() {
-          Some(icon) => icon,
-          None => tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))?,
-        };
-        let win_state_path_tray = win_state_path.clone();
-        let _tray = TrayIconBuilder::with_id("main-tray")
-          .icon(tray_icon)
-          .menu(&tray_menu)
-          .tooltip("Muse Board · 多账号任务看板")
-          .show_menu_on_left_click(false)
-          .on_menu_event(move |app_handle, event| match event.id().as_ref() {
-            "tray_toggle" => SessionManager::toggle_main_window(app_handle),
-            "tray_update" => {
-              use tauri::Emitter;
-              if let Some(win) = app_handle.get_window("main") {
-                let _ = win.unminimize();
-                let _ = win.show();
-                let _ = win.set_focus();
-              }
-              let _ = app_handle.emit_to("manager", "muse-check-update", ());
-            }
-            "tray_quit" => {
-              if let Some(win) = app_handle.get_window("main") {
-                save_desktop_window_state(&win, &win_state_path_tray);
-              }
-              QUIT_REQUESTED.store(true, Ordering::SeqCst);
-              app_handle.exit(0);
-            }
-            _ => {}
-          })
-          .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-              button: MouseButton::Left,
-              button_state: MouseButtonState::Up,
-              ..
-            } = event
-            {
-              SessionManager::toggle_main_window(tray.app_handle());
-            }
-          })
-          .build(app)?;
-        app.manage(TrayItems {
-          toggle: toggle_item,
-          quit: quit_item,
-        });
+        #[cfg(windows)]
+        windows_startup::trace("initializing tray");
+        let tray_result = setup_tray(app, &win_state_path);
+        #[cfg(windows)]
+        if tray_result.is_err() {
+          windows_startup::trace("tray unavailable, continuing without it");
+        }
+        #[cfg(not(windows))]
+        tray_result?;
         #[cfg(target_os = "macos")]
         platform::disable_macos_app_nap();
+        #[cfg(windows)]
+        windows_startup::trace("registering shortcuts");
         SessionManager::register_desktop_stop_shortcut(app.handle());
 
         let saved_win_state = load_desktop_window_state(&win_state_path);
@@ -4173,7 +4219,11 @@ pub fn run() {
           .hidden_title(true);
         #[cfg(windows)]
         let main_window_builder = main_window_builder.decorations(false);
+        #[cfg(windows)]
+        windows_startup::trace("creating window");
         let main_window = main_window_builder.build()?;
+        #[cfg(windows)]
+        windows_startup::trace("window created");
         if let Some(monitor) = main_window
           .current_monitor()
           .ok()
@@ -4224,6 +4274,8 @@ pub fn run() {
         #[cfg(windows)]
         let win_use_sw = platform::windows_manager_should_use_sw_render(&win_wv_base_dir);
         #[cfg(windows)]
+        windows_startup::trace(if win_use_sw { "starting WebView2 fallback" } else { "starting WebView2" });
+        #[cfg(windows)]
         let win_sw_flag_path = platform::windows_manager_sw_flag_path(&win_wv_base_dir);
 
         let build_manager_wv = |#[allow(unused_variables)] sw_mode: bool| {
@@ -4271,21 +4323,24 @@ pub fn run() {
           init_child_size,
         ) {
           Ok(wv) => (win_use_sw, wv),
-          Err(_) if !win_use_sw => {
+          Err(err) if !win_use_sw => {
+            windows_startup::webview_error(&err);
+            windows_startup::trace("retrying WebView2 with software rendering");
+            let fallback = main_window.add_child(
+              build_manager_wv(true),
+              tauri::PhysicalPosition::new(0, 0),
+              init_child_size,
+            ).inspect_err(windows_startup::webview_error)?;
             if let Some(parent) = win_sw_flag_path.parent() {
               let _ = std::fs::create_dir_all(parent);
             }
             let _ = std::fs::write(&win_sw_flag_path, b"1");
-            (
-              true,
-              main_window.add_child(
-                build_manager_wv(true),
-                tauri::PhysicalPosition::new(0, 0),
-                init_child_size,
-              )?,
-            )
+            (true, fallback)
           }
-          Err(err) => return Err(err.into()),
+          Err(err) => {
+            windows_startup::webview_error(&err);
+            return Err(err.into());
+          }
         };
         #[cfg(not(windows))]
         let _manager_wv = main_window.add_child(
@@ -4303,6 +4358,7 @@ pub fn run() {
         )?;
         #[cfg(windows)]
         {
+          windows_startup::trace("WebView2 created");
           let sw_recreate_started = Arc::new(AtomicBool::new(win_in_sw));
           let trigger_sw_recreate: Arc<dyn Fn() + Send + Sync> = {
             let app_rec = app.handle().clone();
@@ -4468,7 +4524,10 @@ pub fn run() {
               save_desktop_window_state(&win, &win_state_path_evt);
             }
             mgr_for_resize.trigger_telemetry_flush();
-            if !QUIT_REQUESTED.load(Ordering::SeqCst) && mgr_for_resize.minimize_to_tray_enabled() {
+            if !QUIT_REQUESTED.load(Ordering::SeqCst)
+              && mgr_for_resize.minimize_to_tray_enabled()
+              && app_for_resize.try_state::<TrayItems>().is_some()
+            {
               api.prevent_close();
               mgr_for_resize.set_main_window_focused(false);
               if let Some(win) = app_for_resize.get_window("main") {
@@ -4542,6 +4601,8 @@ pub fn run() {
           site_adapters::sync_remote_adapters(adapters_dir).await;
         });
       }
+      #[cfg(windows)]
+      windows_startup::trace("starting background tasks");
       session_mgr.start_observability_loop();
       tauri::async_runtime::spawn(async move {
         mgr_for_boot.run_startup_tasks(&app_for_boot).await;
@@ -4741,9 +4802,21 @@ pub fn run() {
       submit_diagnostic_report,
     ])
     .build(tauri::generate_context!())
-    .expect("error while building tauri application")
+    .unwrap_or_else(|err| {
+      #[cfg(windows)]
+      {
+        windows_startup::trace("desktop initialization failed");
+        if let tauri::Error::PluginInitialization(name, _) = &err {
+          windows_startup::trace(&format!("failed plugin={name}"));
+        }
+        windows_startup::report("桌面组件初始化失败。请在任务管理器中确认旧版已退出。");
+      }
+      panic!("error while building tauri application: {err}")
+    })
     .run(|app_handle, event| {
       if matches!(event, tauri::RunEvent::Exit) {
+        #[cfg(windows)]
+        windows_startup::trace("normal exit");
         #[cfg(desktop)]
         if let Some(mgr) = app_handle.try_state::<Arc<SessionManager>>() {
           mgr.shutdown_local_services();

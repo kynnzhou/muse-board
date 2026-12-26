@@ -6,10 +6,12 @@ import {
 } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Tabs from "@radix-ui/react-tabs";
+import { Team } from "./Team";
 import { Button } from "./Button";
 import { reviewMessages } from "./review";
 import {
   ArrowUpRight,
+  BookOpen,
   Check,
   ChevronRight,
   Circle,
@@ -160,7 +162,8 @@ export function Board({
   const [filter, setFilter] = useState("全部"),
     [query, setQuery] = useState(""),
     [list, setList] = useState(false),
-    [accounts, setAccounts] = useState(false);
+    [accounts, setAccounts] = useState(false),
+    [team, setTeam] = useState(false);
   const [selected, select] = useState(""),
     [collapsed, collapse] = useState(false),
     [detail, showDetail] = useState(true),
@@ -176,6 +179,7 @@ export function Board({
   // An explicit session shortcut selects its destination once, preserving later edits.
   useEffect(() => {
     if (!open || !entry) return;
+    setTeam(false);
     setAccounts(entry.account !== undefined);
     setQuery("");
     setFilter("全部");
@@ -225,7 +229,7 @@ export function Board({
   useEffect(() => {
     if (!open || modal) return;
     const key = (ev: KeyboardEvent) => {
-      if (ev.isComposing || ev.defaultPrevented) return;
+      if (ev.isComposing || ev.defaultPrevented || document.querySelector(".team-dialog")) return;
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
         ev.preventDefault();
         showDrawer(false);
@@ -267,7 +271,7 @@ export function Board({
       drafts[id]?.trim()
     );
   });
-  const activeDetail = current && (compact ? drawer : detail);
+  const activeDetail = !team && current && (compact ? drawer : detail);
   const art = (r: Job) => "mb-art art-" + (rows.indexOf(r) % 6);
   function reset() {
     setQuery("");
@@ -276,6 +280,7 @@ export function Board({
   }
   function navigate(value: boolean) {
     reset();
+    setTeam(false);
     setAccounts(value);
     showDrawer(false);
   }
@@ -288,10 +293,11 @@ export function Board({
     setDrafts((d) => ({ ...d, [id]: text }));
   }
   function retract(r: Job) {
-    edit(idOf(r), r.prompt);
+    const restore = queue.canRestore(idOf(r));
+    if (restore) edit(idOf(r), r.prompt);
     queue.remove(idOf(r));
     reset();
-    notify("已撤回，内容保留在草稿中");
+    notify(restore ? "已撤回，内容保留在草稿中" : "已撤回团队中心请求");
   }
   function check(jobs: Job[]) {
     const ids = jobs.map(idOf);
@@ -627,7 +633,7 @@ export function Board({
           <Button
             variant="link"
             aria-label="任务工作台"
-            aria-pressed={!accounts}
+            aria-pressed={!team && !accounts}
             onClick={() => navigate(false)}
           >
             <LayoutGrid />
@@ -636,12 +642,16 @@ export function Board({
           <Button
             variant="link"
             aria-label="账号管理"
-            aria-pressed={accounts}
+            aria-pressed={!team && accounts}
             onClick={() => navigate(true)}
           >
             <UsersRound />
             <span>账号管理</span>
           </Button>
+          {!demo && <Button variant="link" aria-label="团队中心" aria-pressed={team}
+            onClick={() => { reset(); setTeam(true); showDrawer(false); }}>
+            <BookOpen /><span>团队中心</span>
+          </Button>}
           {demo && (
             <Button
               variant="link"
@@ -675,9 +685,10 @@ export function Board({
               key={idOf(r)}
               variant="link"
               title={name(r)}
+              aria-pressed={team ? idOf(r) === (find(selected) || rows[0]).account.uuid : undefined}
               onClick={() => {
                 reset();
-                inspect(r);
+                if (team) select(idOf(r)); else inspect(r);
               }}
             >
               <span className={art(r)} />
@@ -725,14 +736,14 @@ export function Board({
         <div className="mb-crumb">
           工作空间
           <ChevronRight />
-          <strong>{accounts ? "账号管理" : "任务工作台"}</strong>
+          <strong>{team ? "团队中心" : accounts ? "账号管理" : "任务工作台"}</strong>
         </div>
         <label className="mb-search">
           <Search />
           <input
             ref={search}
-            placeholder="搜索账号或任务"
-            aria-label="搜索账号或任务"
+            placeholder={team ? "搜索当前资料" : "搜索账号或任务"}
+            aria-label={team ? "搜索当前资料" : "搜索账号或任务"}
             value={query}
             onChange={(ev) => setQuery(ev.target.value)}
           />
@@ -765,7 +776,7 @@ export function Board({
           variant="icon"
           aria-label="切换详情"
           aria-pressed={!!activeDetail}
-          disabled={!current}
+          disabled={!current || team}
           onClick={() => (compact ? showDrawer(!drawer) : showDetail(!detail))}
         >
           <PanelRight />
@@ -796,6 +807,7 @@ export function Board({
           </div>
         )}
       </header>
+      {team ? <Team queue={queue} rows={rows} selected={selected} select={select} query={query} clear={reset} notify={notify} add={add} /> :
       <main className="mb-main">
         <div className="mb-heading">
           <h1>{accounts ? "账号管理" : "任务工作台"}</h1>
@@ -894,7 +906,7 @@ export function Board({
             </div>
           )}
         </div>
-      </main>
+      </main>}
       {activeDetail && (
         <>
           {compact && (

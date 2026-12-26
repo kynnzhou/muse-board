@@ -5,6 +5,7 @@ SetCompressor /SOLID lzma
 !include FileFunc.nsh
 Var UpdateMode
 Var RestartMode
+Var PreviousDir
 !include x64.nsh
 !include WinVer.nsh
 !define AppKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\local.muse.taskboard"
@@ -21,9 +22,13 @@ VIAddVersionKey "LegalCopyright" "See LICENSE.txt"
 !define MUI_ICON "icon.ico"
 !define MUI_UNICON "icon.ico"
 !define MUI_WELCOMEPAGE_TITLE "安装 Muse Board"
-!define MUI_WELCOMEPAGE_TEXT "将为当前用户安装 Muse Board ${VERSION}（x64）。请先从系统托盘退出正在运行的版本。$\r$\n$\r$\n如果缺少 Microsoft Edge WebView2 运行时，安装程序将联网安装该组件。$\r$\n$\r$\n安装路径为 $INSTDIR。"
+!define MUI_WELCOMEPAGE_TEXT "将为当前用户安装 Muse Board ${VERSION}（x64）。请先从系统托盘退出正在运行的版本。$\r$\n$\r$\n如果缺少 Microsoft Edge WebView2 运行时，安装程序将联网安装该组件。$\r$\n$\r$\n下一步可选择安装目录。更换安装目录不会迁移或删除账号资料。"
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipUpdatePage
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_DIRECTORYPAGE_TEXT_TOP "请选择 Muse Board 的专用文件夹，可点击“浏览”更换磁盘或目录。更换安装位置时旧程序文件会保留，请使用新的开始菜单快捷方式。"
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipUpdatePage
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE CheckDirectory
+!insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\Muse Board.exe"
 !define MUI_FINISHPAGE_SHOWREADME
@@ -36,6 +41,11 @@ VIAddVersionKey "LegalCopyright" "See LICENSE.txt"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 Function .onInit
   SetShellVarContext current
+  SetRegView 64
+  ReadRegStr $PreviousDir HKCU "${AppKey}" "InstallLocation"
+  ${If} $PreviousDir != ""
+    StrCpy $INSTDIR "$PreviousDir"
+  ${EndIf}
   ${GetParameters} $0
   ClearErrors
   ${GetOptions} $0 "/UPDATE" $1
@@ -65,6 +75,41 @@ Function .onInstSuccess
     SetOutPath "$INSTDIR"
     Exec '"$INSTDIR\Muse Board.exe"'
   ${EndIf}
+FunctionEnd
+Function CheckDirectory
+  ${GetRoot} "$INSTDIR" $0
+  ${If} $0 == ""
+  ${OrIf} $INSTDIR == "$0"
+  ${OrIf} $INSTDIR == "$0\"
+    MessageBox MB_ICONSTOP "请选择磁盘下的专用文件夹，例如 D:\Apps\Muse Board。" /SD IDOK
+    Abort
+  ${EndIf}
+  ; Do not overwrite another application's uninstaller or shared files.
+  ${If} $INSTDIR != $PreviousDir
+    FindFirst $1 $2 "$INSTDIR\*"
+    loop:
+      StrCmp $2 "" done
+      StrCmp $2 "." next
+      StrCmp $2 ".." next
+      FindClose $1
+      MessageBox MB_ICONSTOP "文件夹不为空。请新建一个专用文件夹，或选择已安装的 Muse Board 目录。" /SD IDOK
+      Abort
+    next:
+      FindNext $1 $2
+      Goto loop
+    done:
+      FindClose $1
+  ${EndIf}
+  ClearErrors
+  CreateDirectory "$INSTDIR"
+  IfErrors badDir
+  GetTempFileName $0 "$INSTDIR"
+  IfErrors badDir
+  Delete "$0"
+  Return
+  badDir:
+    MessageBox MB_ICONSTOP "当前用户无法写入此目录。请选择有写入权限的文件夹。" /SD IDOK
+    Abort
 FunctionEnd
 Function WaitForExit
   StrCpy $1 100
@@ -105,6 +150,7 @@ Function DetectRuntime
   ${EndIf}
 FunctionEnd
 Section
+  Call CheckDirectory
   Call WaitForExit
   Call DetectRuntime
   ${If} $0 == ""
@@ -127,8 +173,15 @@ Section
   File "payload\DeskBase-LICENSE.txt"
   File "payload\MUSE-BOARD.md"
   File "payload\使用说明.txt"
+  File "payload\Diagnose.cmd"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\Muse Board.lnk" "$INSTDIR\Muse Board.exe"
+  CreateShortcut "$SMPROGRAMS\Muse Board 启动诊断.lnk" "$INSTDIR\Diagnose.cmd"
+  ${If} $PreviousDir != ""
+  ${AndIf} $PreviousDir != $INSTDIR
+  ${AndIf} ${FileExists} "$DESKTOP\Muse Board.lnk"
+    Call DesktopLink
+  ${EndIf}
   WriteRegStr HKCU "${AppKey}" "DisplayName" "Muse Board"
   WriteRegStr HKCU "${AppKey}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${AppKey}" "DisplayIcon" '"$INSTDIR\Muse Board.exe",0'
@@ -144,8 +197,14 @@ Section "Uninstall"
   IfFileExists "$INSTDIR\Muse Board.exe" 0 +3
     MessageBox MB_ICONSTOP "请从托盘完全退出 Muse Board 后重试。" /SD IDOK
     Abort
-  Delete "$SMPROGRAMS\Muse Board.lnk"
-  Delete "$DESKTOP\Muse Board.lnk"
+  ReadRegStr $0 HKCU "${AppKey}" "InstallLocation"
+  ${If} $INSTDIR == $0
+    Delete "$SMPROGRAMS\Muse Board.lnk"
+    Delete "$SMPROGRAMS\Muse Board 启动诊断.lnk"
+    Delete "$DESKTOP\Muse Board.lnk"
+    DeleteRegKey HKCU "${AppKey}"
+  ${EndIf}
+  Delete "$INSTDIR\Diagnose.cmd"
   Delete "$INSTDIR\WebView2Loader.dll"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\DeskBase-LICENSE.txt"
@@ -153,5 +212,4 @@ Section "Uninstall"
   Delete "$INSTDIR\使用说明.txt"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
-  DeleteRegKey HKCU "${AppKey}"
 SectionEnd
