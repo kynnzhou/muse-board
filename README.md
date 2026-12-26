@@ -2,6 +2,7 @@
 
 用于在 macOS 和 Windows 管理多个 Muse 账号、并行派发任务及查看后台审批状态。
 
+- [协作指南](CONTRIBUTING.md) · 任务分支从 dev 创建，日常 PR 提交到 dev
 - [使用与构建指南](MUSE-BOARD.md)
 - [数据与网络说明](PRIVACY.md)
 - [许可文本](LICENSE)
