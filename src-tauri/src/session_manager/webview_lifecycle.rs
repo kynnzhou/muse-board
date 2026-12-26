@@ -171,7 +171,7 @@ impl SessionManager {
     }
     #[cfg(target_os = "macos")]
     if let Some(win) = app.get_window("main") {
-      platform::position_macos_traffic_lights(&win, 28.0 * factor, 39.0 * factor);
+      platform::position_macos_traffic_lights(&win, factor);
     }
     #[cfg(target_os = "ios")]
     {

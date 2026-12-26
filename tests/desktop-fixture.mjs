@@ -1,6 +1,6 @@
 export async function setupDesktop(page, session = false) {
   await page.addInitScript(
-    ({ platform, session }) => {
+    ({ platform, session, uiZoomPercent }) => {
       const accounts = Array.from({ length: 5 }, (_, i) => ({
         uuid: "row-" + i,
         providerId: "muse",
@@ -55,6 +55,7 @@ export async function setupDesktop(page, session = false) {
         notice: null,
         modalActive: false,
         settings: {
+          uiZoomPercent,
           globalShortcut: "",
           autoApprove: false,
           isolateSameProxyKeepAlive: true,
@@ -179,6 +180,6 @@ export async function setupDesktop(page, session = false) {
         },
       };
     },
-    { platform: process.env.BOARD_PLATFORM || "macos", session },
+    { platform: process.env.BOARD_PLATFORM || "macos", session, uiZoomPercent: Number(process.env.BOARD_ZOOM || 100) },
   );
 }

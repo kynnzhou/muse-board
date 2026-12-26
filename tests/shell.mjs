@@ -68,6 +68,17 @@ try {
     await page.screenshot({ path: shots + "/" + name + ".png" });
   };
   await snap("session");
+  const bar = await page.locator(".glass-topbar").boundingBox();
+  const logo = await page.locator(".glass-topbar-brand-img").boundingBox();
+  assert.equal(bar.height, 54);
+  assert.ok(Math.abs(logo.y + logo.height / 2 - (bar.y + bar.height / 2)) <= 1);
+  if ((process.env.BOARD_PLATFORM || "macos") === "macos") {
+    const zoom = Number(process.env.BOARD_ZOOM || 100) / 100;
+    const rightEdge = 28 * zoom + 2 * 20 + 14;
+    assert.ok(logo.x * zoom - rightEdge >= 9.9, "Logo must clear native window buttons");
+  } else {
+    assert.equal(logo.x, 14);
+  }
   assert.equal(await page.locator(".mb-session").count(), 5);
   const allText = await page.locator("body").innerText();
   assert.doesNotMatch(

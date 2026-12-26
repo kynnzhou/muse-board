@@ -1664,7 +1664,7 @@ mod macos_traffic_lights {
     }
     let titlebar_container: *mut AnyObject = msg_send![titlebar_view, superview];
     let win_frame: NSRect = msg_send![ns_window, frame];
-    let container_h = (center_y + 25.0).max(52.0);
+    let container_h = 2.0 * center_y;
     let rect_differs = |a: NSRect, b: NSRect| {
       (a.origin.x - b.origin.x).abs() > 0.25
         || (a.origin.y - b.origin.y).abs() > 0.25
@@ -2003,7 +2003,11 @@ mod macos_traffic_lights {
 }
 
 #[cfg(target_os = "macos")]
-pub fn position_macos_traffic_lights(window: &tauri::Window, x: f64, center_y: f64) {
+pub fn position_macos_traffic_lights(window: &tauri::Window, zoom: f64) {
+  // Match .glass-topbar in src/board/shell.css. AppKit uses points, independent of Retina scale.
+  const TOPBAR_HEIGHT: f64 = 54.0;
+  let x = 28.0 * zoom;
+  let center_y = TOPBAR_HEIGHT * 0.5 * zoom;
   let win_clone = window.clone();
   let _ = window.run_on_main_thread(move || unsafe {
     let Ok(raw_win) = win_clone.ns_window() else {

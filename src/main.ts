@@ -3437,6 +3437,10 @@ async function applyFrontendUiZoom(zoomPercent: number, persist: boolean): Promi
       zoomPercent: clamped,
       persist,
     });
+    if (snapshot?.platform === "macos") {
+      document.querySelector<HTMLElement>(".desktop-shell.wx-desktop")?.style
+        .setProperty("--wx-topbar-pl", topbarLeftPadding(clamped) + "px");
+    }
     if (persist) {
       snapshot = nextSnap;
       syncViewModeFromSnapshot(nextSnap);
@@ -3515,6 +3519,13 @@ function syncDesktopLeftPaneWidthToBackend(immediate = false): void {
   }
 }
 
+function topbarLeftPadding(zoomPercent?: number): number {
+  if (snapshot?.platform !== "macos") return 14;
+  // AppKit scales the left inset with the UI, but the 54pt button group stays fixed.
+  const zoom = clampUiZoomPercent(zoomPercent) / 100;
+  return Math.max(92, Math.ceil(28 + (54 + 10) / zoom));
+}
+
 function applyDesktopSidebarDom(animate = false): void {
   const shell = document.querySelector<HTMLElement>(".desktop-shell.wx-desktop");
   if (!shell) return;
@@ -3536,8 +3547,9 @@ function applyDesktopSidebarDom(animate = false): void {
 
   const rw = getEffectiveRailWidth();
   const lw = getEffectiveListWidth();
-  const isMac = snapshot?.platform === "macos";
-  const topbarPl = isMac ? 92 : 14;
+  const topbarPl = topbarLeftPadding(
+    modal.kind === "settings" ? modal.uiZoomPercent : snapshot?.settings.uiZoomPercent,
+  );
   const listSearchPl = 10;
   const stageHeaderPl = 14;
 

@@ -4214,11 +4214,7 @@ pub fn run() {
         }
         let initial_zoom = session_mgr.ui_zoom_factor();
         #[cfg(target_os = "macos")]
-        platform::position_macos_traffic_lights(
-          &main_window,
-          28.0 * initial_zoom,
-          39.0 * initial_zoom,
-        );
+        platform::position_macos_traffic_lights(&main_window, initial_zoom);
 
         #[cfg(windows)]
         let win_wv_base_dir = app
@@ -4426,8 +4422,7 @@ pub fn run() {
           | tauri::WindowEvent::ScaleFactorChanged { .. } => {
             #[cfg(target_os = "macos")]
             if let Some(win) = app_for_resize.get_window("main") {
-              let z = mgr_for_resize.ui_zoom_factor();
-              platform::position_macos_traffic_lights(&win, 28.0 * z, 39.0 * z);
+              platform::position_macos_traffic_lights(&win, mgr_for_resize.ui_zoom_factor());
             }
             let seq = resize_seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
             let seq_ref = Arc::clone(&resize_seq);
@@ -4456,8 +4451,7 @@ pub fn run() {
             mgr_for_resize.set_main_window_focused(*focused);
             #[cfg(target_os = "macos")]
             if let Some(win) = app_for_resize.get_window("main") {
-              let z = mgr_for_resize.ui_zoom_factor();
-              platform::position_macos_traffic_lights(&win, 28.0 * z, 39.0 * z);
+              platform::position_macos_traffic_lights(&win, mgr_for_resize.ui_zoom_factor());
             }
             if *focused {
               let app_inner = app_for_resize.clone();

@@ -393,7 +393,8 @@ mod tests {
     let folder = std::path::PathBuf::from(std::env::var_os("MUSE_TEST_RELEASE").unwrap());
     let manifest: serde_json::Value =
       serde_json::from_slice(&std::fs::read(folder.join("updater.json")).unwrap()).unwrap();
-    let app = mock_app("0.0.1");
+    let from = std::env::var("MUSE_TEST_FROM_VERSION").unwrap_or_else(|_| "0.0.1".into());
+    let app = mock_app(&from);
     let tmp = tempfile::tempdir().unwrap();
     let bundle = tmp.path().join("Muse Board.app");
     let exe = bundle.join("Contents/MacOS/multi-agent-account-manager");
@@ -442,6 +443,22 @@ mod tests {
     let app = mock_app(env!("CARGO_PKG_VERSION"));
     let raw = tauri::async_runtime::block_on(async { manifest(&client().unwrap()).await.unwrap() });
     assert_eq!(raw["version"], env!("CARGO_PKG_VERSION"));
+    if let Ok(from) = std::env::var("MUSE_TEST_FROM_VERSION") {
+      let previous = mock_app(&from);
+      for key in ["darwin-aarch64", "windows-x86_64"] {
+        let update = previous
+          .updater_builder()
+          .target(key)
+          .build()
+          .unwrap()
+          .restore_update(raw.clone())
+          .unwrap()
+          .expect("previous version should discover the published update");
+        assert_eq!(update.version, env!("CARGO_PKG_VERSION"));
+        validate_asset(key, &update.version, update.download_url.as_str()).unwrap();
+        println!("{key} {from} -> {}", update.version);
+      }
+    }
     assert!(app
       .updater()
       .unwrap()
