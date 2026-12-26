@@ -11189,7 +11189,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   )
                   .join("")}
                 <div class="settings-nav-footer">
-                  <span class="settings-nav-link">Muse Board · 0.10.0</span>
+                  <span class="settings-nav-link">Muse Board · 0.10.1</span>
                 </div>
               </aside>
               <div class="settings-content-col">

@@ -121,6 +121,36 @@ export async function setupDesktop(page, session = false) {
             state.stateVersion++;
             return structuredClone(state);
           }
+          if (cmd === "create_group_chat") {
+            const group = {
+              id: "group-" + state.groupChats.length,
+              name: args.name,
+              members: args.members,
+              messages: [],
+              workflowMode: "parallel",
+              maxRelayHops: 2,
+              commander: null,
+              createdAtMs: Date.now(),
+              sharedSkills: [],
+              memberRoles: [],
+              threadBindings: [],
+            };
+            state.groupChats.push(group);
+            state.activeAccount = null;
+            state.activeGroupId = group.id;
+            state.stateVersion++;
+            window.actions.push({ cmd, args });
+            return structuredClone(state);
+          }
+          if (cmd === "update_group_workflow") {
+            const group = state.groupChats.find((g) => g.id === args.groupId);
+            group.workflowMode = args.workflowMode;
+            group.maxRelayHops = args.maxRelayHops;
+            group.commander = args.commander ?? group.members[0];
+            state.stateVersion++;
+            window.actions.push({ cmd, args });
+            return structuredClone(state);
+          }
           if (cmd === "send_direct_message") {
             window.calls.push(args);
             state.stateVersion++;

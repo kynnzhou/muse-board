@@ -168,6 +168,45 @@ try {
   await page.locator(".mb-shield").click();
   await board();
   await page.locator(".mb-detail .mb-person").getByText("文章002").waitFor();
+  await click("会话中心");
+  await page.locator(".mb-platforms summary").click();
+  await page.locator('[data-chat-filter="all"]').click();
+  const plus = page.locator("#desktop-quick-plus-btn");
+  const menu = page.locator(".wx-plus-menu");
+  const create = menu.getByText("发起多 AI 群聊", { exact: true });
+  const dialog = page.locator(".group-modal-card");
+  await plus.click();
+  await page.locator("#desktop-quick-backdrop").click({ position: { x: 5, y: 30 } });
+  await menu.waitFor({ state: "hidden" });
+  for (const width of [760, 1360]) {
+    await page.setViewportSize({ width, height: width === 760 ? 520 : 860 });
+    await plus.click();
+    // Real pointer clicks must reach the menu above its transparent backdrop.
+    await create.click();
+    await dialog.waitFor();
+    assert.equal(await dialog.locator("[data-toggle-group-member]").count(), 4);
+    if (width === 760) await dialog.locator("#modal-cancel-btn").click();
+  }
+  await dialog.locator("#modal-group-name-input").fill("开发组");
+  for (let i = 0; i < 4; i++) {
+    await dialog.locator(`[data-member-uuid="row-${i}"]`).click();
+  }
+  await snap("group-create");
+  await dialog.locator("#modal-confirm-btn").click();
+  await dialog.waitFor({ state: "hidden" });
+  await page.locator('[data-workflow-mode="commander"]').click();
+  const commander = page.locator("#group-commander-select");
+  await commander.selectOption("muse::row-1");
+  await page.locator('[data-relay-hops="5"]').click();
+  await page.locator('[data-relay-hops="5"].active').waitFor();
+  assert.equal(await commander.inputValue(), "muse::row-1");
+  const actions = await page.evaluate(() => window.actions);
+  const groups = actions.filter((item) => item.cmd === "create_group_chat");
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].args.name, "开发组");
+  assert.equal(groups[0].args.members.length, 4);
+  assert.deepEqual(actions.at(-1).args.commander, { providerId: "muse", uuid: "row-1" });
+  await snap("group-commander");
   assert.deepEqual(errors, []);
   console.log("SHELL PASS");
 } catch (e) {

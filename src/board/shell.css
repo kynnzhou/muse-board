@@ -579,10 +579,13 @@
 .wx-desktop .wx-stage-actions {
   gap: 5px;
 }
+/* Keep the quick menu above its backdrop using the paired layers in styles.css. */
 .wx-desktop .wx-plus-menu {
-  top: 48px;
-  right: 10px;
-  z-index: 10;
+  max-height: calc(100% - 60px);
+  overflow-y: auto;
+}
+.wx-desktop .wx-plus-menu > * {
+  flex-shrink: 0;
 }
 @container (max-width:260px) {
   .wx-desktop .mb-session-main {
