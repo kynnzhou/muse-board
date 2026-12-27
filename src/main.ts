@@ -56,6 +56,7 @@ if (typeof window !== "undefined") {
 }
 import "./styles.css";
 import "./board/shell.css";
+import { reviewStatus, currentSummary, reviewSources } from "./board/group-review";
 import { refreshReviewRows } from "./board/review";
 import {
   attachLiquidLens,
@@ -17365,6 +17366,7 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
   const chipsHtml = visible
     .map((m) => {
       const name = resolveGroupMessageSenderName(state, m);
+      const review = reviewStatus(m);
       let cls = "done";
       let badge = t("已说完");
       if (m.status === "queued") {
@@ -17387,6 +17389,10 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
         cls = "warn";
         badge = t("已拦截空转");
       }
+      if (review) {
+        cls = review.warn ? "warn" : "done";
+        badge = t(review.badge);
+      }
       return `<span class="group-round-chip ${cls}"><span class="group-round-name">${escapeHtml(name)}</span><span class="group-round-badge">${escapeHtml(badge)}</span></span>`;
     })
     .join("");
@@ -17395,9 +17401,11 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
     const activeN = entries.filter((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued").length;
     const warnN = entries.filter((m) => m.status === "waiting_approval" || m.status === "needs_auth" || m.stageLabel === "已拦截空转").length;
     const errN = entries.filter((m) => m.status === "error").length;
-    const doneN = entries.length - activeN - warnN - errN;
+    const pendingReview = entries.filter((m) => reviewStatus(m)?.warn).length;
+    const doneN = entries.length - activeN - warnN - errN - pendingReview;
     const parts = [
       activeN > 0 ? `<span class="group-round-sum active">${escapeHtml(t("{0} 进行中", activeN))}</span>` : "",
+      pendingReview > 0 ? `<span class="group-round-sum warn">${tHtml("{0} 未验收", pendingReview)}</span>` : "",
       warnN > 0 ? `<span class="group-round-sum warn">${escapeHtml(t("{0} 待确认", warnN))}</span>` : "",
       errN > 0 ? `<span class="group-round-sum err">${escapeHtml(t("{0} 受阻", errN))}</span>` : "",
     ].join("");
@@ -17427,6 +17435,44 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
 
 function renderGroupLiveStatusSlotHtml(state: ManagerSnapshot, group: GroupChatRecord): string {
   return renderGroupTaskSummaryBarHtml(state, group) + renderGroupRoundStatusBarHtml(state, group);
+}
+
+function renderReviewSources(state: ManagerSnapshot, group: GroupChatRecord, summary: GroupChatMessage): string {
+  const sources = reviewSources(group.messages, summary);
+  const rows = sources.map((m) => {
+    const name = resolveGroupMessageSenderName(state, m);
+    const media = m.media?.length ?? 0;
+    const body = m.noteActions?.length ? stripNoteActionBlocksForDisplay(m.content) : m.content;
+    const preview = m.status !== "done" ? t("提交受阻") : m.task?.submissionUnconfirmed ? t("提交待确认")
+      : body.trim().slice(0, 100).replace(/\s+/g, " ") || (media ? t("附件") : t("无正文"));
+    return `<button type="button" class="review-source" data-review-source="${escapeHtml(m.id)}">
+      <span>${escapeHtml(name)}</span><span>${escapeHtml(preview)}</span>
+      <span>${media ? tHtml("{0} 个附件", media) + " · " : ""}${tHtml("看原文")} ↗</span></button>`;
+  });
+  return `<section class="review-sources">
+    <strong>${tHtml("成员回复 · 本地整理")}</strong>
+    <p>${sources.length ? tHtml("尚未通过验收。查看原文不会重新派单。") : tHtml("当前记录未找到成员回复，请查看更早的消息。")}</p>
+    ${rows.join("")}</section>`;
+}
+
+function bindReviewSources(root: ParentNode) {
+  root.querySelectorAll<HTMLButtonElement>("[data-review-source]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.reviewSource;
+      if (!id || !snapshot || modal.kind !== "none") return;
+      const group = resolveEffectiveActiveGroup(snapshot);
+      if (!group?.messages.some((m) => m.id === id)) return;
+      if (groupSearchQuery) {
+        groupSearchQuery = "";
+        render();
+      }
+      const row = document.querySelector<HTMLElement>(`.group-msg[data-msg-id="${CSS.escape(id)}"]`);
+      if (!row) return;
+      row.scrollIntoView({ block: "start" });
+      row.classList.add("is-search-hit");
+      window.setTimeout(() => row.classList.remove("is-search-hit"), 2200);
+    });
+  });
 }
 
 function renderGroupMessagesHtml(
@@ -17544,11 +17590,11 @@ function renderGroupMessagesHtml(
                 (other.hopDepth ?? 0) === (msg.hopDepth ?? 0) + 1 &&
                 (other.task?.kind === "commander_summary" || isRunning(other))
               );
-            const canSummarizeAgain = msg.status === "done" && isCommanderSummary &&
-              !activeGroup.messages.some((other) =>
-                other.task?.userMsgId === msg.task?.userMsgId &&
-                other.hopDepth === msg.hopDepth && isRunning(other)
-              );
+            const review = reviewStatus(msg);
+            const latestSummary = isCommanderSummary && currentSummary(activeGroup.messages, msg);
+            const canSummarizeAgain = msg.status === "done" && latestSummary && !msg.task?.hasDispatch;
+            const sourceList = latestSummary && (review?.warn || msg.status === "error")
+              ? renderReviewSources(state, activeGroup, msg) : "";
             const jumpAttrs = senderKey
               ? meta?.isExternal
                 ? `data-open-ext-agent-id="${escapeHtml(senderKey.uuid)}"`
@@ -17569,7 +17615,7 @@ function renderGroupMessagesHtml(
                           ? `<span class="group-status-pill err">${unconfirmed ? tHtml("提交待确认") : tHtml("发送受阻")}</span>`
                           : "";
             const stagePill = msg.stageLabel
-              ? `<span class="group-stage-pill">${escapeHtml(msg.stageLabel)}</span>`
+              ? `<span class="group-stage-pill${review?.warn ? " review-warn" : ""}">${escapeHtml(msg.stageLabel)}</span>`
               : "";
 
             const mediaItems = msg.media ?? [];
@@ -17667,7 +17713,7 @@ function renderGroupMessagesHtml(
                   <div class="group-auth-card">
                     <span>${escapeHtml(msg.error ? tBackend(msg.error) : t("检测到安全授权弹窗，请切到该账号确认后重试"))}</span>
                     <div class="group-error-ops">
-                      <button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}"${unconfirmed ? " data-force-retry" : ""} type="button">${tHtml("重试")}</button>
+                      <button class="mini-btn primary-text" ${isCommanderSummary && !latestSummary ? "hidden disabled" : ""} data-retry-msg-id="${escapeHtml(msg.id)}"${unconfirmed ? " data-force-retry" : ""} type="button">${tHtml("重试")}</button>
                       ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
                       ${senderKey ? `<button class="mini-btn warn-btn" type="button" ${jumpAttrs}>${tHtml("前往该账号授权 →")}</button>` : ""}
                     </div>
@@ -17678,7 +17724,7 @@ function renderGroupMessagesHtml(
                     <div class="group-error-box">
                       <span>${escapeHtml(tBackend(msg.error))}</span>
                       <div class="group-error-ops">
-                        <button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}"${unconfirmed ? " data-force-retry" : ""} type="button">${tHtml("重试")}</button>
+                        <button class="mini-btn primary-text" ${isCommanderSummary && !latestSummary ? "hidden disabled" : ""} data-retry-msg-id="${escapeHtml(msg.id)}"${unconfirmed ? " data-force-retry" : ""} type="button">${tHtml("重试")}</button>
                         ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
                         ${senderKey ? `<button class="mini-btn" type="button" ${jumpAttrs}>${meta?.isExternal ? t("检查配置") : t("前往查看")}</button>` : ""}
                       </div>
@@ -17706,9 +17752,10 @@ function renderGroupMessagesHtml(
                     ${renderChatWorkflowActionsHtml(msg.content)}
                     ${groupApprovalCard}
                     ${authCard}
+                    ${sourceList}
                     ${canContinueCommander || canSummarizeAgain ? `<div class="group-error-ops">
                       ${canContinueCommander ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" data-continue-commander type="button">${tHtml("继续指挥")}</button>` : ""}
-                      ${canSummarizeAgain ? `<button class="mini-btn" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重新汇总")}</button>` : ""}
+                      ${canSummarizeAgain ? `<button class="mini-btn" data-retry-msg-id="${escapeHtml(msg.id)}" title="${tHtml("仅向指挥官重新提交本轮汇总，不重新派单")}" type="button">${tHtml("重新汇总")}</button>` : ""}
                     </div>` : ""}
                     ${pinHoverAction}
                   </div>
@@ -18787,6 +18834,7 @@ function bindGroupMessageRegionEvents(
     });
   });
 
+  bindReviewSources(scopeRoot);
   scopeRoot.querySelectorAll<HTMLButtonElement>("[data-retry-msg-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const effectiveGroupId = resolveEffectiveActiveGroup(state)?.id ?? null;
@@ -21085,6 +21133,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  bindReviewSources(document);
   document.querySelectorAll<HTMLButtonElement>("[data-retry-msg-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (modal.kind !== "none" || !state.activeGroupId) return;

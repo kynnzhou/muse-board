@@ -2891,16 +2891,8 @@ impl SessionManager {
           task.fallback_instruction = fallback;
           task.attachment = attachment;
         }
+        project_review::check_summary_retry(group, msg_idx)?;
         if summarize_again {
-          if group.messages.iter().any(|message| {
-            message.hop_depth == hop_depth
-              && matches!(message.status, GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming)
-              && message.task.as_ref().is_some_and(|other| {
-                other.kind == GroupTaskKind::CommanderSummary && other.user_msg_id == task.user_msg_id
-              })
-          }) {
-            return Err("该轮已在重新汇总".to_string());
-          }
           let results = Self::commander_worker_results(group, &task.user_msg_id, hop_depth)?;
           task.instruction = Some(if member_key.provider_id.is_muse() {
             project_review::instruction(group, &task.user_msg_id, hop_depth, hop_depth, &task.prompt)?

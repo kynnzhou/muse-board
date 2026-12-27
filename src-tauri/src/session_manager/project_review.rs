@@ -90,12 +90,107 @@ pub(super) fn instruction(
     所有编号写完后单独一行 --- ，再写综合交付、保留项和未解决项。到达轮次上限不再派发。不要输出代码块、表格、额外派单或前言。"))
 }
 
+// Only match a standalone refusal. Quoted material and actual verdict blocks
+// can contain these same words and must still go through normal validation.
+fn is_refusal(reply: &str) -> bool {
+  if reply.len() > 600 {
+    return false;
+  }
+  let normalized = reply
+    .chars()
+    .filter(|c| !c.is_whitespace() && !matches!(c, '。' | '，' | '！' | '？' | '.' | ',' | '!' | '?'))
+    .collect::<String>()
+    .to_ascii_lowercase();
+  let body = ["很抱歉", "非常抱歉", "抱歉", "对不起", "i'msorry", "sorry"]
+    .iter()
+    .find_map(|prefix| normalized.strip_prefix(prefix))
+    .unwrap_or(&normalized);
+  let body = body.strip_suffix("还有其他问题需要帮助吗").unwrap_or(body);
+  matches!(
+    body,
+    "我暂时无法帮你完成这一请求"
+      | "我暂时无法帮你完成这个请求"
+      | "我无法帮你完成这一请求"
+      | "我无法完成这个请求"
+      | "我无法满足这个请求"
+      | "我无法协助该请求"
+      | "icannotassistwiththatrequest"
+      | "ican'tassistwiththatrequest"
+      | "ican'thelpwiththatrequest"
+  )
+}
+
+const REFUSED: &str = "指挥官拒答 · 未验收";
+
+// Correct Beta 6 labels in the view only. Never rewrite the stored reply.
+pub(super) fn annotate_snapshot(groups: &mut [GroupChatRecord]) {
+  for m in groups.iter_mut().flat_map(|g| &mut g.messages) {
+    if m.status == GroupReplyStatus::Done
+      && m
+        .task
+        .as_ref()
+        .is_some_and(|t| t.kind == GroupTaskKind::CommanderSummary)
+      && m.sender.as_ref().is_some_and(|k| k.provider_id.is_muse())
+      && m
+        .stage_label
+        .as_deref()
+        .is_some_and(|s| s.ends_with("格式不完整"))
+      && is_refusal(&m.content)
+    {
+      m.stage_label = Some(format!("指挥汇总 · R{} · {REFUSED}", m.hop_depth));
+    }
+  }
+}
+
+// Must be checked under the store lock, even when an old window still shows a button.
+pub(super) fn check_summary_retry(group: &GroupChatRecord, index: usize) -> Result<(), String> {
+  let msg = &group.messages[index];
+  let Some(task) = msg
+    .task
+    .as_deref()
+    .filter(|t| t.kind == GroupTaskKind::CommanderSummary)
+  else {
+    return Ok(());
+  };
+  for (i, other) in group.messages.iter().enumerate() {
+    let Some(t) = other
+      .task
+      .as_deref()
+      .filter(|t| t.user_msg_id == task.user_msg_id)
+    else {
+      continue;
+    };
+    if i == index
+      || !matches!(
+        t.kind,
+        GroupTaskKind::CommanderWorker | GroupTaskKind::CommanderSummary
+      )
+    {
+      continue;
+    }
+    if other.hop_depth > msg.hop_depth
+      || (i > index && other.hop_depth == msg.hop_depth && t.kind == GroupTaskKind::CommanderSummary)
+    {
+      return Err("该任务已有更新进度，请查看最新汇总".into());
+    }
+    if other.hop_depth == msg.hop_depth
+      && !matches!(other.status, GroupReplyStatus::Done | GroupReplyStatus::Error)
+    {
+      return Err("本轮还有任务进行中或待确认，请先查看本轮状态".into());
+    }
+  }
+  Ok(())
+}
+
 fn has_evidence(
   group: &GroupChatRecord,
   m: &GroupChatMessage,
   dir: &Path,
   selected: &[GroupMediaAttachment],
 ) -> bool {
+  if is_refusal(&m.content) {
+    return false;
+  }
   let task = brief(m).trim();
   if task.starts_with("【文字】") {
     return SessionManager::completed_group_reply_text(group, m).is_some_and(|t| {
@@ -138,6 +233,9 @@ pub(super) fn evaluate(
       format!("指挥汇总 · R{round} · {reason}"),
     )
   };
+  if is_refusal(reply) {
+    return stop(REFUSED);
+  }
   let Some(task) = msg.task.as_deref() else {
     return stop("待核验");
   };
@@ -313,6 +411,83 @@ mod tests {
     let summary = serde_json::from_value(json!({"id":"summary", "role":"assistant", "hopDepth":1,
         "task":{"userMsgId":"goal", "prompt":"用文字写稿", "kind":"commander_summary", "commanderRoundLimit":2}})).unwrap();
     (group, summary, workers)
+  }
+
+  const REFUSAL: &str = "抱歉，我暂时无法帮你完成这一请求。还有其他问题需要帮助吗？";
+
+  #[test]
+  fn refusal_is_terminal_and_does_not_replace_the_original() {
+    let (mut group, mut summary, workers) = example();
+    for reply in [
+      REFUSAL,
+      "很抱歉，我无法完成这个请求。",
+      "Sorry, I can't assist with that request.",
+    ] {
+      let (plan, label) = evaluate(&group, &summary, reply, &workers, Path::new("."));
+      assert!(matches!(plan, CommanderPlan::FinalAnswer(text) if text == reply));
+      assert!(label.contains(REFUSED));
+    }
+    for text in [
+      "未提供格式",
+      "引用：抱歉，我无法完成这个请求。",
+      "抱歉，我无法完成这个请求。以下是建议",
+    ] {
+      assert!(evaluate(&group, &summary, text, &workers, Path::new("."))
+        .1
+        .contains("格式不完整"));
+    }
+    summary.content = REFUSAL.into();
+    summary.sender = Some(workers[2].key.clone());
+    summary.stage_label = Some("指挥汇总 · R1 · 待核验 · 格式不完整".into());
+    group.messages.push(summary);
+    let mut view = vec![group.clone()];
+    annotate_snapshot(&mut view);
+    assert!(view[0].messages[2]
+      .stage_label
+      .as_deref()
+      .unwrap()
+      .contains(REFUSED));
+    assert_eq!(view[0].messages[2].content, REFUSAL);
+    assert!(group.messages[2]
+      .stage_label
+      .as_deref()
+      .unwrap()
+      .contains("格式不完整"));
+  }
+
+  #[test]
+  fn refusal_is_not_delivery_evidence() {
+    let (mut group, summary, workers) = example();
+    group.messages[0].content = REFUSAL.into();
+    for verdict in ["通过", "返工"] {
+      let reply = format!("A|{verdict}|「我暂时无法」\nB|通过|「巷口的花摊」");
+      let (plan, label) = evaluate(&group, &summary, &reply, &workers, Path::new("."));
+      assert!(matches!(plan, CommanderPlan::FinalAnswer(_)) && label.ends_with("待核验"));
+    }
+  }
+
+  #[test]
+  fn only_current_summary_can_retry_and_pending_actions_are_respected() {
+    let (mut group, summary, _) = example();
+    group.messages.push(summary.clone());
+    assert!(check_summary_retry(&group, 2).is_ok());
+    let mut retry = summary;
+    retry.id = "retry".into();
+    group.messages.push(retry);
+    for status in [
+      GroupReplyStatus::WaitingApproval,
+      GroupReplyStatus::NeedsAuth,
+      GroupReplyStatus::Queued,
+      GroupReplyStatus::Done,
+    ] {
+      group.messages[3].status = status;
+      assert!(check_summary_retry(&group, 2).is_err());
+    }
+    assert!(check_summary_retry(&group, 3).is_ok());
+    group.messages[1].hop_depth = 2;
+    assert!(check_summary_retry(&group, 3).is_err());
+    group.messages[1].task.as_mut().unwrap().user_msg_id = "unrelated".into();
+    assert!(check_summary_retry(&group, 3).is_ok());
   }
 
   #[test]

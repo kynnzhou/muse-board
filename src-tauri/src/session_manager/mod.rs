@@ -2742,7 +2742,11 @@ impl SessionManager {
       settings: locked.store.settings.clone(),
       global_shortcut_active: locked.global_shortcut_active,
       global_shortcut_error: locked.global_shortcut_error.clone(),
-      group_chats: locked.store.group_chats.clone(),
+      group_chats: {
+        let mut groups = locked.store.group_chats.clone();
+        project_review::annotate_snapshot(&mut groups);
+        groups
+      },
       history_starts: locked.storage.history_starts(),
       active_group_id: locked.active_group_id.clone(),
       external_agents: locked.store.external_agents.clone(),

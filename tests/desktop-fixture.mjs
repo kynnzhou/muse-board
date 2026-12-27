@@ -73,6 +73,12 @@ export async function setupDesktop(page, session = false) {
       window.actions = [];
       const callbacks = [];
       window.listeners = {};
+      window.setGroupMessages = (messages) => {
+        const group = state.groupChats.find((g) => g.id === state.activeGroupId);
+        group.messages = messages;
+        state.stateVersion++;
+        window.listeners["manager-state-changed"]({ payload: structuredClone(state) });
+      };
       if (review) {
         accounts[1].lightweightChat = false;
         state.cueDirectChats.push({
@@ -92,6 +98,10 @@ export async function setupDesktop(page, session = false) {
       window.__TAURI_INTERNALS__ = {
         transformCallback: (fn) => callbacks.push(fn) - 1,
         invoke: async (cmd, args) => {
+          if (["retry_group_message", "send_group_message", "approve_group_message"].includes(cmd)) {
+            window.actions.push({ cmd, args });
+            return structuredClone(state);
+          }
           if (cmd === "set_desktop_left_pane_width") window.bounds = args;
           if (cmd === "muse_review_status") window.observed.push(args.uuid);
           if (cmd === "switch_account")
