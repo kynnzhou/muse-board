@@ -19251,17 +19251,25 @@ async function visitMuseAccount(uuid: string, web: boolean) {
 }
 
 // Only a notification click navigates. A stale alert must not change the account's mode.
-async function visitMuseReview(uuid: string, web: boolean) {
+async function visitMuseReview(target: NotificationClickTarget) {
+  const { accountUuid: uuid, messageId, approvalId } = target;
+  if (!uuid || target.providerId !== "muse") return;
+  const web = target.kind === "muse-web-review";
   try {
     const current = await invoke<ManagerSnapshot>("get_manager_state");
     acceptSnapshot(current);
     const account = snapshot?.accounts.find(a => a.providerId === "muse" && a.uuid === uuid);
     if (!account || account.authState !== "authenticated") return;
+    // The topic may have been archived since the notification was delivered.
+    const chat = snapshot?.cueDirectChats?.find(c => c.providerId === "muse" && c.accountUuid === uuid);
+    const matches = (m: GroupChatMessage) => m.role === "assistant" && m.status === "waiting_approval"
+      && (messageId == null || m.id === messageId)
+      && (approvalId == null || m.pendingApproval?.approvalId === approvalId);
+    const topic = !web && messageId ? chat?.archivedTopics?.find(t => t.messages.some(matches)) : undefined;
     const pending = web
       ? ["manual", "manualPayment", "choices", "unmatched"].includes(
           (await invoke<[string, number]>("muse_review_status", { uuid }))[0])
-      : snapshot?.cueDirectChats?.some(chat => chat.providerId === "muse" && chat.accountUuid === uuid
-          && chat.messages.some(m => m.role === "assistant" && m.status === "waiting_approval"));
+      : topic || chat?.messages.some(matches);
     if (!pending) {
       window.alert("这条提醒对应的待审批状态已变化，请查看账号当前状态。");
       return;
@@ -19269,6 +19277,16 @@ async function visitMuseReview(uuid: string, web: boolean) {
     if ((modal.kind !== "none" && modal.kind !== "muse-board") || document.querySelector(".team-dialog") || snapshot?.conflicts.length) {
       window.alert("请先保存并关闭当前窗口，再到「" + account.alias + "」核对授权。");
       return;
+    }
+    if (topic) {
+      acceptSnapshot(await invoke<ManagerSnapshot>("switch_direct_chat_topic", {
+        providerId: "muse", uuid, topicId: topic.id,
+      }));
+    }
+    if (!web && messageId) {
+      directSearchOpen = false;
+      directSearchQuery = "";
+      pendingScrollMessageId = messageId;
     }
     await visitMuseAccount(uuid, web);
   } catch {
@@ -32087,9 +32105,7 @@ async function bootstrap(): Promise<void> {
   const navigateNotificationTarget = async (target: NotificationClickTarget) => {
     if (!target) return;
     if (target.kind === "muse-web-review" || target.kind === "muse-direct-review") {
-      if (target.providerId === "muse" && target.accountUuid) {
-        await visitMuseReview(target.accountUuid, target.kind === "muse-web-review");
-      }
+      await visitMuseReview(target);
       return;
     }
     if (modal.kind !== "none") {

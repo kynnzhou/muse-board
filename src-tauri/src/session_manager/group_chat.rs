@@ -2423,7 +2423,10 @@ impl SessionManager {
     Ok(())
   }
 
-  pub(super) fn completed_group_reply_text(group: &GroupChatRecord, message: &GroupChatMessage) -> Option<String> {
+  pub(super) fn completed_group_reply_parts(
+    group: &GroupChatRecord,
+    message: &GroupChatMessage,
+  ) -> Option<(String, Vec<String>)> {
     let mut replies = vec![message];
     let mut seen = HashSet::from([message.id.as_str()]);
     let mut next = 0;
@@ -2469,7 +2472,11 @@ impl SessionManager {
         }
       }
     }
-    let mut joined = text_parts.join("\n\n");
+    Some((text_parts.join("\n\n"), media_names))
+  }
+
+  pub(super) fn completed_group_reply_text(group: &GroupChatRecord, message: &GroupChatMessage) -> Option<String> {
+    let (mut joined, media_names) = Self::completed_group_reply_parts(group, message)?;
     if !media_names.is_empty() {
       let note = format!("[已附带产出文件: {}]", media_names.join(", "));
       if joined.is_empty() {
@@ -2541,7 +2548,8 @@ impl SessionManager {
       if next_round_tasks.any(|task| task.kind == GroupTaskKind::CommanderWorker) {
         Self::commander_worker_results(group, &task.user_msg_id, next_round)?;
       }
-      (task.clone(), member.clone(), message.content.clone(), message.hop_depth, Self::snapshot_from_locked(&locked))
+      let text = project_review::dispatch_text(group, message).to_owned();
+      (task.clone(), member.clone(), text, message.hop_depth, Self::snapshot_from_locked(&locked))
     };
     let manager = Arc::clone(self);
     let app = app.clone();
@@ -2649,7 +2657,9 @@ impl SessionManager {
               remaining_jobs,
             });
           }
-          Some(ResumeWorkflow::Commander(msg_id.into()))
+          let parent = project_review::project_root(group, message)
+            .map(|root| group.messages[root].id.clone()).unwrap_or_else(|| msg_id.into());
+          Some(ResumeWorkflow::Commander(parent))
         })
     };
     match action {
@@ -3391,23 +3401,20 @@ impl SessionManager {
         return false;
       };
       let message = &group.messages[message_index];
-      let mut review_stage = None;
-      let has_dispatch = status == GroupReplyStatus::Done && message.task.as_ref().is_some_and(|task| {
-        if let Some(commander) = message.sender.as_ref().filter(|k| k.provider_id.is_muse() && task.kind == GroupTaskKind::CommanderSummary) {
-          let workers = Self::commander_workers(&locked, group_index, commander);
-          let (plan, label) = project_review::evaluate(group, message, content_opt.as_deref().unwrap_or(&message.content), &workers, &locked.app_data_dir);
-          review_stage = Some(label);
-          return matches!(plan, crate::group_orchestrator::CommanderPlan::Dispatch { .. });
-        }
-        matches!(task.kind, GroupTaskKind::CommanderPlan | GroupTaskKind::CommanderSummary)
-          && message.hop_depth < task.commander_round_limit.unwrap_or(group.max_relay_hops.clamp(1, MAX_GROUP_RELAY_HOPS))
-          && message.sender.as_ref().is_some_and(|commander| {
-            let workers = Self::commander_workers(&locked, group_index, commander);
-            matches!(crate::group_orchestrator::parse_commander_plan(
-              content_opt.as_deref().unwrap_or(&message.content), &workers, commander,
-            ), crate::group_orchestrator::CommanderPlan::Dispatch { .. })
-          })
-      });
+      let commander = if status == GroupReplyStatus::Done {
+        project_review::project_root(group, message).and_then(|root| {
+          let parent = &group.messages[root];
+          let key = parent.sender.as_ref()?;
+          if !matches!(parent.task.as_ref()?.kind, GroupTaskKind::CommanderPlan | GroupTaskKind::CommanderSummary)
+            || (root != message_index && (!key.provider_id.is_muse() || parent.status != GroupReplyStatus::Done))
+          {
+            return None;
+          }
+          Some((root, Self::commander_workers(&locked, group_index, key)))
+        })
+      } else {
+        None
+      };
       let m = &mut locked.store.group_chats[group_index].messages[message_index];
       if m.status == GroupReplyStatus::Error && m.error.as_deref() == Some("已手动停止接力") {
         return false;
@@ -3417,10 +3424,6 @@ impl SessionManager {
         && !m.content.trim().is_empty() && content_opt.as_ref().is_some_and(|text| !text.trim().is_empty())
         && error_opt.is_none() && pending_approval.is_none() && m.note_actions.is_empty();
       let mut changed = prev_status != status;
-      if let Some(label) = review_stage {
-        changed |= m.stage_label.as_ref() != Some(&label);
-        m.stage_label = Some(label);
-      }
       m.status = status;
       if let Some(content) = content_opt {
         if m.content != content {
@@ -3445,10 +3448,10 @@ impl SessionManager {
           task.submission_unconfirmed = false;
           task.dot_receipt = None;
           task.submitted_prompt = None;
-          task.has_dispatch = has_dispatch;
+          task.has_dispatch = false;
         }
       }
-      if !changed && !persist {
+      if !changed && !persist && commander.is_none() {
         return true;
       }
       if text_only && Self::emit_stream_text(app, &format!("group:{group_id}"), msg_id, &m.content) {
@@ -3484,13 +3487,37 @@ impl SessionManager {
       } else {
         None
       };
+      // A tool reply carries the verdict, but recovery resumes from the original commander.
+      // Save both records atomically without replacing the tool transcript or notifying twice.
+      let mut parent_state = None;
+      if let Some((root, workers)) = commander {
+        let dir = locked.app_data_dir.clone();
+        let group = &mut locked.store.group_chats[group_index];
+        if root != message_index {
+          let parent = &group.messages[root];
+          parent_state = Some((root, parent.id.clone(), parent.stage_label.clone(), parent.task.as_ref().unwrap().has_dispatch));
+        }
+        project_review::record_commander_result(group, root, message_index, &workers, &dir);
+      }
+      let m = &locked.store.group_chats[group_index].messages[message_index];
       let group_sync_msg = if persist && status == GroupReplyStatus::Done {
         Some(Self::sanitize_sync_message_for_event(m))
       } else {
         None
       };
       if persist {
-        if let Err(error) = locked.persist_message(msg_id) {
+        let saved = if let Some((_, id, ..)) = &parent_state {
+          let InnerState { storage, store, .. } = &mut *locked;
+          storage.save(store, MessageWrites::Pair(msg_id, id))
+        } else {
+          locked.persist_message(msg_id)
+        };
+        if let Err(error) = saved {
+          if let Some((root, _, label, dispatch)) = parent_state {
+            let parent = &mut locked.store.group_chats[group_index].messages[root];
+            parent.stage_label = label;
+            parent.task.as_mut().unwrap().has_dispatch = dispatch;
+          }
           let message = &mut locked.store.group_chats[group_index].messages[message_index];
           message.status = GroupReplyStatus::Error;
           message.error = Some(error.clone());

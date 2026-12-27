@@ -78,6 +78,14 @@ export async function setupDesktop(page, session = false) {
         state.cueDirectChats.push({
           accountUuid: "row-1",
           providerId: "muse",
+          activeTopicId: "current",
+          archivedTopics: [{
+            id: "earlier", title: "历史话题",
+            messages: [{
+              id: "earlier-review", role: "assistant", status: "waiting_approval", content: "请确认",
+              pendingApproval: { approvalId: "approval-b", summary: "历史审批", options: [] },
+            }],
+          }],
           messages: [
             { role: "user", content: "检查封面", id: "task" },
             {
@@ -104,6 +112,16 @@ export async function setupDesktop(page, session = false) {
             return null;
           }
           if (cmd === "get_manager_state") return structuredClone(state);
+          if (cmd === "switch_direct_chat_topic") {
+            const chat = state.cueDirectChats.find(c => c.accountUuid === args.uuid);
+            const topic = chat.archivedTopics.find(t => t.id === args.topicId);
+            chat.archivedTopics = [{ id: chat.activeTopicId, title: "当前话题", messages: chat.messages }];
+            chat.activeTopicId = topic.id;
+            chat.messages = topic.messages;
+            state.stateVersion++;
+            window.actions.push({ cmd, args });
+            return structuredClone(state);
+          }
           if (
             cmd === "set_account_lightweight_chat" ||
             cmd === "switch_account"

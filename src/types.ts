@@ -176,6 +176,8 @@ export interface CustomProviderRecord {
 }
 
 export interface NotificationClickTarget {
+  approvalId?: string | null;
+  messageId?: string | null;
   kind: "direct" | "group" | "test" | string;
   providerId: string | null;
   accountUuid: string | null;

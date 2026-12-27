@@ -180,14 +180,14 @@ async function testReview(page, click) {
   await page.getByRole("button", { name: "前往审批", exact: true }).waitFor();
   assert.match(await page.locator(".mb-footer").innerText(), /0 运行中/);
   await page.screenshot({ path: shots + "/review-queue.png" });
-  const notify = (kind, uuid) =>
+  const notify = (kind, uuid, messageId, approvalId) =>
     page.evaluate(
-      ({ kind, uuid }) => {
+      ({ kind, uuid, messageId, approvalId }) => {
         window.listeners["notification-open-target"]({
-          payload: { kind, providerId: "muse", accountUuid: uuid },
+          payload: { kind, providerId: "muse", accountUuid: uuid, messageId, approvalId },
         });
       },
-      { kind, uuid },
+      { kind, uuid, messageId, approvalId },
     );
   await notify("muse-direct-review", "row-1");
   await page.waitForFunction(
@@ -208,6 +208,22 @@ async function testReview(page, click) {
         ? Promise.resolve(["manualPayment", 0])
         : raw(cmd, args);
   });
+  // Another pending message in the active topic must not capture a historical click.
+  await page.locator("#direct-search-toggle-btn").click();
+  await page.locator("#direct-search-input").fill("no-match");
+  await notify("muse-direct-review", "row-1", "earlier-review", "approval-b");
+  await page.waitForFunction(() => window.actions.at(-1)?.cmd === "switch_account");
+  assert.deepEqual(await page.evaluate(() => window.actions), [
+    { cmd: "switch_direct_chat_topic", args: { providerId: "muse", uuid: "row-1", topicId: "earlier" } },
+    { cmd: "switch_account", args: { providerId: "muse", uuid: "row-1" } },
+  ]);
+  await page.locator('[data-msg-id="earlier-review"] .direct-approval-card').waitFor();
+  await page.evaluate(() => { window.actions = []; });
+  for (const id of ["resolved", "earlier-review"]) {
+    const expired = page.waitForEvent("dialog").then((dialog) => dialog.dismiss());
+    await Promise.all([expired, notify("muse-direct-review", "row-1", id, "approval-a")]);
+    assert.deepEqual(await page.evaluate(() => window.actions), []);
+  }
   await notify("muse-web-review", "row-2");
   await page.waitForFunction(
     () => window.actions.at(-1)?.cmd === "switch_account",
