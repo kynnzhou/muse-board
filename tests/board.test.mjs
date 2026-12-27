@@ -52,7 +52,7 @@ test("five different assignments and no cross-provider dispatch", async () => {
   assert.deepEqual(calls, Object.entries(tasks).slice(0, 5));
   assert.equal(q.rows().filter((r) => r.phase === "running").length, 5);
 });
-test("limit applies to live replies, not only IPC, and approvals occupy slots", async () => {
+test("review frees a slot but locks the account, resumed work counts without replay", async () => {
   const { q, data, calls, update } = harness();
   q.setLimit(2);
   q.enqueue(tasks);
@@ -60,13 +60,50 @@ test("limit applies to live replies, not only IPC, and approvals occupy slots", 
   assert.equal(calls.length, 2);
   update("0", "waiting_approval");
   q.update(data);
-  assert.equal(q.count, 3);
+  await flush();
+  assert.equal(q.count, 2);
   assert.equal(q.rows()[0].phase, "review");
+  assert.deepEqual(q.enqueue({0: "duplicate"}), []);
+  assert.deepEqual(calls[2], ["2", "three"]);
+  update("0", "streaming");
+  q.update(data);
+  update("1", "done");
+  q.update(data);
+  assert.equal(calls.length, 3);
   update("0", "done");
   q.update(data);
   await flush();
-  assert.deepEqual(calls[2], ["2", "three"]);
+  assert.deepEqual(calls[3], ["3", "four"]);
+  assert.equal(q.count, 1);
+});
+test("paused work stays paused through approvals and waits for an explicit resume", async () => {
+  const { q, data, calls, update } = harness();
+  q.setLimit(1);
+  q.enqueue(tasks);
+  await flush();
+  q.pause(true);
+  update("0", "waiting_approval");
+  q.update(data);
+  assert.equal(calls.length, 1);
+  q.pause(false);
+  await flush();
+  update("1", "waiting_approval");
+  q.update(data);
+  await flush();
+  assert.deepEqual(calls, Object.entries(tasks).slice(0, 3));
   assert.equal(q.count, 2);
+});
+test("an external review arriving before dispatch protects the account even with unchanged context", () => {
+  const { q, data, calls, update } = harness();
+  const restored = [];
+  q.restore = (id,text) => restored.push([id,text]);
+  q.pause(true);
+  q.enqueue({0:"keep",1:"next"});
+  update("0", "waiting_approval");
+  q.update(data);
+  q.pause(false);
+  assert.deepEqual(restored, [["0", "keep"]]);
+  assert.deepEqual(calls, [["1", "next"]]);
 });
 test("pause, remove, skip logout and ignore empty prompts", async () => {
   const { q, data, calls } = harness();

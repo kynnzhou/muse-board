@@ -10191,15 +10191,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const notificationsTabHtml = `
       <div class="setting-field">
         <div class="setting-field-head">
-          <span class="modal-desc">${tHtml("消息提醒与提示音（协议直聊 / 群聊回复）")}</span>
+          <span class="modal-desc">${tHtml("消息与审批提醒")}</span>
           <button id="modal-test-notify-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("测试通知")}</button>
         </div>
         <label class="setting-row" for="modal-reply-notification-checkbox">
-          <span class="setting-label">${tHtml("AI 回复时弹出系统通知")}</span>
+          <span class="setting-label">${tHtml("AI 回复或待审批时弹出系统通知")}</span>
           <input id="modal-reply-notification-checkbox" class="setting-checkbox" type="checkbox" ${modal.replyNotificationEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
         </label>
         <label class="setting-row" for="modal-reply-sound-checkbox">
-          <span class="setting-label">${tHtml("AI 回复时播放提示音")}</span>
+          <span class="setting-label">${tHtml("AI 回复或待审批时播放提示音")}</span>
           <input id="modal-reply-sound-checkbox" class="setting-checkbox" type="checkbox" ${modal.replySoundEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
         </label>
         <div class="notify-sound-panel">
@@ -10244,7 +10244,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <span class="setting-label">${tHtml("仅窗口后台或非当前会话时提醒")}</span>
           <input id="modal-notify-background-only-checkbox" class="setting-checkbox" type="checkbox" ${modal.notifyOnlyWhenBackground ? "checked" : ""} ${saving ? "disabled" : ""} />
         </label>
-        <div class="modal-hint">${tHtml("覆盖协议直聊与群聊 AI 回复，可随时关闭通知或声音；网页模式不触发。")}</div>
+        <div class="modal-hint">${tHtml("包含单聊和群聊回复、Muse 轻量单聊待审批，以及开启网页审批后需要人工核对的请求。点击审批提醒只打开账号。")}</div>
       </div>
     `;
 
@@ -17746,7 +17746,14 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   }
 
   const workflowMode: GroupWorkflowMode = activeGroup.workflowMode ?? "parallel";
-  const maxRelayHops = activeGroup.maxRelayHops ?? 2;
+  const maxRelayHops = Math.min(workflowMode === "commander" ? 3 : 15, activeGroup.maxRelayHops ?? 2);
+  const roundControls = workflowMode === "commander"
+    ? [1, 2, 3].map((n) => {
+        const hint = n === 1 ? t("只验收，不返工") : t("含首轮，最多返工 {0} 次", n - 1);
+        return `<button class="workflow-hop-btn ${maxRelayHops === n ? "active" : ""}" data-relay-hops="${n}" title="${escapeHtml(hint)}" type="button">${tHtml("{0}轮", n)}</button>`;
+      }).join("")
+    : [2, 5, 8].map((n) => `<button class="workflow-hop-btn ${maxRelayHops === n ? "active" : ""}" data-relay-hops="${n}" type="button">${tHtml("{0}跳", n)}</button>`).join("") +
+      `<input id="group-max-hops-input" class="group-hops-input" type="number" min="1" max="15" value="${maxRelayHops}" aria-label="${tHtml("接力上限")}" />`;
   const allowRelayReturn = activeGroup.allowRelayReturn !== false;
   const relayTemplates = activeGroup.relayTemplates ?? [];
   const selectedTplId = groupSelectedTemplateIds[activeGroup.id] ?? "";
@@ -17979,14 +17986,16 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         </select>`
       : "";
 
-  const harkWorkflowHint =
-    workflowMode === "commander" && commanderMember?.providerId === "hark"
+  const workflowHint =
+    workflowMode === "commander" && commanderMember?.providerId === "muse"
+      ? t("按岗位拆单 · AI 验收 · 最多返工 {0} 次 · 证据不足时标为待核验", maxRelayHops - 1)
+      : workflowMode === "commander" && commanderMember?.providerId === "hark"
       ? t("提示：Hark 对多角色/指挥指令较敏感，偶发拒答；建议优先选 Muse / Cue / API 做指挥官，如遇拒答可点「新话题」或切换指挥官。")
       : workflowMode === "a2a_relay" && activeGroup.members.some((m) => m.providerId === "hark")
         ? t("提示：当前群含 Hark 成员，接力模式已自动跳过向 Hark 注入接力指令以避免拒答（Hark 仍可作为终点回复）。")
         : "";
-  const harkWorkflowHintHtml = harkWorkflowHint
-    ? `<div class="workflow-hark-hint">${escapeHtml(harkWorkflowHint)}</div>`
+  const workflowHintHtml = workflowHint
+    ? `<div class="workflow-hark-hint">${escapeHtml(workflowHint)}</div>`
     : "";
 
   const mobileHeaderHtml = `
@@ -18100,10 +18109,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               ${
                 workflowMode === "a2a_relay" || workflowMode === "commander"
                   ? `<div class="workflow-hops-group compact">
-                      <button class="workflow-hop-btn ${maxRelayHops === 2 ? "active" : ""}" data-relay-hops="2" type="button">${workflowMode === "commander" ? tHtml("2轮") : tHtml("2跳")}</button>
-                      <button class="workflow-hop-btn ${maxRelayHops === 5 ? "active" : ""}" data-relay-hops="5" type="button">${workflowMode === "commander" ? tHtml("5轮") : tHtml("5跳")}</button>
-                      <button class="workflow-hop-btn ${maxRelayHops === 8 ? "active" : ""}" data-relay-hops="8" type="button">${workflowMode === "commander" ? tHtml("8轮") : tHtml("8跳")}</button>
-                      <input id="group-max-hops-input" class="group-hops-input" type="number" min="1" max="15" value="${maxRelayHops}" title="${tHtml("自定义上限 (1~15)")}" aria-label="${tHtml("接力上限")}" />
+                      ${roundControls}
                     </div>`
                   : ""
               }
@@ -18131,7 +18137,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               }
             </div>
           </div>
-          ${harkWorkflowHintHtml}
+          ${workflowHintHtml}
           ${
             groupTargetPopoverOpen
               ? `<div class="wx-target-popover">
@@ -18160,10 +18166,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           ${workflowMode === "a2a_relay" || workflowMode === "commander" ? `
             <div class="workflow-hops-group">
               <span class="workflow-label">${workflowMode === "commander" ? tHtml("轮次上限") : tHtml("接力上限")}</span>
-              <button class="workflow-hop-btn ${maxRelayHops === 2 ? "active" : ""}" data-relay-hops="2" type="button">${workflowMode === "commander" ? tHtml("2轮") : tHtml("2跳")}</button>
-              <button class="workflow-hop-btn ${maxRelayHops === 5 ? "active" : ""}" data-relay-hops="5" type="button">${workflowMode === "commander" ? tHtml("5轮") : tHtml("5跳")}</button>
-              <button class="workflow-hop-btn ${maxRelayHops === 8 ? "active" : ""}" data-relay-hops="8" type="button">${workflowMode === "commander" ? tHtml("8轮") : tHtml("8跳")}</button>
-              <input id="group-max-hops-input" class="group-hops-input" type="number" min="1" max="15" value="${maxRelayHops}" aria-label="${tHtml("接力上限")}" />
+              ${roundControls}
             </div>
           ` : ""}
           ${
@@ -18175,7 +18178,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           ${relayTemplateSelectHtml}
           <button class="workflow-mode-btn ${crossMemberContext ? "active" : ""}" data-toggle-cross-ctx="1" type="button" title="${tHtml("开启后成员可互看未读回复；盲测对比时可关闭")}">${tHtml("成员互看")}</button>
         </div>
-        ${harkWorkflowHintHtml}
+        ${workflowHintHtml}
         <div class="group-target-chips grouped">
           <button class="group-target-chip ${selectedTargets.length === 0 && selectedAutoIds.length === 0 ? "active" : ""}" data-group-target="all" type="button">${tHtml("全体成员")}</button>
           ${targetCategories
@@ -19229,6 +19232,50 @@ function bindGroupMessageRegionEvents(
   });
 }
 
+async function visitMuseAccount(uuid: string, web: boolean) {
+  const a = snapshot?.accounts.find(item => item.providerId === "muse" && item.uuid === uuid);
+  if (!a) throw new Error("账号已移除");
+  if (a.authState === "authenticated" && Boolean(a.lightweightChat) === web) {
+    acceptSnapshot(await invoke<ManagerSnapshot>("set_account_lightweight_chat", {
+      providerId: "muse", uuid, enabled: !web
+    }));
+  }
+  changeDesktopTab("chats");
+  directTopicsOpen = false;
+  viewMode = "provider";
+  desktopSearchQuery = "";
+  if (!matchesAccountGroupFilter(a, selectedAccountGroupFilter)) selectedAccountGroupFilter = ACCOUNT_GROUP_ALL;
+  if (chatPlatformFilter !== "muse" && chatPlatformFilter !== "all") setChatPlatformFilter("all");
+  await setModal({kind:"none"});
+  await callCommand("switch_account", {providerId:"muse",uuid});
+}
+
+// Only a notification click navigates. A stale alert must not change the account's mode.
+async function visitMuseReview(uuid: string, web: boolean) {
+  try {
+    const current = await invoke<ManagerSnapshot>("get_manager_state");
+    acceptSnapshot(current);
+    const account = snapshot?.accounts.find(a => a.providerId === "muse" && a.uuid === uuid);
+    if (!account || account.authState !== "authenticated") return;
+    const pending = web
+      ? ["manual", "manualPayment", "choices", "unmatched"].includes(
+          (await invoke<[string, number]>("muse_review_status", { uuid }))[0])
+      : snapshot?.cueDirectChats?.some(chat => chat.providerId === "muse" && chat.accountUuid === uuid
+          && chat.messages.some(m => m.role === "assistant" && m.status === "waiting_approval"));
+    if (!pending) {
+      window.alert("这条提醒对应的待审批状态已变化，请查看账号当前状态。");
+      return;
+    }
+    if ((modal.kind !== "none" && modal.kind !== "muse-board") || document.querySelector(".team-dialog") || snapshot?.conflicts.length) {
+      window.alert("请先保存并关闭当前窗口，再到「" + account.alias + "」核对授权。");
+      return;
+    }
+    await visitMuseAccount(uuid, web);
+  } catch {
+    window.alert("暂时无法打开待审批账号，请在会话中心核对。");
+  }
+}
+
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   const openAccountModal = async () => {
     if (modal.kind !== "none") return;
@@ -19448,22 +19495,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       void setModal({kind:"none"});
     },
     add: () => { void openAddModalForProvider("muse"); },
-    visit: async (uuid, web) => {
-      const a = snapshot?.accounts.find(item => item.providerId === "muse" && item.uuid === uuid);
-      if (!a) throw new Error("账号已移除");
-      if (a.authState === "authenticated" && Boolean(a.lightweightChat) === web) {
-        acceptSnapshot(await invoke<ManagerSnapshot>("set_account_lightweight_chat", {
-          providerId: "muse", uuid, enabled: !web
-        }));
-      }
-      desktopTab = "chats";
-      viewMode = "provider";
-      desktopSearchQuery = "";
-      if (!matchesAccountGroupFilter(a, selectedAccountGroupFilter)) selectedAccountGroupFilter = ACCOUNT_GROUP_ALL;
-      if (chatPlatformFilter !== "muse" && chatPlatformFilter !== "all") setChatPlatformFilter("all");
-      await setModal({kind:"none"});
-      await callCommand("switch_account", {providerId:"muse",uuid});
-    },
+    visit: visitMuseAccount,
   });
   refreshReviewRows();
   const openAccountSession = async (targetPid: ProviderId, uuid: string) => {
@@ -22212,7 +22244,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       categoryId: resolveMemberCategory(state, m).id,
     }));
     const activeWorkflowMode: GroupWorkflowMode = activeGroup?.workflowMode ?? "parallel";
-    const activeRelayHops = activeGroup?.maxRelayHops ?? 2;
+    const activeRelayHops = Math.min(activeWorkflowMode === "commander" ? 3 : 15, activeGroup?.maxRelayHops ?? 2);
     const composerCategories = activeGroup
       ? groupByMemberCategory(
           state,
@@ -32054,6 +32086,12 @@ async function bootstrap(): Promise<void> {
 
   const navigateNotificationTarget = async (target: NotificationClickTarget) => {
     if (!target) return;
+    if (target.kind === "muse-web-review" || target.kind === "muse-direct-review") {
+      if (target.providerId === "muse" && target.accountUuid) {
+        await visitMuseReview(target.accountUuid, target.kind === "muse-web-review");
+      }
+      return;
+    }
     if (modal.kind !== "none") {
       await setModal({ kind: "none" });
     }

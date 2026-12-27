@@ -584,7 +584,15 @@ impl SessionManager {
     ))
     .await;
     if member_key.provider_id.is_muse() {
-      let (auto_sw_enabled, max_switches) = self.muse_video_switch_config().await;
+      // A project assignment must stay with its designated account, even on quota exhaustion.
+      let pinned = {
+        let locked = self.inner.lock().await;
+        locked.store.group_chats.iter().find(|g| g.id == group_id)
+          .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+          .and_then(|m| m.task.as_deref())
+          .is_some_and(|t| t.worker_brief.is_some() || matches!(t.kind, GroupTaskKind::CommanderSummary | GroupTaskKind::CommanderPlan))
+      };
+      let (auto_sw_enabled, max_switches) = if pinned { (false, 0) } else { self.muse_video_switch_config().await };
       let mut tried_uuids: HashSet<String> = HashSet::from([base_key.uuid.clone()]);
       let mut switch_count = 0u8;
       loop {
@@ -3842,13 +3850,16 @@ impl SessionManager {
       (max_rounds, commander_alias, workers, task.instruction.clone())
     };
 
-    let init_stage = saved_instruction.unwrap_or_else(|| crate::group_orchestrator::build_commander_system_instruction(
+    let mut init_stage = saved_instruction.unwrap_or_else(|| crate::group_orchestrator::build_commander_system_instruction(
       1,
       max_rounds,
       &raw_user_content,
       &workers,
       commander_key.provider_id.is_hark(),
     ));
+    if commander_key.provider_id.is_muse() && !workers.is_empty() && !init_stage.ends_with(project_review::PLAN_RULES) {
+      init_stage.push_str(project_review::PLAN_RULES);
+    }
     let (actual_cmd_key, first_reply, start_round) = if let Some((reply, completed_round)) = recovered_reply {
       (commander_key, reply, completed_round + 1)
     } else {
@@ -3881,18 +3892,13 @@ impl SessionManager {
       }
     }
 
-    let mut pending_plan =
-      crate::group_orchestrator::parse_commander_plan(&first_reply, &workers, &actual_cmd_key);
+    let muse = actual_cmd_key.provider_id.is_muse();
+    let mut previous = (initial_cmd_msg_id.clone(), first_reply);
 
     for round in start_round..=max_rounds {
       if self.group_stop_version(&group_id) != stop_ver {
         break;
       }
-      let tasks = match pending_plan {
-        crate::group_orchestrator::CommanderPlan::Dispatch { tasks, .. } => tasks,
-        crate::group_orchestrator::CommanderPlan::FinalAnswer(_) => Vec::new(),
-      };
-
       let worker_jobs = {
         let mut locked = self.inner.lock().await;
         let Some(g_idx) = locked
@@ -3925,22 +3931,38 @@ impl SessionManager {
         if already_dispatched {
           None
         } else {
-        if tasks.is_empty() {
-          break;
-        }
+        let plan = if muse && round > 1 {
+          let Some(summary) = messages.iter().find(|m| m.id == previous.0) else { return };
+          project_review::evaluate(&locked.store.group_chats[g_idx], summary, &previous.1, &workers, &locked.app_data_dir).0
+        } else {
+          crate::group_orchestrator::parse_commander_plan(&previous.1, &workers, &actual_cmd_key)
+        };
+        let crate::group_orchestrator::CommanderPlan::Dispatch { tasks, .. } = plan else { break };
         let previous_len = messages.len();
         let ts = now_ms();
-        let stage_label = format!("指挥派单 · R{round}");
+        let stage_label = if muse && round > 1 { format!("定向返工 · R{round}") } else { format!("指挥派单 · R{round}") };
         let mut created = Vec::with_capacity(tasks.len());
         for (offset, task) in tasks.into_iter().enumerate() {
           let w_msg_id = Uuid::new_v4().hyphenated().to_string();
-          let inst = crate::group_orchestrator::build_worker_task_instruction(
+          let original = if muse && round > 1 {
+            locked.store.group_chats[g_idx].messages.iter().find(|m| {
+              m.sender.as_ref() == Some(&task.target_member) && m.hop_depth == 1 &&
+                m.task.as_ref().is_some_and(|t| t.user_msg_id == user_msg_id && t.kind == GroupTaskKind::CommanderWorker)
+            }).and_then(|m| m.task.as_ref()?.worker_brief.clone())
+          } else { None };
+          let brief: String = original.unwrap_or_else(|| task.instruction.chars().take(1600).collect());
+          let subtask = if muse && round > 1 { format!("{brief}\n本轮只修正以下问题：{}", task.instruction) } else { task.instruction };
+          let mut inst = crate::group_orchestrator::build_worker_task_instruction(
             &commander_alias,
             &raw_user_content,
-            &task.instruction,
+            &subtask,
             task.target_member.provider_id.is_hark(),
           );
           let mut reply_task = GroupReplyTask::new(&user_msg_id, &raw_user_content, GroupTaskKind::CommanderWorker);
+          if muse {
+            inst.push_str(project_review::DELIVERY_RULES);
+            reply_task.worker_brief = Some(brief);
+          }
           reply_task.instruction = Some(inst.clone());
           reply_task.worker_label = Some((task.target_slot, task.target_display_tag));
           locked.store.group_chats[g_idx].messages.push(GroupChatMessage {
@@ -4017,9 +4039,14 @@ impl SessionManager {
         else {
           return;
         };
-        let synth_inst = crate::group_orchestrator::build_commander_synthesis_instruction(
-          round, max_rounds, &raw_user_content, &worker_outcomes, actual_cmd_key.provider_id.is_hark(),
-        );
+        let synth_inst = if muse {
+          let Ok(inst) = project_review::instruction(group, &user_msg_id, round, max_rounds, &raw_user_content) else { return };
+          inst
+        } else {
+          crate::group_orchestrator::build_commander_synthesis_instruction(
+            round, max_rounds, &raw_user_content, &worker_outcomes, actual_cmd_key.provider_id.is_hark(),
+          )
+        };
         let sid = Uuid::new_v4().hyphenated().to_string();
         let stage_label = format!("指挥汇总 · R{round}");
         let mut task = GroupReplyTask::new(&user_msg_id, &raw_user_content, GroupTaskKind::CommanderSummary);
@@ -4093,8 +4120,7 @@ impl SessionManager {
       if round >= max_rounds {
         break;
       }
-      pending_plan =
-        crate::group_orchestrator::parse_commander_plan(&synth_reply, &workers, &actual_cmd_key);
+      previous = (synth_msg_id, synth_reply);
     }
   }
 }

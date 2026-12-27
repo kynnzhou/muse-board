@@ -17,6 +17,7 @@ import {
   Trash2,
   RotateCcw,
   ArrowRight,
+  Settings2,
 } from "lucide-react";
 import { Button } from "./Button";
 import { lastRead } from "./team-sync";
@@ -30,6 +31,7 @@ import {
   parseFile,
   isRemote,
   type Library,
+  type DispatchRule,
   type Kind,
 } from "./library";
 import type { BoardQueue, Job } from "./queue";
@@ -64,6 +66,7 @@ type Props = {
   add: () => void;
 };
 type Modal =
+  | "dispatch"
   | "edit"
   | "new"
   | "copy"
@@ -74,6 +77,7 @@ type Modal =
   | "import"
   | "apply";
 const titles = {
+  dispatch: "派发设置",
   edit: "编辑资料",
   new: "新建资料",
   copy: "分配到其他账号",
@@ -177,6 +181,10 @@ function Member({
   const [body, setBody] = useState("");
   const [reason, setReason] = useState("");
   const [rule, setRule] = useState("");
+  const [dispatch, configure] = useState<DispatchRule>({
+    mode: "auto",
+    keywords: "",
+  });
   const [target, setTarget] = useState("");
   const [version, setVersion] = useState(0);
   const [files, setFiles] = useState<{ name: string; body: string }[]>([]);
@@ -210,6 +218,8 @@ function Member({
   const Icon = icons[kind];
   function open(m: Modal) {
     fail("");
+    if (m === "dispatch")
+      configure(doc.dispatch ?? { mode: "auto", keywords: "" });
     setName(m === "edit" ? doc.name : "");
     setBody(m === "edit" ? latest(doc).body : blank[kind]);
     setReason("");
@@ -430,6 +440,12 @@ function Member({
               body={current.body}
             />
             <div className="team-actions">
+              {(kind === "role" || kind === "skill") && (
+                <Button onClick={() => open("dispatch")}>
+                  <Settings2 />
+                  派发设置
+                </Button>
+              )}
               <Button onClick={() => open("history")}>
                 <History />
                 版本记录
@@ -486,6 +502,81 @@ function Member({
           <Dialog.Description>
             {alias(row)} · {uuid.slice(-6)} / {sections[kind]}
           </Dialog.Description>
+          {modal === "dispatch" && doc && (
+            <>
+              <label>
+                「{doc.name}」随任务发送的方式
+                <select
+                  value={dispatch.mode}
+                  onChange={(e) =>
+                    configure({
+                      ...dispatch,
+                      mode: e.target.value as DispatchRule["mode"],
+                    })
+                  }
+                >
+                  <option value="auto">自动匹配</option>
+                  <option value="always">每次带上</option>
+                  <option value="manual">手动选择</option>
+                </select>
+              </label>
+              {kind === "skill" && dispatch.mode === "auto" && (
+                <label>
+                  触发词（可选，用逗号分隔）
+                  <input
+                    value={dispatch.keywords}
+                    maxLength={240}
+                    placeholder="例如 分镜，短视频，拍片"
+                    onChange={(e) =>
+                      configure({ ...dispatch, keywords: e.target.value })
+                    }
+                  />
+                  <small>
+                    留空时按名称、标题和简介匹配。填写后仅匹配触发词或完整技能名。
+                  </small>
+                </label>
+              )}
+              {kind === "role" && (
+                <p>
+                  每个任务只选一个岗位。设为「每次带上」会替换原默认岗位。自动匹配时，单岗位自动选中，多岗位按任务里的岗位名匹配。
+                </p>
+              )}
+              <p>
+                仅对这个账号的工作台派发有效。核对时可调整，确认后所选正文将进入该账号的轻量单聊。
+              </p>
+              <div className="team-actions">
+                <Button
+                  variant="primary"
+                  disabled={loading}
+                  onClick={() =>
+                    void run(async () => {
+                      await storeAndCheck({
+                        revision: data.revision + 1,
+                        items: data.items.map((item) => {
+                          if (item === doc) return { ...item, dispatch };
+                          if (
+                            kind === "role" &&
+                            dispatch.mode === "always" &&
+                            item.kind === "role" &&
+                            item.dispatch?.mode === "always"
+                          )
+                            return {
+                              ...item,
+                              dispatch: { ...item.dispatch, mode: "auto" },
+                            };
+                          return item;
+                        }),
+                      });
+                      show(undefined);
+                      notify("已保存派发设置");
+                    })
+                  }
+                >
+                  保存设置
+                </Button>
+              </div>
+            </>
+          )}
           {(modal === "edit" || modal === "new") && (
             <>
               <label>

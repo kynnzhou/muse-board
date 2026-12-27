@@ -2,6 +2,24 @@
   use super::*;
   use crate::storage::save_store_atomic;
 
+  #[cfg(desktop)]
+  #[test]
+  fn web_review_notice_deduplicates_and_rearms_only_after_stable_clear() {
+    let mut a = ReviewNotice::default();
+    let mut b = ReviewNotice::default();
+    assert!(a.observe("manual"));
+    assert!(b.observe("choices"));
+    for status in ["choices", "waiting", "manual", "submitted", "loadingPanel", "waiting", "manual"] {
+      assert!(!a.observe(status));
+    }
+    assert!(!a.observe("waiting"));
+    assert!(!a.observe("waiting"));
+    assert!(!a.observe("unmatched"));
+    assert!(a.observe("unmatched"));
+    assert!(!a.observe("manual"));
+    assert!(!b.observe("manual"));
+  }
+
   fn make_test_account(provider_id: ProviderId, uuid: &str, alias: &str) -> AccountRecord {
     AccountRecord {
       provider_id,
@@ -3026,6 +3044,30 @@
           },
         );
       }
+      let worker = key(1);
+      assert!(mgr.review_can_reload(&locked, &worker, 2, 100_000, false));
+      assert!(!mgr.review_can_reload(&locked, &worker, 1, 100_000, false));
+      assert!(!mgr.review_can_reload(&locked, &worker, 2, 5_000, false));
+      assert!(!SessionManager::review_in_background(&locked, &key(0)));
+      assert!(mgr.review_can_reload(&locked, &worker, 2, 25_000, true));
+      assert!(!mgr.review_can_reload(&locked, &worker, 2, 15_000, true));
+      let previous = locked.active_slot.replace(ActiveSessionSlot {
+        account_key: worker.clone(), view_instance_id: 2, switch_seq: 2, committed: true,
+      });
+      assert!(mgr.review_can_reload(&locked, &worker, 2, 25_000, true));
+      assert!(!mgr.review_can_reload(&locked, &worker, 2, 100_000, false));
+      locked.modal_active = true;
+      assert!(!mgr.review_can_reload(&locked, &worker, 2, 100_000, true));
+      locked.modal_active = false;
+      locked.active_slot = previous;
+      locked.desktop_extra_webviews.push((worker.clone(), 0., 0., 1., 1., None));
+      assert!(!mgr.review_can_reload(&locked, &worker, 2, 100_000, false));
+      locked.desktop_extra_webviews.clear();
+      locked.in_flight_group_members.insert(worker.clone(), 1);
+      assert!(!mgr.review_can_reload(&locked, &worker, 2, 100_000, false));
+      locked.in_flight_group_members.clear();
+      locked.recent_muse_activity_ms.insert(worker.clone(), 90_000);
+      assert!(!mgr.review_can_reload(&locked, &worker, 2, 100_000, false));
       assert_eq!(SessionManager::review_cold_status(&locked, &key(4)), "capacity");
       assert!(SessionManager::next_cold_review(&locked).is_none());
       locked.store.settings.max_warm_desktop_views = 5;

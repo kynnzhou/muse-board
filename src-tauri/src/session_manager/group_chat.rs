@@ -1279,7 +1279,7 @@ impl SessionManager {
     allow_relay_return: Option<bool>,
     max_revisits_per_member: Option<u8>,
   ) -> Result<ManagerSnapshot, String> {
-    let clamped_hops = max_relay_hops.clamp(1, MAX_GROUP_RELAY_HOPS);
+    let clamped_hops = max_relay_hops.clamp(1, if workflow_mode == GroupWorkflowMode::Commander { 3 } else { MAX_GROUP_RELAY_HOPS });
     let mut locked = self.inner.lock().await;
     let idx = locked
       .store
@@ -2423,7 +2423,7 @@ impl SessionManager {
     Ok(())
   }
 
-  fn completed_group_reply_text(group: &GroupChatRecord, message: &GroupChatMessage) -> Option<String> {
+  pub(super) fn completed_group_reply_text(group: &GroupChatRecord, message: &GroupChatMessage) -> Option<String> {
     let mut replies = vec![message];
     let mut seen = HashSet::from([message.id.as_str()]);
     let mut next = 0;
@@ -2575,7 +2575,7 @@ impl SessionManager {
         completed: Vec<(String, String)>,
         remaining_jobs: Vec<(usize, AccountKey, String, Option<String>, Option<ProviderId>)>,
       },
-      Commander,
+      Commander(String),
     }
     let action = {
       let locked = self.inner.lock().await;
@@ -2586,8 +2586,9 @@ impl SessionManager {
         .find(|group| group.id == group_id)
         .and_then(|group| {
           let message = group.messages.iter().find(|m| m.id == msg_id)?;
-          if message.status != GroupReplyStatus::Done {
-            return Some(ResumeWorkflow::Commander);
+          if message.status != GroupReplyStatus::Done { return None; }
+          if let Some(parent) = project_review::resume_parent(group, message) {
+            return Some(ResumeWorkflow::Commander(parent));
           }
           let task = message.task.as_ref()?;
           if task.kind == GroupTaskKind::A2aRelay {
@@ -2648,7 +2649,7 @@ impl SessionManager {
               remaining_jobs,
             });
           }
-          Some(ResumeWorkflow::Commander)
+          Some(ResumeWorkflow::Commander(msg_id.into()))
         })
     };
     match action {
@@ -2685,9 +2686,10 @@ impl SessionManager {
           remaining_jobs,
         ));
       }
-      _ => {
-        let _ = self.continue_group_commander(app, group_id, msg_id).await;
+      Some(ResumeWorkflow::Commander(parent)) => {
+        let _ = self.continue_group_commander(app, group_id, &parent).await;
       }
+      _ => {}
     }
   }
 
@@ -2900,9 +2902,13 @@ impl SessionManager {
             return Err("该轮已在重新汇总".to_string());
           }
           let results = Self::commander_worker_results(group, &task.user_msg_id, hop_depth)?;
-          task.instruction = Some(crate::group_orchestrator::build_commander_synthesis_instruction(
-            hop_depth, hop_depth, &task.prompt, &results, member_key.provider_id.is_hark(),
-          ));
+          task.instruction = Some(if member_key.provider_id.is_muse() {
+            project_review::instruction(group, &task.user_msg_id, hop_depth, hop_depth, &task.prompt)?
+          } else {
+            crate::group_orchestrator::build_commander_synthesis_instruction(
+              hop_depth, hop_depth, &task.prompt, &results, member_key.provider_id.is_hark(),
+            )
+          });
           task.await_dispatch = false;
           task.commander_round_limit = Some(hop_depth);
           task.has_dispatch = false;
@@ -2996,8 +3002,8 @@ impl SessionManager {
             auto_ch.as_ref(),
           )
           .await;
-        if reply.is_some() && task.kind == GroupTaskKind::CommanderSummary {
-          let _ = mgr.continue_group_commander(&app_handle, &gid, &mid).await;
+        if reply.is_some() && matches!(task.kind, GroupTaskKind::CommanderSummary | GroupTaskKind::CommanderWorker) {
+          mgr.resume_group_workflow_after_recovery(&app_handle, &gid, &mid).await;
         }
       });
 
@@ -3385,7 +3391,14 @@ impl SessionManager {
         return false;
       };
       let message = &group.messages[message_index];
+      let mut review_stage = None;
       let has_dispatch = status == GroupReplyStatus::Done && message.task.as_ref().is_some_and(|task| {
+        if let Some(commander) = message.sender.as_ref().filter(|k| k.provider_id.is_muse() && task.kind == GroupTaskKind::CommanderSummary) {
+          let workers = Self::commander_workers(&locked, group_index, commander);
+          let (plan, label) = project_review::evaluate(group, message, content_opt.as_deref().unwrap_or(&message.content), &workers, &locked.app_data_dir);
+          review_stage = Some(label);
+          return matches!(plan, crate::group_orchestrator::CommanderPlan::Dispatch { .. });
+        }
         matches!(task.kind, GroupTaskKind::CommanderPlan | GroupTaskKind::CommanderSummary)
           && message.hop_depth < task.commander_round_limit.unwrap_or(group.max_relay_hops.clamp(1, MAX_GROUP_RELAY_HOPS))
           && message.sender.as_ref().is_some_and(|commander| {
@@ -3404,6 +3417,10 @@ impl SessionManager {
         && !m.content.trim().is_empty() && content_opt.as_ref().is_some_and(|text| !text.trim().is_empty())
         && error_opt.is_none() && pending_approval.is_none() && m.note_actions.is_empty();
       let mut changed = prev_status != status;
+      if let Some(label) = review_stage {
+        changed |= m.stage_label.as_ref() != Some(&label);
+        m.stage_label = Some(label);
+      }
       m.status = status;
       if let Some(content) = content_opt {
         if m.content != content {

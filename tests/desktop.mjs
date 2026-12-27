@@ -48,6 +48,16 @@ try {
   await page.goto("http://mock.local/");
   await board();
   await page.waitForTimeout(400);
+  if (process.env.TEST_REVIEW) await testReview(page, click);
+  else await testDesktop(page, click, board);
+} catch (e) {
+  console.log((await page.locator("body").innerText()).slice(0, 360));
+  throw e;
+} finally {
+  await browser.close();
+}
+
+async function testDesktop(page, click, board) {
   assert.ok(
     await page.locator(".mb-brand img").evaluate((i) => i.naturalWidth > 0),
   );
@@ -71,12 +81,12 @@ try {
   await page.locator(".mb-row").first().click();
   assert.equal(await toggle.isChecked(), false);
   await toggle.click();
-  await page.waitForSelector('.mb-approval-toggle input:checked');
+  await page.waitForSelector(".mb-approval-toggle input:checked");
   assert.equal(await toggle.isChecked(), true);
   await page.getByText("本页已点击 2 次").waitFor();
   const simple = page.getByRole("switch", { name: "脚本模式 · 四种按钮" });
   await simple.click();
-  await toggle.waitFor({state:"detached"});
+  await toggle.waitFor({ state: "detached" });
   assert.equal(await simple.isChecked(), true);
   await page.locator(".mb-row").nth(1).click();
   assert.equal(await simple.isChecked(), false);
@@ -90,7 +100,9 @@ try {
   await page.locator(".mb-row").first().click();
   assert.equal(await toggle.isChecked(), true);
   await toggle.click();
-  await page.waitForSelector('.mb-approval-toggle input:checked', { state: "detached" });
+  await page.waitForSelector(".mb-approval-toggle input:checked", {
+    state: "detached",
+  });
   await click("账号设置");
   await page.waitForSelector("#modal-alias-input");
   await page.keyboard.press("Escape");
@@ -148,15 +160,70 @@ try {
   await click("账号管理");
   await page.locator(".mb-row").first().click();
   await click("打开 Muse 网页");
-  await page.waitForFunction(() => window.actions.at(-1)?.cmd === "switch_account");
+  await page.waitForFunction(
+    () => window.actions.at(-1)?.cmd === "switch_account",
+  );
   assert.deepEqual(await page.evaluate(() => window.actions.slice(-2)), [
-    {cmd:"set_account_lightweight_chat",args:{providerId:"muse",uuid:"row-0",enabled:false}},
-    {cmd:"switch_account",args:{providerId:"muse",uuid:"row-0"}},
+    {
+      cmd: "set_account_lightweight_chat",
+      args: { providerId: "muse", uuid: "row-0", enabled: false },
+    },
+    { cmd: "switch_account", args: { providerId: "muse", uuid: "row-0" } },
   ]);
   console.log("FULL UI PASS");
-} catch (e) {
-  console.log((await page.locator("body").innerText()).slice(0, 360));
-  throw e;
-} finally {
-  await browser.close();
+}
+async function testReview(page, click) {
+  await page.waitForFunction(
+    () => window.listeners["notification-open-target"],
+  );
+  await click("1 待审批");
+  await page.getByRole("button", { name: "前往审批", exact: true }).waitFor();
+  assert.match(await page.locator(".mb-footer").innerText(), /0 运行中/);
+  await page.screenshot({ path: shots + "/review-queue.png" });
+  const notify = (kind, uuid) =>
+    page.evaluate(
+      ({ kind, uuid }) => {
+        window.listeners["notification-open-target"]({
+          payload: { kind, providerId: "muse", accountUuid: uuid },
+        });
+      },
+      { kind, uuid },
+    );
+  await notify("muse-direct-review", "row-1");
+  await page.waitForFunction(
+    () => window.actions.at(-1)?.cmd === "switch_account",
+  );
+  assert.deepEqual(await page.evaluate(() => window.actions.slice(-2)), [
+    {
+      cmd: "set_account_lightweight_chat",
+      args: { providerId: "muse", uuid: "row-1", enabled: true },
+    },
+    { cmd: "switch_account", args: { providerId: "muse", uuid: "row-1" } },
+  ]);
+  await page.evaluate(() => {
+    window.actions = [];
+    const raw = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = (cmd, args) =>
+      cmd === "muse_review_status" && args.uuid === "row-2"
+        ? Promise.resolve(["manualPayment", 0])
+        : raw(cmd, args);
+  });
+  await notify("muse-web-review", "row-2");
+  await page.waitForFunction(
+    () => window.actions.at(-1)?.cmd === "switch_account",
+  );
+  assert.deepEqual(await page.evaluate(() => window.actions), [
+    {
+      cmd: "set_account_lightweight_chat",
+      args: { providerId: "muse", uuid: "row-2", enabled: false },
+    },
+    { cmd: "switch_account", args: { providerId: "muse", uuid: "row-2" } },
+  ]);
+  const stale = page.waitForEvent("dialog").then((dialog) => dialog.dismiss());
+  await Promise.all([stale, notify("muse-web-review", "row-3")]);
+  assert.equal(await page.evaluate(() => window.actions.length), 2);
+  assert.deepEqual(await page.evaluate(() => window.calls), []);
+  console.log(
+    "Review count, notification routing and stale notification passed",
+  );
 }

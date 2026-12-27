@@ -378,7 +378,7 @@ export interface AppearanceConfig {
 }
 
 export interface AiReplyNotificationPayload {
-  kind: "direct" | "group" | "alert" | "test";
+  kind: "direct" | "group" | "alert" | "test" | "muse-web-review" | "muse-direct-review";
   title: string;
   body: string;
   providerId: string | null;

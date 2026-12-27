@@ -127,6 +127,11 @@ try {
   await page.waitForFunction(() => window.bounds?.width > 200);
   await layoutOK();
   await page.locator("#desktop-search-input").focus();
+  await page.evaluate(() => { window.report = "holdDraft"; });
+  await page.waitForFunction(() => {
+    const row = document.querySelector("[data-muse-watch]");
+    return row?.innerText.includes("有未提交内容") && row.title.includes("保存草稿");
+  }, null, { timeout: 8000 });
   await page.evaluate(() => {
     window.report = "paused";
   });
@@ -208,8 +213,11 @@ try {
   await page.locator('[data-workflow-mode="commander"]').click();
   const commander = page.locator("#group-commander-select");
   await commander.selectOption("muse::row-1");
-  await page.locator('[data-relay-hops="5"]').click();
-  await page.locator('[data-relay-hops="5"].active').waitFor();
+  assert.deepEqual(await page.locator("[data-relay-hops]").allTextContents(), ["1轮", "2轮", "3轮"]);
+  await page.locator('[data-relay-hops="1"]').click();
+  await page.locator('[data-relay-hops="1"].active').waitFor();
+  await page.locator('[data-relay-hops="3"]').click();
+  await page.locator('[data-relay-hops="3"].active').waitFor();
   assert.equal(await commander.inputValue(), "muse::row-1");
   const actions = await page.evaluate(() => window.actions);
   const groups = actions.filter((item) => item.cmd === "create_group_chat");
@@ -217,7 +225,12 @@ try {
   assert.equal(groups[0].args.name, "开发组");
   assert.equal(groups[0].args.members.length, 4);
   assert.deepEqual(actions.at(-1).args.commander, { providerId: "muse", uuid: "row-1" });
+  assert.equal(actions.at(-1).args.maxRelayHops, 3);
+  await page.getByText(/最多返工 2 次/).first().waitFor();
   await snap("group-commander");
+  await page.locator('[data-workflow-mode="a2a_relay"]').click();
+  await page.locator('[data-relay-hops="5"]').click();
+  await page.locator('[data-relay-hops="5"].active').waitFor();
   assert.deepEqual(errors, []);
   console.log("SHELL PASS");
 } catch (e) {

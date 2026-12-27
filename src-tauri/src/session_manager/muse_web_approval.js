@@ -15,6 +15,9 @@
       clearTimeout(timer);
       clearInterval(interval);
       observer?.disconnect();
+      for (const type of ['click','pointerdown','keydown','input']) document.removeEventListener(type, interaction, true);
+      for (const type of ['online','pageshow']) window.removeEventListener(type, onRestore);
+      state.pulse = state.recover = undefined;
     },
   };
   const simple = policy.simple === true;
@@ -24,7 +27,8 @@
   const controls = 'button,[role="button"]';
   const inline = '[data-testid="hatch-inline-approval-card"]';
   const boundary = inline + ',[data-approval-id],[data-request-id]';
-  const excluded = 'nav,[role="listbox"],[role="menuitem"],[role="option"],summary,form,dialog,[role="dialog"],[role="menu"],[role="log"],[role="feed"],pre,code,blockquote,a[href],[contenteditable="true"],[data-testid*="history" i],[data-testid*="message" i]';
+  const excludedContent = '[role="listbox"],[role="menuitem"],[role="option"],summary,form,dialog,[role="dialog"],[role="menu"],[role="log"],[role="feed"],pre,code,blockquote,a[href],[contenteditable="true"],[data-testid*="history" i],[data-testid*="message" i]';
+  const excluded = 'nav,' + excludedContent;
   const history = /批准记录|审批记录|历史记录|已处理|已完成的请求/;
   const forbidden = /永久|始终|总是允许|一直允许|批量|全部允许|全部接受|接受全部|不再询问|记住此选择|always|forever|permanent|allowall|acceptall|已过期|已拒绝|已批准|已允许|已接受|审批失败|请求失败|已撤销|超时|支付|付款|转账|删除账号|退出登录|注销账号|修改密码/i;
   const compact = s => (s || '').normalize('NFKC').replace(/[\s\u200b\ufeff\u2066-\u2069\u200e\u200f\ufe00-\ufe0f]/g, '');
@@ -77,6 +81,11 @@
   const restricted = (text, card) => text.length > 32000 || forbidden.test(text) || /[\u202a-\u202e]/.test(text) ||
     window.__maamIsDangerText?.(card.innerText) || window.__maamIsDangerText?.(text);
   const side = 'aside,[role="complementary"],[data-testid*="sidebar" i]';
+  // Hint only. Keep the existing decision and never send card text to the host.
+  function markManual(text) {
+    state.status = 'manual';
+    if (/支付|付款|转账/.test(text)) state.paymentMention = true;
+  }
   const section = '[aria-label="需要审核"],'+side;
   function reviewArea(el) {
     if (!pending(el)) return false;
@@ -134,7 +143,7 @@
     const text = compact(card.innerText);
     if (restricted(text, card) || buttons.some(b => forbidden.test(compact(b.title) + compact(b.getAttribute('aria-label')))) ||
         card.querySelector('input,select,textarea,[aria-checked="true"],[aria-selected="true"][role="option"],[contenteditable="true"],[role="switch"]')) {
-      state.status = 'manual';
+      markManual(text);
       return;
     }
     const choices = buttons.filter(b => names.has(label(b)));
@@ -153,7 +162,7 @@
       const text = compact(card.innerText);
       if (history.test(text) || card.querySelector(boundary)) return;
       if (restricted(text, card)) {
-        state.status = 'manual';
+        markManual(text);
         return;
       }
       if (matchesTitle(text, kind)) {
@@ -173,7 +182,178 @@
       if (card.matches(boundary)) return;
     }
   }
-  let lastOpen = 0;
+  // The avatar panel uses icon toggles, often without a pending-count banner.
+  // Only a complete, unambiguous sibling group is safe to navigate.
+  const toggles = 'button[aria-pressed],[role="button"][aria-pressed],[role="tab"][aria-selected]';
+  const invalidTab = excludedContent + ',' + boundary + ',article,[role="article"],[aria-label="批准记录"],[aria-label="审批记录"],[aria-haspopup]:not([aria-haspopup="false"])';
+  const tabName = el => compact(el.getAttribute('aria-label') || el.title || el.innerText);
+  const safeTab = el => !el.closest(invalidTab) && !el.querySelector('input,select,textarea,a[href],button') &&
+    [el.innerText, el.title, el.getAttribute('aria-label')].every(value =>
+      !compact(value) || compact(value) === tabName(el) || /^\d+\+?$/.test(compact(value)));
+  const selected = el => el.getAttribute(el.matches('[role="tab"]') ? 'aria-selected' : 'aria-pressed');
+  function reviewTabs() {
+    let result;
+    for (const button of document.querySelectorAll(toggles)) {
+      if (tabName(button) !== '批准' || button.closest(invalidTab) || !visible(button)) continue;
+      for (let box = button.parentElement, d = 0; box && d < 4; box = box.parentElement, d++) {
+        if (box.matches('body,main,#app,#root,[role="main"]')) break;
+        const tabs = [...box.querySelectorAll(toggles)].filter(visible);
+        if (tabs.length < 3) {
+          if (box.matches(side)) break;
+          continue;
+        }
+        const names = tabs.map(tabName).join('/');
+        if (!['动态/批准/身份','动态/批准/身份/邮箱'].includes(names) || tabs[1] !== button ||
+            tabs.some(t => !safeTab(t) || !['true','false'].includes(selected(t))) ||
+            tabs.filter(t => selected(t) === 'true').length !== 1 ||
+            box.querySelector('input,textarea,select,' + boundary)) break;
+        if (result) return null;
+        result = { box, button, tabs, active: tabs.find(t => selected(t) === 'true') };
+        break;
+      }
+    }
+    return result;
+  }
+  // Inspect the status above the switcher, never the activity feed or chat.
+  function disconnected(group) {
+    if (!group) return false;
+    for (let row = group.box, d = 0; row && d < 4; row = row.parentElement, d++) {
+      if (row.matches('body,main,#root,#app,[role="main"],'+side)) break;
+      const header = row.previousElementSibling;
+      if (!header || !visible(header) || header.closest(invalidTab) ||
+          header.querySelector('main,article,form,textarea,[role="log"],[role="feed"],'+boundary)) continue;
+      if (header.textContent.length > 160) break;
+      const lines = header.innerText.split('\n').map(compact).filter(Boolean);
+      return /^(?:已断开(?:连接)?|连接已断开|连接失败|已离线|离线|已休眠|休眠中)$/.test(lines.at(-1));
+    }
+    return false;
+  }
+  const paused = () => navigator.onLine === false ||
+    /\/(login|auth|signin|sign-in|oauth|verify|sso|checkpoint|2fa)\b/i.test(location.pathname) ||
+    [...document.querySelectorAll('input[type="password"]')].some(visible);
+  const modal = () => [...document.querySelectorAll('dialog[open],[role="dialog"],[aria-modal="true"]')].some(visible);
+  let manualTab = false, lastInteraction = 0, lastAction = 0;
+  let lastPulse = 0, lastWake = 0, disconnectedSince = 0, wakeRequested = false;
+  let lastOpen = 0, openAttempts = 0;
+  let loadingSince = 0, firstPanelReady = false, startupRetry = true, nudged = false, inBackground = false;
+  const panelTimeout = 20000;
+  let triedReopen = false;
+  const panelScope = side + ',[data-hatch-status-panel-card]';
+  function panelRoot(group) {
+    if (!group) return null;
+    const target = group.button.getAttribute('aria-controls');
+    if (target && document.getElementById(target)) return document.getElementById(target);
+    const panel = group.box.closest(panelScope);
+    if (panel) return panel;
+    // Some layouts use plain divs for the avatar, switcher and panel body.
+    const next = group.box.nextElementSibling;
+    return next && !next.matches('main,form,article,[role="main"]') &&
+      !next.querySelector('textarea,[contenteditable],form,article,[role="log"],input') ? next : null;
+  }
+  function inReviewPanel(el, group) {
+    if (!group || el.closest('form,article,[role="log"],[role="feed"],[data-testid*="message" i],'+boundary)) return false;
+    return panelRoot(group)?.contains(el) && (group.box.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+  }
+  function panelMounted(group, panelOpen) {
+    if (group && !panelOpen) return false;
+    const headings = 'h1,h2,h3,h4,[role="heading"],[aria-label="需要审核"],[aria-label="批准记录"],[aria-label="审批记录"]';
+    if ([...document.querySelectorAll(headings)].some(el => !el.closest(excluded + ',article,' + boundary) &&
+        visible(el) && (panelOpen || el.closest(section)) && [el.getAttribute('aria-label'), el.innerText].some(value =>
+          reviewTitle.test(compact(value)) || /^(批准记录|审批记录)$/.test(compact(value))))) return true;
+    const panel = panelRoot(group);
+    if (!panel) return false;
+    const empty = /^(?:暂无|尚无|没有)(?:待处理的?|待)?(?:批准|审批|审核)(?:记录|请求|事项|任务)[。.]?$/;
+    return [panel, ...panel.querySelectorAll('[role="status"],p,span,div,[data-testid*="empty" i]')].some(el =>
+      el.childElementCount < 2 && el.textContent.length < 36 && empty.test(compact(el.textContent)) &&
+      inReviewPanel(el, group) && visible(el));
+  }
+  function resetLoading() {
+    loadingSince = 0;
+    nudged = false;
+  }
+  function interaction(e) {
+    if (!e.isTrusted) return;
+    lastInteraction = Date.now();
+    if (e.type !== 'click') return;
+    const tab = e.target.closest?.(toggles);
+    if (tab && reviewTabs()?.tabs.includes(tab)) {
+      manualTab = tabName(tab) !== '批准';
+      if (manualTab) lastOpen = 0;
+    }
+  }
+  function onRestore() {
+    wakeRequested = true;
+    schedule();
+  }
+  function wake() {
+    lastWake = Date.now();
+    wakeRequested = false;
+    // Notify page lifecycle listeners without taking focus or sending a message.
+    window.dispatchEvent(new Event('focus'));
+    document.dispatchEvent(new Event('visibilitychange'));
+    schedule();
+  }
+  // Only report fixed reason codes to the host. Never return editor contents.
+  const editor = 'textarea,[contenteditable]:not([contenteditable="false"]),[role="textbox"]';
+  const editorArea = 'form,[data-testid*="composer" i],[class*="composer" i],[data-uploading="true"]';
+  const past = '[aria-label="批准记录"],[aria-label="审批记录"],[data-testid*="history" i]';
+  const passive = 'nav,header,[role="search"],[data-hatch-avatar-host],[data-hatch-media-owner="avatar-layer"]';
+  function pendingRequest(card) {
+    if (!visible(card) || card.closest(past)) return false;
+    const actions = [...card.querySelectorAll(controls)].some(b => visible(b) &&
+      !b.matches(':disabled,[aria-disabled="true"]') && /^(允许|允许一次|接受|拒绝|使用浏览器|不使用|同意|批准)$/.test(tabName(b)));
+    if (actions || card.matches('[aria-busy="true"],[data-status="pending"]')) return true;
+    // A request ID also occurs on old chat messages and collapsed receipts.
+    if (card.matches('[data-status="completed"],[data-status="approved"],[data-status="rejected"],[data-status="expired"]') ||
+        /已允许|已批准|已拒绝|已过期|已撤销/.test(compact(card.innerText))) return false;
+    return card.matches(inline + ',[data-approval-id]') || pending(card);
+  }
+  function refreshBlock(group, foreground) {
+    if (foreground && (lastInteraction || lastAction)) return 'holdForeground';
+    if (Date.now() - Math.max(lastInteraction, lastAction) < 60000) return 'holdRecent';
+    if (modal()) return 'holdDialog';
+    if (window.__maamWebReplyTracker?.pending || Object.keys(window.__maamGroupJobs || {}).length) return 'holdTask';
+    if (document.querySelector('[data-uploading="true"]') ||
+        [...document.querySelectorAll('input[type="file"]')].some(el => el.files?.length)) return 'holdUpload';
+    for (const el of document.querySelectorAll(controls)) {
+      if (!visible(el)) continue;
+      const name = tabName(el);
+      if (/^(取消上传|移除附件|删除附件|移除文件|Cancelupload|Removeattachment)$/i.test(name)) return 'holdUpload';
+      if (/^(停止|停止生成|停止回复|停止录音|结束通话|停止回答|Stop|Stopgenerating)$/i.test(name)) return 'holdTask';
+    }
+    for (const el of document.querySelectorAll(editor + ',input')) {
+      if (el.tagName === 'INPUT' && !['text','email','url','tel','number'].includes(el.type)) continue;
+      if (el.matches('[readonly],[aria-readonly="true"]') || el.closest('[role="search"],'+past)) continue;
+      if (!visible(el) && !el.closest(editorArea) && !el.matches('textarea,[contenteditable]')) continue;
+      if (compact(el.value ?? el.textContent) || el.querySelector('img,video,audio')) return 'holdDraft';
+    }
+    if ([...document.querySelectorAll(boundary)].some(pendingRequest)) return 'holdRequest';
+    for (const el of document.querySelectorAll('[aria-busy="true"],progress,[role="progressbar"]')) {
+      if (!visible(el)) continue;
+      if (el.closest(editorArea + ',' + editor) || /上传|upload/i.test(el.getAttribute('aria-label') || '')) return 'holdUpload';
+      if (el.matches('progress[value],[aria-valuenow]') && !el.closest('audio,video,' + passive)) return 'holdProgress';
+      if (inReviewPanel(el, group) || el.closest(passive + ',' + past + ',audio,video')) continue;
+      if (el.closest('[data-testid*="message" i],[role="log"],article') &&
+          el.parentElement?.querySelector('img,video,audio') && !el.closest(boundary)) continue;
+      return 'holdProgress';
+    }
+    return '';
+  }
+  // A reload requires a fresh native check of account identity and foreground use.
+  state.recover = (expected, deadline, startup = false, foreground = false) => {
+    if (state !== window.__museBoardReview || revision !== expected || !(Date.now() <= deadline) || paused()) return false;
+    const group = reviewTabs();
+    if (startup) {
+      if (!startupRetry || firstPanelReady || !loadingSince || Date.now() - loadingSince < panelTimeout ||
+          !group || group.active !== group.button || panelMounted(group, true) || disconnected(group) ||
+          refreshBlock(group, foreground)) return false;
+      startupRetry = false;
+    } else if (foreground || !disconnectedSince || Date.now() - disconnectedSince < 30000 ||
+               !disconnected(group) || refreshBlock(group, false)) return false;
+    state.status = 'refreshing';
+    location.reload();
+    return true;
+  };
   let lastScan = 0;
   function scan() {
     clearTimeout(timer);
@@ -181,13 +361,31 @@
     timer = undefined;
     if (state !== window.__museBoardReview) return;
     state.status = 'paused';
-    if (navigator.onLine === false ||
-        /\/(login|auth|signin|sign-in|oauth|verify|sso|checkpoint|2fa)\b/i.test(location.pathname)) return;
+    if (paused()) {
+      resetLoading();
+      disconnectedSince = 0;
+      return;
+    }
+    const group = reviewTabs();
+    if (disconnected(group)) {
+      resetLoading();
+      disconnectedSince ||= lastScan;
+      state.status = lastScan - disconnectedSince < 30000 ? 'waking' : 'disconnected';
+      if (lastScan - lastWake >= 15000) wake();
+      return;
+    }
+    disconnectedSince = 0;
+    const panelOpen = group ? group.active === group.button :
+      [...document.querySelectorAll('button[aria-pressed="true"],button[aria-expanded="true"],[role="button"][aria-pressed="true"],[role="button"][aria-expanded="true"]')]
+        .some(el => tabName(el) === '批准' && visible(el) && !el.closest(invalidTab));
+    const mounted = panelMounted(group, panelOpen);
+    if (mounted) firstPanelReady = true;
+    if (!group || !panelOpen || firstPanelReady) resetLoading();
+    if (panelOpen) openAttempts = 0;
     state.status = 'waiting';
+    state.paymentMention = false;
     let disclosure, entry;
-    let panelOpen = false;
     for (const button of document.querySelectorAll(controls)) {
-      if (button.matches('[aria-pressed="true"],[aria-expanded="true"]') && label(button) === '批准' && visible(button)) panelOpen = true;
       const quick = compact(button.textContent) || compact(button.getAttribute('aria-label'));
       if (!entry && /^(审核|批准)$/.test(quick) && reviewEntry(button)) entry = button;
       if (!disclosure && button.getAttribute('aria-expanded') === 'false' && canExpand(button)) {
@@ -214,6 +412,7 @@
       }
       handled.set(button, id);
       state.status = 'submitted';
+      lastAction = lastScan;
       button.click();
       state.clicks++;
       // Re-read the live DOM after the page processes this request.
@@ -227,13 +426,39 @@
       state.status = 'expanding';
       disclosure.click();
       schedule();
-    } else if (entry && !panelOpen && Date.now() - lastOpen >= 12000) {
-      if ([...document.querySelectorAll('h1,h2,h3,h4,[role="heading"],[aria-label="需要审核"]')]
-          .some(el => !el.closest(excluded) && visible(el) && reviewTitle.test(compact(el.getAttribute('aria-label') || el.innerText)))) return;
-      lastOpen = Date.now();
-      state.status = 'opening';
-      entry.click();
+    } else if (!panelOpen && (group || (entry && !mounted))) {
+      if (manualTab || modal() || lastScan - lastInteraction < 2500) {
+        state.status = 'browsing';
+        return;
+      }
+      const target = group?.button || entry;
+      if (target.closest(':disabled,[disabled],[aria-disabled="true"],[aria-busy="true"]') ||
+          getComputedStyle(target).pointerEvents === 'none') {
+        state.status = 'notReady';
+        return;
+      }
+      state.status = openAttempts >= 3 ? 'notReady' : 'opening';
+      if (lastScan - lastOpen < (openAttempts >= 3 ? 60000 : 12000)) return;
+      lastOpen = lastScan;
+      openAttempts++;
+      target.click();
       schedule();
+    } else if (state.status === 'waiting' && !mounted) {
+      if (!group || !panelOpen || firstPanelReady) {
+        state.status = 'notReady';
+        return;
+      }
+      // The shield can be selected while Muse still shows only placeholders.
+      // Wait for actual approval content, even when the avatar says 空闲中.
+      loadingSince ||= lastScan;
+      const elapsed = lastScan - loadingSince;
+      if (!nudged && elapsed >= 8000 && lastScan - lastWake >= 8000) {
+        nudged = true;
+        wake();
+      }
+      if (elapsed < panelTimeout) state.status = 'loadingPanel';
+      else if (!startupRetry) state.status = 'refreshFailed';
+      else state.status = refreshBlock(group, !inBackground) || 'stalled';
     }
   }
   function schedule() {
@@ -241,17 +466,49 @@
       try { scan(); } catch (_) { state.status = 'error'; }
     }, 300);
   }
+  // Remount only the switcher in a parked view. The normal scan rechecks the
+  // new DOM and restores the shield. No page reload and no focus transfer.
+  function retryPanel(now) {
+    if (!inBackground || triedReopen || !startupRetry || firstPanelReady || !loadingSince ||
+        now - loadingSince < 10000 || manualTab || paused() || modal() ||
+        now - Math.max(lastInteraction, lastAction) < 60000) return;
+    const group = reviewTabs();
+    if (!group || group.active !== group.button || panelMounted(group, true) || disconnected(group) ||
+        [...document.querySelectorAll(boundary)].some(pendingRequest)) return;
+    const reason = refreshBlock(group, false);
+    if (reason && !['holdDraft','holdProgress'].includes(reason)) return;
+    const activity = group.tabs[0];
+    if ([activity, group.button].some(t => t.closest(':disabled,[disabled],[aria-disabled="true"],[aria-busy="true"]') ||
+        getComputedStyle(t).pointerEvents === 'none')) return;
+    triedReopen = true;
+    lastOpen = 0;
+    activity.click();
+    if (selected(activity) === 'true' || !activity.isConnected) state.status = 'opening';
+    schedule();
+  }
   // The desktop host can drive a scan even if a hidden page throttles timers.
-  state.pulse = () => {
-    if (Date.now() - lastScan >= 1500) {
-      try { scan(); } catch (_) { state.status = 'error'; }
-    }
+  state.pulse = (background = false, missed = false, allowStartupRetry = true) => {
+    inBackground = background;
+    startupRetry = startupRetry && allowStartupRetry;
+    const now = Date.now();
+    const resumed = missed || (lastPulse && now - lastPulse > 15000);
+    lastPulse = now;
+    const release = background && manualTab && now - lastInteraction >= 2500;
+    if (release) manualTab = false;
+    try {
+      if (!paused() && now - lastWake >= 10000 && (resumed || wakeRequested ||
+          (background && now - lastWake >= 60000 && now - lastInteraction >= 10000))) wake();
+      if (release || resumed || now - lastScan >= 1500) scan();
+      if (state.status === 'loadingPanel' || state.status === 'holdProgress') retryPanel(now);
+    } catch (_) { state.status = 'error'; }
     return true;
   };
+  for (const type of ['click','pointerdown','keydown','input']) document.addEventListener(type, interaction, true);
+  for (const type of ['online','pageshow']) window.addEventListener(type, onRestore);
   observer = new MutationObserver(schedule);
   observer.observe(document.documentElement, {
     subtree: true, childList: true, characterData: true, attributes: true,
-    attributeFilter: ['aria-hidden', 'aria-expanded', 'aria-pressed', 'aria-label', 'aria-busy', 'aria-disabled', 'disabled', 'class', 'hidden', 'inert', 'data-approval-id', 'data-request-id'],
+    attributeFilter: ['aria-hidden', 'aria-selected', 'title', 'aria-expanded', 'aria-pressed', 'aria-label', 'aria-busy', 'aria-disabled', 'disabled', 'class', 'hidden', 'inert', 'data-approval-id', 'data-request-id'],
   });
   interval = setInterval(schedule, 4000);
   schedule();

@@ -44,11 +44,13 @@ export interface Transport {
 const pending = new Set(["sending", "streaming", "waiting_approval", "queued"]);
 export const busy = (phase: Phase) =>
   ["running", "sending", "review", "queued"].includes(phase);
+export const executing = (phase: Phase) => phase === "running" || phase === "sending";
 
 function jobFor(account: AccountRecord, chat?: CueDirectChatRecord): Job {
   const messages = chat?.messages ?? [];
   const replies = messages.filter((m) => m.role === "assistant");
-  const message = replies.find((m) => pending.has(m.status)) ?? replies.at(-1);
+  const message = replies.find((m) => pending.has(m.status) && m.status !== "waiting_approval")
+    ?? replies.find((m) => m.status === "waiting_approval") ?? replies.at(-1);
   const prompt = message
     ? (messages
         .slice(0, messages.indexOf(message))
@@ -208,7 +210,7 @@ export class BoardQueue {
       const rows = this.base();
       const occupied = new Set([
         ...this.sending.keys(),
-        ...rows.filter((r) => busy(r.phase)).map((r) => r.account.uuid),
+        ...rows.filter((r) => executing(r.phase)).map((r) => r.account.uuid),
       ]);
       for (const [id, { text, context, restoreDraft }] of this.waiting) {
         const current = contextOf(this.state, id);
@@ -216,6 +218,8 @@ export class BoardQueue {
         if (
           !row ||
           row.account.authState !== "authenticated" ||
+          // A pending approval still owns this account, but not a dispatch slot.
+          busy(row.phase) ||
           occupied.has(id) ||
           current.some((item, i) => item !== context[i])
         ) {

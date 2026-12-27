@@ -1,6 +1,6 @@
 export async function setupDesktop(page, session = false) {
   await page.addInitScript(
-    ({ platform, session, uiZoomPercent }) => {
+    ({ platform, session, uiZoomPercent, review }) => {
       const accounts = Array.from({ length: 5 }, (_, i) => ({
         uuid: "row-" + i,
         providerId: "muse",
@@ -71,8 +71,26 @@ export async function setupDesktop(page, session = false) {
       window.calls = [];
       window.observed = [];
       window.actions = [];
+      const callbacks = [];
+      window.listeners = {};
+      if (review) {
+        accounts[1].lightweightChat = false;
+        state.cueDirectChats.push({
+          accountUuid: "row-1",
+          providerId: "muse",
+          messages: [
+            { role: "user", content: "检查封面", id: "task" },
+            {
+              role: "assistant",
+              status: "waiting_approval",
+              id: "review",
+              content: "请先核对",
+            },
+          ],
+        });
+      }
       window.__TAURI_INTERNALS__ = {
-        transformCallback: () => 1,
+        transformCallback: (fn) => callbacks.push(fn) - 1,
         invoke: async (cmd, args) => {
           if (cmd === "set_desktop_left_pane_width") window.bounds = args;
           if (cmd === "muse_review_status") window.observed.push(args.uuid);
@@ -171,7 +189,10 @@ export async function setupDesktop(page, session = false) {
             });
             return structuredClone(state);
           }
-          if (cmd === "plugin:event|listen") return 1;
+          if (cmd === "plugin:event|listen") {
+            window.listeners[args.event] = callbacks[args.handler];
+            return args.handler;
+          }
           if (cmd === "set_modal_active") {
             state.modalActive = args.active;
             return null;
@@ -180,6 +201,11 @@ export async function setupDesktop(page, session = false) {
         },
       };
     },
-    { platform: process.env.BOARD_PLATFORM || "macos", session, uiZoomPercent: Number(process.env.BOARD_ZOOM || 100) },
+    {
+      review: !!process.env.TEST_REVIEW,
+      platform: process.env.BOARD_PLATFORM || "macos",
+      session,
+      uiZoomPercent: Number(process.env.BOARD_ZOOM || 100),
+    },
   );
 }

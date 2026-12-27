@@ -1705,7 +1705,12 @@ impl SessionManager {
         msg.pending_approval = ap_opt;
       }
       let has_content = !msg.content.trim().is_empty() || !msg.media.is_empty();
-      let notify_info = if prev_status != GroupReplyStatus::Done
+      let notify_info = if cfg!(desktop) && provider_id.is_muse() && msg.role == "assistant"
+        && prev_status != GroupReplyStatus::WaitingApproval && status == GroupReplyStatus::WaitingApproval
+      {
+        Some((format!("Muse · {display_alias} · 待审批"),
+          "轻量单聊需要确认，点击打开该账号。".to_string()))
+      } else if prev_status != GroupReplyStatus::Done
         && status == GroupReplyStatus::Done
         && msg.role == "assistant"
         && has_content
@@ -1813,7 +1818,7 @@ impl SessionManager {
       self
         .notify_ai_reply(
           app,
-          "direct",
+          if status == GroupReplyStatus::WaitingApproval { "muse-direct-review" } else { "direct" },
           title,
           body,
           Some(provider_id.as_str().to_string()),

@@ -7,7 +7,16 @@ export const sections = {
 export type Kind = keyof typeof sections;
 export type RemoteKind = "skill" | "memory";
 export type Revision = { body: string; at: number; reason: string };
-export type Entry = { kind: Kind; name: string; versions: Revision[] };
+export type DispatchRule = {
+  mode: "auto" | "always" | "manual";
+  keywords: string;
+};
+export type Entry = {
+  kind: Kind;
+  name: string;
+  versions: Revision[];
+  dispatch?: DispatchRule;
+};
 export type Library = { revision: number; items: Entry[] };
 export const empty = (): Library => ({ revision: 0, items: [] });
 export const latest = (doc: Entry) => doc.versions[doc.versions.length - 1];
@@ -41,7 +50,10 @@ export function append(
   const versions = [...(doc?.versions ?? []), { body, at: Date.now(), reason }];
   return {
     revision: lib.revision + 1,
-    items: [{ kind, name, versions }, ...lib.items.filter((d) => d !== doc)],
+    items: [
+      { ...doc, kind, name, versions },
+      ...lib.items.filter((d) => d !== doc),
+    ],
   };
 }
 export function parseFile(filename: string, body: string, kind: Kind) {
