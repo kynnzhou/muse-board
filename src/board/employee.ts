@@ -17,9 +17,13 @@ export type Employee = {
   avatar: number;
   accountId: string | null;
   files: Record<string, string>;
+  binaryFiles?: Record<string, string>;
   revision: number;
   updatedAt: number;
   autoSwap: boolean;
+  autoTargets?: string[];
+  swapMode?: SwapMode;
+  syncEnabled?: boolean;
 };
 export type Snapshot = {
   snapshotId: string;
@@ -27,8 +31,25 @@ export type Snapshot = {
   employee: Employee;
 };
 type Profile = Pick<Employee, "name" | "handle" | "description" | "avatar">;
-type Change = Partial<Profile & Pick<Employee, "files" | "autoSwap">>;
+type Change = Partial<Profile & Pick<Employee, "files" | "autoSwap" | "autoTargets" | "swapMode" | "syncEnabled">>;
 export type SwapMode = "merge" | "clean";
+export type RemoteOptions = {
+  accountId: string;
+  mode: SwapMode;
+  operation: "pull" | "push" | "swap";
+};
+export type RemotePreview = {
+  token: string;
+  changes: { path: string; kind: "add" | "update" | "delete" }[];
+};
+export type RemoteStatus = {
+  pending: boolean;
+  canUndo: boolean;
+  accountId?: string;
+  error?: string | null;
+  automatic?: boolean;
+  reason?: string | null;
+};
 
 function request<T>(action: string, args: object = {}) {
   return invoke<T>("board_workspace", { action, args });
@@ -46,6 +67,13 @@ export const employees = {
   swap: (e: Employee, accountId: string | null, mode: SwapMode) =>
     request<Employee>("employee_swap", { ...version(e), accountId, mode }),
   undo: (e: Employee) => request<Employee>("employee_undo", version(e)),
+  remotePreview: (e: Employee, options: RemoteOptions) =>
+    request<RemotePreview>("employee_remote_preview", { ...version(e), ...options }),
+  remoteApply: (e: Employee, options: RemoteOptions, token: string) =>
+    request<Employee>("employee_remote_apply", { ...version(e), ...options, token }),
+  remoteStatus: (e: Employee) => request<RemoteStatus>("employee_remote_status", version(e)),
+  remoteRetry: (e: Employee) => request<Employee>("employee_remote_retry", version(e)),
+  remoteUndo: (e: Employee) => request<Employee>("employee_remote_undo", version(e)),
   snapshots: (id: string) => request<Snapshot[]>("employee_snapshots", { id }),
   restore: (e: Employee, snapshotId: string) =>
     request<Employee>("employee_restore", { ...version(e), snapshotId }),
@@ -146,20 +174,29 @@ export function exportTeam(lib: Library, rows: Transfer[], handle: string) {
     lib,
   );
 }
+export function profilePaths(e: Employee) {
+  return [...Object.keys(e.files), ...Object.keys(e.binaryFiles ?? {})];
+}
+export function profileChanges(before: Employee, after: Employee) {
+  return fileChanges(before.files, after.files, before.binaryFiles, after.binaryFiles);
+}
 export function fileChanges(
   before: Employee["files"],
   after: Employee["files"],
+  oldBinary: Employee["files"] = {},
+  newBinary: Employee["files"] = {},
 ) {
-  return [...new Set([...Object.keys(before), ...Object.keys(after)])]
+  const paths = [before, after, oldBinary, newBinary].flatMap(Object.keys);
+  return [...new Set(paths)]
     .sort()
     .flatMap((path) => {
-      if (before[path] === after[path]) return [];
+      if (before[path] === after[path] && oldBinary[path] === newBinary[path]) return [];
       return [
         {
           path,
-          action: !Object.hasOwn(before, path)
+          action: !Object.hasOwn(before, path) && !Object.hasOwn(oldBinary, path)
             ? "新增"
-            : !Object.hasOwn(after, path)
+            : !Object.hasOwn(after, path) && !Object.hasOwn(newBinary, path)
               ? "移除"
               : "修改",
         },
@@ -197,16 +234,18 @@ export function swapPreview(
         )
         .sort((a, b) => b.employee.revision - a.employee.revision)[0]?.employee
     : undefined;
-  const changes = Object.entries(previous?.files ?? {}).flatMap(
-    ([path, body]) => {
-      if (path.startsWith("config/") || e.files[path] === body) return [];
-      const action = Object.hasOwn(e.files, path)
+  const changes = previous ? profilePaths(previous).flatMap(
+    (path) => {
+      const body = previous.files[path];
+      if (path.startsWith("config/") || (e.files[path] === body &&
+        e.binaryFiles?.[path] === previous.binaryFiles?.[path])) return [];
+      const action = Object.hasOwn(e.files, path) || Object.hasOwn(e.binaryFiles ?? {}, path)
         ? "保留当前内容"
         : mode === "merge"
           ? "补入"
           : "不补入";
       return [{ path, body, action }];
     },
-  );
+  ) : [];
   return { previous, changes };
 }

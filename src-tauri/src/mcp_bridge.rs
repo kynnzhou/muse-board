@@ -2201,10 +2201,13 @@ impl LocalMcpServerRuntime {
     let rt = Arc::clone(self);
     let expected_token = next_cfg.token.clone();
     let tasks_ref = Arc::clone(&self.mcp_tasks);
+    let links = Arc::new(crate::workspace_api::ExportLinks::default());
     let handle = tauri::async_runtime::spawn(async move {
+      let mut cleanup = tokio::time::interval(Duration::from_secs(30));
       loop {
         tokio::select! {
           _ = &mut stop_rx => break,
+          _ = cleanup.tick() => links.prune(),
           accepted = listener.accept() => {
             match accepted {
               Ok((stream, _)) => {
@@ -2212,8 +2215,9 @@ impl LocalMcpServerRuntime {
                 let mgr_conn = Arc::clone(&mgr);
                 let tok = expected_token.clone();
                 let tasks_conn = Arc::clone(&tasks_ref);
+                let links = Arc::clone(&links);
                 tauri::async_runtime::spawn(async move {
-                  let _ = handle_local_mcp_http(stream, app_conn, mgr_conn, &tok, tasks_conn).await;
+                  let _ = handle_local_mcp_http(stream, app_conn, mgr_conn, &tok, tasks_conn, &links).await;
                 });
               }
               Err(err) => {
@@ -2366,6 +2370,7 @@ async fn handle_local_mcp_http(
   mgr: Arc<SessionManager>,
   expected_token: &str,
   tasks: LocalMcpTaskMap,
+  links: &crate::workspace_api::ExportLinks,
 ) -> Result<(), String> {
   let (req_line, headers, body) = read_http_request(&mut stream).await?;
   let auth_header = headers.get("authorization").map(String::as_str).unwrap_or("");
@@ -2377,7 +2382,7 @@ async fn handle_local_mcp_http(
   // Client keys never fall through to shared desktop-control tools, even after revocation.
   if presented_token.starts_with("mbk_") || req_line.split_whitespace().nth(1).is_some_and(|p| p.starts_with("/v1/")) {
     let mime = headers.get("content-type").map(String::as_str).unwrap_or("");
-    return crate::workspace_api::serve(&mut stream, &app, &mgr, presented_token, &req_line, mime, &body).await;
+    return crate::workspace_api::serve(&mut stream, &app, &mgr, links, presented_token, &req_line, mime, &body).await;
   }
   if expected_token.is_empty() || !constant_time_eq(presented_token, expected_token) {
     let _ = write_http_response(&mut stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#).await;
@@ -2770,8 +2775,9 @@ async fn workspace_loopback(){
   let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
   let base=format!("http://{}",listener.local_addr().unwrap());
   let server=tokio::spawn(async move {
+    let links=crate::workspace_api::ExportLinks::default();
     while let Ok((s,_))=listener.accept().await{
-      let _=handle_local_mcp_http(s,handle.clone(),mgr.clone(),"test-legacy",Default::default()).await;
+      let _=handle_local_mcp_http(s,handle.clone(),mgr.clone(),"test-legacy",Default::default(),&links).await;
     }
   });
   let key=|scope:&str|agent_access::handle(root,"access_create",json!({"name":"test","scope":scope})).unwrap();
@@ -2807,6 +2813,69 @@ async fn workspace_loopback(){
       .env("MUSE_BOARD_CONFIG",root.join("cli.json")).output().unwrap();
     assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
     assert!(String::from_utf8_lossy(&result.stdout).contains("writer"));
+  }
+  // Both the signed response and the direct endpoint must contain the selected revision.
+  fn soul(zip: &[u8]) -> String {
+    use std::io::{Cursor, Read};
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip)).unwrap();
+    let mut text = String::new();
+    archive.by_name("files/SOUL.md").unwrap().read_to_string(&mut text).unwrap();
+    text
+  }
+  let export = format!("{url}/writer/export");
+  let issue = format!("{export}-link");
+  assert_eq!(http.get(&export).send().await.unwrap().status().as_u16(), 401);
+  assert_eq!(http.post(&issue).bearer_auth(reader).send().await.unwrap().status().as_u16(), 403);
+  let frozen: Value = http.post(&issue).bearer_auth(token).send().await.unwrap().json().await.unwrap();
+  http.put(&file).bearer_auth(token).header("Content-Type", "text/plain").body("new profile")
+    .send().await.unwrap().error_for_status().unwrap();
+  let history: Value = http.get(format!("{url}/writer/snapshots")).bearer_auth(token)
+    .send().await.unwrap().json().await.unwrap();
+  let sid = history["snapshots"][0]["id"].as_str().unwrap();
+  let snapshot = format!("snapshot={sid}");
+  let link: Value = http.post(format!("{issue}?{snapshot}")).bearer_auth(token)
+    .send().await.unwrap().json().await.unwrap();
+  let signed = link["download_url"].as_str().unwrap();
+  assert!(signed.starts_with(&format!("{url}/")) && signed.ends_with(&snapshot));
+  assert_eq!(link["url"], signed);
+  assert_eq!(link["requires_authorization"], false);
+  assert_eq!(link["employee"]["handle"], "writer");
+  assert_eq!(link["files"], 1);
+  assert!(link["download_expires_at"].as_str().unwrap().ends_with('Z'));
+  let packet: Value = http.post(&mcp).bearer_auth(token).json(&json!({"id":2,"jsonrpc":"2.0",
+    "method":"tools/call","params":{"name":"employee_export","arguments":{"employee":"@writer","snapshot_id":sid}}}))
+    .send().await.unwrap().json().await.unwrap();
+  let result = &packet["result"];
+  let tool_url = result["structuredContent"]["download_url"].as_str().unwrap();
+  assert!(result["structuredContent"].get("data").is_none());
+  assert_eq!(result["content"][1]["type"], "resource_link");
+  assert_eq!(result["content"][1]["uri"], tool_url);
+  assert_eq!(result["content"][1]["mimeType"], "application/zip");
+  for target in [signed, tool_url, frozen["download_url"].as_str().unwrap()] {
+    let response = http.get(target).send().await.unwrap();
+    assert_eq!(response.headers()["content-type"], "application/zip");
+    assert_eq!(soul(&response.bytes().await.unwrap()), "local profile");
+  }
+  for (target, expected) in [(format!("{export}?{snapshot}"), "local profile"), (export, "new profile")] {
+    let bytes = http.get(target).bearer_auth(token).send().await.unwrap().bytes().await.unwrap();
+    assert_eq!(soul(&bytes), expected);
+  }
+  let bad = http.post(format!("{issue}?snapshot=missing")).bearer_auth(token).send().await.unwrap();
+  assert!(!bad.status().is_success());
+  let changed = signed.replace(sid, "other");
+  assert_eq!(http.get(changed).bearer_auth(token).send().await.unwrap().status().as_u16(), 403);
+  if std::env::var_os("MUSE_TEST_CLI").is_some() {
+    for (args, expected) in [(vec!["--snapshot", sid], "local profile"), (vec![], "new profile")] {
+      let output = std::process::Command::new("node").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../cli/muse-board.mjs"))
+        .args(["export", "writer", "-o", "-"]).args(args).env("MUSE_BOARD_MCP_URL", &mcp)
+        .env("MUSE_BOARD_MCP_TOKEN", token).env("MUSE_BOARD_CONFIG", root.join("cli.json")).output().unwrap();
+      assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+      assert_eq!(soul(&output.stdout), expected);
+    }
+  }
+  agent_access::handle(root, "access_revoke", json!({"id":staff["id"]})).unwrap();
+  for target in [signed, tool_url] {
+    assert_eq!(http.get(target).send().await.unwrap().status().as_u16(), 403);
   }
   agent_access::handle(root,"access_revoke",json!({"id":read["id"]})).unwrap();
   assert_eq!(call(reader,"employee_list").send().await.unwrap().status().as_u16(),401);

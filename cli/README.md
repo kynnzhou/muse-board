@@ -27,7 +27,7 @@ muse-board employees
 
 ### 19 个命令
 
-全局开关支持 `--json`、`--url`、`--help/-h`、`--version/-V` 和 `--lang en|vi|zh`。语言选项控制帮助说明，诊断信息使用英文，服务端内容原样显示。用 `--` 分隔以连字符开头的正文。员工标识和账号标识以服务端列表为准。下表方括号表示可选参数。
+全局开关支持 `--json`、`--url`、`--help/-h`、`--version/-V` 和 `--lang en|zh`。帮助说明仅支持中文和英文，其他语言回退到英文，诊断信息使用英文，服务端内容原样显示。用 `--` 分隔以连字符开头的正文。员工标识和账号标识以服务端列表为准。下表方括号表示可选参数。
 
 | 命令 | 调用或行为 |
 | --- | --- |
@@ -47,7 +47,7 @@ muse-board employees
 | `export E [-o 文件] [--snapshot ID] [--force]` | `employee_export`，默认写入当前目录的 E.zip，已有文件需显式覆盖 |
 | `import 文件 [--name 名称]` | `employee_import`，文件为 `-` 时读二进制标准输入 |
 | `accounts` | `account_list` |
-| `swap E --to A [--merge]` | `employee_set_account`，默认合并。改用 `--clean` 可能清理目标账号原有档案 |
+| `swap E --to A [--merge]` | `employee_set_account`，只修改本机绑定和档案。向远端写入或迁移请在员工页预览并确认 |
 | `login [--key 值] [--no-check]` | 验证并保存本地配置 |
 | `logout` | 删除本地配置 |
 
@@ -115,7 +115,7 @@ console.log(await call("task_list", { employee: "demo", limit: 10 }));
 | `employee_create` | name, handle?, description?, avatar?, swap_mode?, auto_swap?, account? |
 | `employee_update` | employee, name?, handle?, description?, avatar?, swap_mode?, auto_swap? |
 | `employee_delete` | employee, confirm_name |
-| `employee_sync` | employee |
+| `employee_sync` | employee，读取绑定账号的远端档案，本机编辑冲突需先在员工页处理 |
 | `employee_files` | employee |
 | `employee_file_read` | employee, path，读取 text 或 base64，也支持 file 包装 |
 | `employee_file_write` | employee, path, text 或 base64 |
@@ -126,7 +126,7 @@ console.log(await call("task_list", { employee: "demo", limit: 10 }));
 | `employee_swap_retry` | employee, swap_id |
 | `employee_swap_undo` | employee, swap_id |
 | `account_list` | — |
-| `employee_export` | employee, snapshot_id?，返回 `{"data":"<ZIP 的 Base64>"}` |
+| `employee_export` | employee, snapshot_id?，返回 download_url 和 download_expires_at，10 分钟内有效，撤销签发密钥或停止本机服务后失效 |
 | `task_create` | employee, prompt, request_id, title? |
 | `task_reply` | code, message |
 | `task_cancel` | code |
@@ -136,7 +136,7 @@ console.log(await call("task_list", { employee: "demo", limit: 10 }));
 | `task_list` | employee?, status?, limit?, before? |
 | `employee_import` （额外） | data, name?，data 是 ZIP 原始字节的 Base64 |
 
-导入和导出均传输完整 ZIP，不发送本地路径。Base64 会增加约三分之一体积。若本地 MCP 仍限制请求体为 2 MiB，单次导入的 ZIP 需要小于约 1.5 MiB，还需留出 JSON 字段空间。
+导入使用 ZIP 的 Base64，导出从本机限时链接下载指定版本，兼容旧版 Base64 返回值。请勿分享下载链接。Base64 会增加约三分之一体积。若本地 MCP 仍限制请求体为 2 MiB，单次导入的 ZIP 需要小于约 1.5 MiB，还需留出 JSON 字段空间。
 
 ## 验证和实验性 Linux x64 构建
 

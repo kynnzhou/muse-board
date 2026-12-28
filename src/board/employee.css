@@ -82,7 +82,7 @@
   border-radius: 9px;
 }
 .emp-list button:hover,
-.emp-files button:hover {
+.emp-files button:not(:disabled):hover {
   background: var(--mb-wash);
 }
 .emp-list button[aria-pressed="true"] {
@@ -127,6 +127,13 @@
 .emp-files small {
   flex: none;
 }
+.mb-panel .emp-files button:disabled {
+  cursor: default;
+  opacity: 1;
+}
+.emp-files button:disabled small {
+  color: var(--mb-muted);
+}
 .emp-files b {
   margin-right: 6px;
 }
@@ -152,6 +159,8 @@
   align-items: center;
 }
 .mb-panel .emp-dialog .emp-check input {
+  flex: none;
+  padding: 0;
   appearance: auto;
   width: 16px;
   height: 16px;
@@ -172,6 +181,38 @@
 }
 .emp-dialog fieldset:disabled {
   opacity: 0.65;
+}
+.emp-targets,
+.emp-recovery,
+.emp-changes {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  background: var(--mb-pane);
+  border-radius: 8px;
+  font-size: 13px;
+}
+.emp-targets,
+.emp-changes {
+  max-height: 28vh;
+  overflow: auto;
+}
+.emp-recovery .mb-btn {
+  justify-self: start;
+}
+.emp-changes li {
+  display: grid;
+  grid-template-columns: 5em minmax(0, 1fr);
+  user-select: text;
+}
+.mb-panel .emp-dialog :is(label, select) {
+  min-width: 0;
+}
+.mb-panel .emp-dialog .mb-btn {
+  max-width: 100%;
+  white-space: normal;
+  min-height: 34px;
+  height: auto;
 }
 @container (max-width:690px) {
   .emp-split {

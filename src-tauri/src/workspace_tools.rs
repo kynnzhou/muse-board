@@ -153,7 +153,7 @@ const TOOLS: &[Tool] = &[
   (
     "employee_sync",
     "staff",
-    "核对员工本机档案，文件有变化时保存快照。",
+    "读取绑定账号的 Muse 档案，有变化时备份原版本。存在本机编辑时请先预览。",
     &["employee"],
     &["revision"],
   ),
@@ -174,7 +174,7 @@ const TOOLS: &[Tool] = &[
   (
     "employee_file_write",
     "staff",
-    "写入本机员工档案，只接受 text 或 base64 其中一项，内容须为 UTF-8。",
+    "写入本机员工档案，只接受 text 或 base64 其中一项，自定义技能支持二进制资源。",
     &["employee", "path"],
     &["text", "base64", "revision"],
   ),
@@ -230,7 +230,7 @@ const TOOLS: &[Tool] = &[
   (
     "employee_export",
     "staff",
-    "导出员工当前档案或指定快照，返回 Base64 编码的 ZIP。",
+    "导出员工当前档案或指定快照，返回 10 分钟内可直接下载的 ZIP 链接。签发密钥撤销后链接失效。",
     &["employee"],
     &["snapshot_id"],
   ),
@@ -366,7 +366,10 @@ fn field(action: &str, key: &str) -> Value {
     }
     "mode" => json!({"type":"string", "enum":["merge","clean"]}),
     "swap_mode" => {
-      json!({"type":"string", "enum":["merge","clean"], "description":"兼容参数，本机不保存默认模式，请在换绑时指定 mode。"})
+      json!({"type":"string", "enum":["merge","clean"], "description":"员工的默认换绑模式。"})
+    }
+    "snapshot_id" if action == "employee_export" => {
+      json!({"type":"string", "minLength":1, "maxLength":100})
     }
     "path" => {
       json!({"type":"string", "minLength":1, "maxLength":512, "description":"employee_files 返回的相对路径，例如 IDENTITY.md。"})
@@ -402,7 +405,7 @@ fn schema(action: &str, required: &[&str], optional: &[&str]) -> Value {
       input["anyOf"] = json!([{"not":{"anyOf":sources}}, {"oneOf":sources}]);
     }
     "employee_update" => {
-      input["anyOf"] = json!([{ "required":["name"] },{ "required":["description"] },{ "required":["handle"] },{ "required":["avatar"] },{ "required":["auto_swap"] }])
+      input["anyOf"] = json!([{ "required":["name"] },{ "required":["description"] },{ "required":["handle"] },{ "required":["avatar"] },{ "required":["auto_swap"] },{ "required":["swap_mode"] }])
     }
     "employee_file_write" => {
       input["oneOf"] = json!([{"required":["text"]},{"required":["base64"]}])

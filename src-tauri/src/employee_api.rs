@@ -121,6 +121,7 @@ fn basic(e: &Value) -> Value {
 fn managed(e: &Value) -> Value {
   let mut item = basic(e);
   item["auto_swap"] = e["autoSwap"].clone();
+  item["swap_mode"] = e["swapMode"].clone();
   item["account"] = e["accountId"].clone();
   item
 }
@@ -138,27 +139,24 @@ fn mode(args: &Value, key: &str) -> Result<&'static str, String> {
   }
 }
 
-fn file_meta(path: &str, body: &str) -> Value {
+fn file_meta(path: &str, body: &[u8]) -> Value {
   let group = match path.split('/').next() {
     Some("memory") => "memory",
     Some("workspace") => "skills",
     Some("config") => "config",
     _ => "home",
   };
-  json!({"path":path,"bytes":body.len(),"sha256":format!("{:x}",Sha256::digest(body.as_bytes())),
+  json!({"path":path,"bytes":body.len(),"sha256":format!("{:x}",Sha256::digest(body)),
     "group":group,"editable":group!="config"})
 }
 
-fn file_text(args: &mut Value) -> Result<String, String> {
+fn file_data(args: &mut Value) -> Result<Vec<u8>, String> {
   let fields = args.as_object_mut().ok_or("无效文件参数")?;
   match (fields.remove("text"), fields.remove("base64")) {
-    (Some(Value::String(text)), None) => Ok(text),
-    (None, Some(Value::String(encoded))) => {
-      let bytes = STANDARD
-        .decode(encoded)
-        .map_err(|_| "文件 base64 编码无效")?;
-      String::from_utf8(bytes).map_err(|_| "本机档案仅支持 UTF-8 文本".into())
-    }
+    (Some(Value::String(text)), None) => Ok(text.into_bytes()),
+    (None, Some(Value::String(encoded))) => STANDARD
+      .decode(encoded)
+      .map_err(|_| "文件 base64 编码无效".into()),
     _ => Err("请提供且仅提供 text 或 base64 字符串".into()),
   }
 }
@@ -166,14 +164,22 @@ fn file_text(args: &mut Value) -> Result<String, String> {
 fn snapshot_item(row: &Value) -> Value {
   let e = &row["employee"];
   let files = e["files"].as_object();
-  let bytes: usize = files
+  let mut bytes: usize = files
     .into_iter()
     .flat_map(|f| f.values())
     .filter_map(Value::as_str)
     .map(str::len)
     .sum();
+  let binary = e["binaryFiles"].as_object();
+  for encoded in binary
+    .into_iter()
+    .flat_map(|m| m.values())
+    .filter_map(Value::as_str)
+  {
+    bytes += encoded.len() / 4 * 3 - encoded.chars().rev().take_while(|c| *c == '=').count();
+  }
   json!({"id":row["snapshotId"],"created_at":row["createdAt"],"version":e["revision"],
-    "files":files.map_or(0,|f|f.len()),"bytes":bytes,"account":e["accountId"],"reason":"local_backup"})
+    "files":files.map_or(0,|f|f.len())+binary.map_or(0,|f|f.len()),"bytes":bytes,"account":e["accountId"],"reason":"local_backup"})
 }
 
 fn swap_item(before: &Value, after: &Value) -> Value {
@@ -253,13 +259,22 @@ async fn dispatch<F: Future<Output = Out>>(
     if let Some(auto) = args.get("auto_swap") {
       input["autoSwap"] = json!(auto.as_bool().ok_or("auto_swap 必须是布尔值")?);
     }
-    mode(&args, "swap_mode")?;
+    if args.get("swap_mode").is_some() {
+      input["swapMode"] = json!(mode(&args, "swap_mode")?);
+    }
     if !create
-      && !["name", "description", "avatar", "handle", "auto_swap"]
-        .iter()
-        .any(|key| args.get(*key).is_some())
+      && ![
+        "name",
+        "description",
+        "avatar",
+        "handle",
+        "auto_swap",
+        "swap_mode",
+      ]
+      .iter()
+      .any(|key| args.get(*key).is_some())
     {
-      return Err("没有可更新的字段，换绑模式请在 employee_set_account 中指定".into());
+      return Err("没有可更新的字段".into());
     }
     drop(list);
     let mut e = run(
@@ -280,11 +295,7 @@ async fn dispatch<F: Future<Output = Out>>(
         .await
         .map_err(|err| format!("员工已创建，启用自动换绑失败：{err}"))?;
     }
-    let mut response = json!({"employee":managed(&e)});
-    if args.get("swap_mode").is_some() {
-      response["warning"] = json!("本机不保存默认换绑模式，请在 employee_set_account 中指定 mode");
-    }
-    return Ok(response);
+    return Ok(json!({"employee":managed(&e)}));
   }
   let mut e = resolve(rows, &args)?;
   drop(list);
@@ -308,38 +319,49 @@ async fn dispatch<F: Future<Output = Out>>(
       input["snapshotId"] = json!(required(&args, "snapshot_id")?);
       Ok(json!({"employee":managed(&run("employee_restore",input).await?)}))
     }
+    "employee_sync" => {
+      input["accountId"] = e["accountId"].clone();
+      input["operation"] = json!("pull");
+      input["mode"] = json!("merge");
+      let mut result = run("employee_remote_sync", input).await?;
+      result["employee"] = managed(&result["employee"]);
+      Ok(result)
+    }
     "employee_files" => {
-      let files = e["files"].as_object().ok_or("无效员工档案")?;
+      let files = crate::employee_remote::unpack(&e)?;
       let entries: Vec<_> = files
         .iter()
-        .map(|(path, v)| file_meta(path, v.as_str().unwrap_or_default()))
+        .map(|(path, bytes)| file_meta(path, bytes))
         .collect();
       Ok(json!({"files":entries,"version":e["revision"]}))
     }
     "employee_file_read" => {
       let path = required(&args, "path")?;
-      let text = e["files"][path].as_str().ok_or("找不到档案文件")?;
-      let mut file = file_meta(path, text);
-      file["encoding"] = json!("utf8");
-      file["text"] = e["files"][path].take();
-      let mut response = json!({"version":e["revision"]});
-      response["file"] = file;
-      Ok(response)
+      let files = crate::employee_remote::unpack(&e)?;
+      let mut file = file_meta(path, files.get(path).ok_or("找不到档案文件")?);
+      if e["binaryFiles"][path].is_string() {
+        file["encoding"] = json!("base64");
+        file["base64"] = e["binaryFiles"][path].take();
+      } else {
+        file["encoding"] = json!("utf8");
+        file["text"] = e["files"][path].take();
+      }
+      Ok(json!({"version":e["revision"],"file":file}))
     }
     "employee_file_write" => {
-      let text = file_text(&mut args)?;
+      let bytes = file_data(&mut args)?;
       let path = required(&args, "path")?;
       if path.starts_with("config/") {
         return Err("设置文件仅供备份".into());
       }
-      // Desktop replaces the whole map. Keep other files and bind the read to this revision.
-      input["files"] = e["files"].take();
-      input["files"][path] = Value::String(text);
-      let result = run("employee_update", input).await?;
-      let saved = result["files"][path]
-        .as_str()
-        .ok_or("保存后未找到档案文件")?;
-      Ok(json!({"file":file_meta(path,saved),"version":result["revision"]}))
+      let mut files = crate::employee_remote::unpack(&e)?;
+      files.insert(path.to_owned(), bytes);
+      crate::employees::check_profile(&files)?;
+      let mut edit = crate::employee_remote::packed(&files);
+      edit["id"] = e["id"].clone();
+      edit["revision"] = e["revision"].clone();
+      let result = run("employee_update", edit).await?;
+      Ok(json!({"file":file_meta(path,&files[path]),"version":result["revision"]}))
     }
     "employee_set_account" | "employee_detach" => {
       input["accountId"] = if action == "employee_detach" {
@@ -350,15 +372,15 @@ async fn dispatch<F: Future<Output = Out>>(
           .ok_or("请指定 account，解绑请传 null")?
           .clone()
       };
-      input["mode"] = json!(mode(&args, "mode")?);
+      input["mode"] = if args.get("mode").is_some() {
+        json!(mode(&args, "mode")?)
+      } else {
+        e["swapMode"].clone()
+      };
       let after = run("employee_swap", input).await?;
       Ok(json!({"employee":managed(&after),"swap":swap_item(&e,&after)}))
     }
-    "employee_snapshots"
-    | "employee_sync"
-    | "employee_swaps"
-    | "employee_swap_undo"
-    | "employee_swap_retry" => {
+    "employee_snapshots" | "employee_swaps" | "employee_swap_undo" | "employee_swap_retry" => {
       let history = run("employee_snapshots", json!({"id":e["id"]})).await?;
       let rows = history.as_array().ok_or("无效员工快照")?;
       // List and snapshots use separate desktop calls. Never reconstruct a transition across a race.
@@ -372,45 +394,6 @@ async fn dispatch<F: Future<Output = Out>>(
       }
       if action == "employee_snapshots" {
         return Ok(json!({"snapshots":rows.iter().map(snapshot_item).collect::<Vec<_>>()}));
-      }
-      if action == "employee_sync" {
-        // No remote session is opened. Use a desktop pre-image as a checkpoint only when
-        // files differ, so repeated syncs cannot evict useful history.
-        let files = e["files"].as_object().ok_or("无效员工档案")?;
-        let previous = rows
-          .first()
-          .and_then(|r| r["employee"]["files"].as_object());
-        let count = files.len();
-        let changed = previous.map_or(count, |old| {
-          files
-            .iter()
-            .filter(|(path, text)| old.get(*path) != Some(*text))
-            .count()
-            + old.keys().filter(|path| !files.contains_key(*path)).count()
-        });
-        let mut sid = rows
-          .first()
-          .map(|r| r["snapshotId"].clone())
-          .unwrap_or_default();
-        if changed > 0 {
-          drop(history);
-          let saved = run("employee_update", input).await?;
-          let updated = run("employee_snapshots", json!({"id":e["id"]})).await?;
-          sid = updated
-            .as_array()
-            .and_then(|items| {
-              items
-                .iter()
-                .find(|row| row["employee"]["revision"] == e["revision"])
-            })
-            .map(|r| r["snapshotId"].clone())
-            .unwrap_or_default();
-          e = saved;
-        }
-        return Ok(
-          json!({"employee":managed(&e),"local_only":true,"changed":changed>0,"changed_files":changed,
-          "files":count,"files_read":count,"snapshot_id":sid}),
-        );
       }
       let changes = swaps(&e, rows);
       drop(history);
@@ -587,6 +570,23 @@ mod tests {
       .unwrap();
     assert_eq!(files["files"].as_array().unwrap().len(), 2);
     assert!(!files.to_string().contains("笔记"));
+    let asset = "workspace/custom-skills/paint/logo.bin";
+    call(
+      root,
+      "employee_file_write",
+      json!({"employee":"editor","path":asset,"base64":"AP8="}),
+    )
+    .await
+    .unwrap();
+    let binary = call(
+      root,
+      "employee_file_read",
+      json!({"employee":"editor","path":asset}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(binary["file"]["base64"], "AP8=");
+    assert_eq!(binary["file"]["bytes"], 2);
     for (name, body) in [("SOUL.md", "正文"), (path, "笔记")] {
       let read = call(
         root,
@@ -598,13 +598,13 @@ mod tests {
       assert_eq!(read["file"]["text"], body);
       assert_eq!(
         read["file"]["sha256"],
-        format!("{:x}", Sha256::digest(body.as_bytes()))
+        format!("{:x}", Sha256::digest(body))
       );
     }
   }
 
   #[tokio::test]
-  async fn sync_only_checkpoints_changes_and_snapshot_export_round_trips() {
+  async fn snapshot_export_round_trips_and_sync_never_claims_local_success() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     create(root).await;
@@ -616,19 +616,20 @@ mod tests {
     )
     .await
     .unwrap();
-    let first = call(root, "employee_sync", args.clone()).await.unwrap();
-    assert_eq!(first["local_only"], true);
-    assert_eq!(first["changed_files"], 1);
-    let second = call(root, "employee_sync", args.clone()).await.unwrap();
-    assert_eq!(second["changed"], false);
-    assert_eq!(second["snapshot_id"], first["snapshot_id"]);
-    assert_eq!(second["employee"]["version"], first["employee"]["version"]);
+    assert!(call(root, "employee_sync", args.clone()).await.is_err());
+    call(
+      root,
+      "employee_update",
+      json!({"employee":"editor","swap_mode":"clean"}),
+    )
+    .await
+    .unwrap();
     let history = call(root, "employee_snapshots", args.clone())
       .await
       .unwrap();
     assert!(!history.to_string().contains("初稿"));
     let sid = &history["snapshots"][0]["id"];
-    assert_eq!(*sid, first["snapshot_id"]);
+
     let target = json!({"employee":"editor","snapshot_id":sid});
     call(
       root,

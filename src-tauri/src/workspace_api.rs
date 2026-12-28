@@ -15,6 +15,9 @@ use std::{
 use tauri::AppHandle;
 use tokio::{io::AsyncWriteExt, net::TcpStream};
 
+mod export_links;
+pub(crate) use export_links::ExportLinks;
+
 type Out = Result<Value, String>;
 struct Client<'a> {
   app: &'a AppHandle,
@@ -22,6 +25,8 @@ struct Client<'a> {
   root: &'a Path,
   id: &'a str,
   scope: &'a str,
+  links: &'a ExportLinks,
+  port: u16,
 }
 fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
   let val = field(args, key).trim();
@@ -246,8 +251,24 @@ impl Client<'_> {
     )
     .await
   }
-  async fn call(&self, action: &str, args: Value, mcp: bool) -> Out {
-    if !authorized(self.scope, action, mcp) || !args.is_object() {
+  async fn export_link(&self, mut args: Value) -> Out {
+    if args.as_object().is_some_and(|args| args.keys().any(|k| !matches!(k.as_str(), "employee" | "snapshot_id"))) {
+      return Err("导出仅支持 employee 和 snapshot_id".into());
+    }
+    if args.get("snapshot_id").is_some() && string(&args, "snapshot_id")?.chars().count() > 100 {
+      return Err("快照编号最长 100 个字符".into());
+    }
+    // Resolve the reference once. A rename cannot redirect the export to a reused handle.
+    let profile = employee_api::handle(self.app, self.mgr, "employee_get", args.clone()).await?;
+    let employee = &profile["employee"];
+    args["employee"] = employee["id"].clone();
+    let snapshot = args["snapshot_id"].as_str().map(str::to_owned);
+    let exported = employee_api::handle(self.app, self.mgr, "employee_export", args).await?;
+    let zip = archive(&exported)?;
+    self.links.issue(self.port, self.id, employee, snapshot.as_deref(), zip)
+  }
+  async fn call(&self, action: &str, args: Value, transport: &str) -> Out {
+    if !authorized(self.scope, action, transport == "MCP") || !args.is_object() {
       agent_access::log(self.root, self.id, "denied", false);
       return Err("操作无权限或参数无效".into());
     }
@@ -263,6 +284,7 @@ impl Client<'_> {
       "muse_chat" => self.chat(args).await,
       "muse_asset_content" => media_api::asset_content(self.root, self.id, &args),
       _ if action.starts_with("task_") => self.task(action, args).await,
+      "employee_export" if transport != "GET" => self.export_link(args).await,
       _ if action.starts_with("employee_") => {
         employee_api::handle(self.app, self.mgr, action, args).await
       }
@@ -271,6 +293,10 @@ impl Client<'_> {
     agent_access::log(self.root, self.id, action, result.is_ok());
     result
   }
+}
+
+fn archive(result: &Value) -> Result<Vec<u8>, String> {
+  STANDARD.decode(string(result, "data")?).map_err(|_| "无效备份".into())
 }
 
 fn rest_body(body: &[u8], mime: &str) -> Out {
@@ -292,7 +318,12 @@ fn rest_body(body: &[u8], mime: &str) -> Out {
   }
 }
 async fn header(stream: &mut TcpStream, status: &str, mime: &str, len: u64) -> Result<(), String> {
-  let head=format!("HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {len}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n");
+  let attachment = if mime == "application/zip" {
+    "Content-Disposition: attachment; filename=\"employee.zip\"\r\n"
+  } else {
+    ""
+  };
+  let head=format!("HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {len}\r\n{attachment}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n");
   stream
     .write_all(head.as_bytes())
     .await
@@ -321,11 +352,14 @@ async fn rest(
   body: &[u8],
 ) -> Result<(), String> {
   let head = method == "HEAD";
-  let (action, args) = workspace_rest::route(method, target, rest_body(body, mime)?)?;
+  let input = if method == "PUT" && mime.split(';').next().unwrap_or("").trim() == "application/octet-stream" {
+    json!({"base64":STANDARD.encode(body)})
+  } else { rest_body(body, mime)? };
+  let (action, args) = workspace_rest::route(method, target, input)?;
   let result = if action == "_response" {
     args
   } else {
-    client.call(&action, args, false).await?
+    client.call(&action, args, method).await?
   };
   if action == "muse_asset_content" {
     // Only the caller-scoped asset resolver can supply a path. Do not echo it in JSON.
@@ -341,28 +375,19 @@ async fn rest(
   }
   if action == "employee_export" {
     if method == "GET" {
-      let zip = STANDARD
-        .decode(string(&result, "data")?)
-        .map_err(|_| "无效备份")?;
-      return send(stream, "200 OK", "application/zip", &zip, head).await;
+      return send(stream, "200 OK", "application/zip", &archive(&result)?, head).await;
     }
-    let url = target
-      .split('?')
-      .next()
-      .unwrap_or_default()
-      .trim_end_matches("-link");
-    return send(
-      stream,
-      "200 OK",
-      JSON,
-      json!({"url":url,"requires_authorization":true})
-        .to_string()
-        .as_bytes(),
-      head,
-    )
-    .await;
+    // Older Board REST clients read url. MCP uses only the upstream field names.
+    let mut link = result;
+    link["url"] = link["download_url"].clone();
+    link["requires_authorization"] = json!(false);
+    return send(stream, "200 OK", JSON, link.to_string().as_bytes(), head).await;
   }
   if action == "employee_file_read" {
+    if let Some(encoded) = result["file"]["base64"].as_str() {
+      let bytes = STANDARD.decode(encoded).map_err(|_| "技能资源编码无效")?;
+      return send(stream, "200 OK", "application/octet-stream", &bytes, head).await;
+    }
     return send(
       stream,
       "200 OK",
@@ -390,7 +415,17 @@ async fn rpc(client: &Client<'_>, body: &[u8]) -> Out {
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-      match client.call(field(params, "name"), args, true).await {
+      let name = field(params, "name");
+      match client.call(name, args, "MCP").await {
+        Ok(v) if name == "employee_export" => {
+          let handle = field(&v["employee"], "handle");
+          let text = format!("ZIP of @{handle} ({} files), link valid until {}\n{}",
+            v["files"], field(&v, "download_expires_at"), field(&v, "download_url"));
+          json!({"isError":false,"content":[{"type":"text","text":text},
+            {"type":"resource_link","uri":v["download_url"],"name":format!("{handle}.zip"),
+             "mimeType":"application/zip","description":format!("profile of {}",field(&v["employee"],"name"))}],
+            "structuredContent":v})
+        }
         Ok(v) => {
           json!({"isError":false,"content":[{"type":"text","text":v.to_string()}],"structuredContent":v})
         }
@@ -409,6 +444,7 @@ pub async fn serve(
   stream: &mut TcpStream,
   app: &AppHandle,
   mgr: &Arc<SessionManager>,
+  links: &ExportLinks,
   token: &str,
   line: &str,
   mime: &str,
@@ -419,6 +455,17 @@ pub async fn serve(
   let target = parts.next().unwrap_or("");
   let head = method == "HEAD";
   let root = mgr.app_data_dir().await;
+  // Link requests must never fall back to exporting the current profile, even with a bearer.
+  if workspace_rest::is_export_link(method, target) {
+    use export_links::DownloadError;
+    let (status, error) = match links.download(&root, target) {
+      Ok(zip) => return send(stream, "200 OK", "application/zip", &zip, false).await,
+      Err(DownloadError::Invalid) => ("403 Forbidden", "download_expired"),
+      Err(DownloadError::Limited) => ("429 Too Many Requests", "rate_limited"),
+      Err(DownloadError::Unavailable) => ("503 Service Unavailable", "download_unavailable"),
+    };
+    return send(stream, status, JSON, json!({"error":error}).to_string().as_bytes(), false).await;
+  }
   let Some((id, scope)) = agent_access::authenticate(&root, token) else {
     return send(
       stream,
@@ -435,6 +482,8 @@ pub async fn serve(
     root: &root,
     id: &id,
     scope: &scope,
+    links,
+    port: stream.local_addr().map_err(|e| e.to_string())?.port(),
   };
   let result = if target.starts_with("/v1/") {
     rest(stream, &c, method, target, mime, body).await

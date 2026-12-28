@@ -1,10 +1,11 @@
-//! Local profiles only. The UI selects team documents and passes their relative paths in files.
+//! Local employee records and portable Muse4AI backups. Remote I/O belongs to the caller.
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,6 +14,14 @@ use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
 type Checked<T> = Result<T, Box<dyn std::error::Error>>;
 type Files = BTreeMap<String, String>;
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum SwapMode {
+  #[default]
+  Merge,
+  Clean,
+}
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,9 +33,17 @@ struct Employee {
   avatar: u32,
   account_id: Option<String>,
   files: Files,
+  #[serde(default)]
+  binary_files: Files,
   revision: i64,
   updated_at: i64,
   auto_swap: bool,
+  #[serde(default)]
+  swap_mode: SwapMode,
+  #[serde(default)]
+  sync_enabled: bool,
+  #[serde(default)]
+  auto_targets: Vec<String>,
 }
 
 fn connect(root: &Path) -> Checked<Connection> {
@@ -61,12 +78,17 @@ fn required<'a>(args: &'a Value, key: &str) -> Checked<&'a str> {
     .ok_or_else(|| format!("缺少或无效的参数 {key}").into())
 }
 
+fn account_id(id: &str) -> Checked<&str> {
+  if id.trim().is_empty() || id.contains(char::is_control) {
+    return Err("账号 ID 无效".into());
+  }
+  Ok(id.trim())
+}
+
 fn account(args: &Value) -> Checked<Option<String>> {
   match args.get("accountId") {
     Some(Value::Null) => Ok(None),
-    Some(Value::String(id)) if !id.trim().is_empty() && !id.contains(char::is_control) => {
-      Ok(Some(id.trim().to_owned()))
-    }
+    Some(Value::String(id)) => Ok(Some(account_id(id)?.to_owned())),
     _ => Err("请选择账号，解绑请明确传入 null".into()),
   }
 }
@@ -88,6 +110,14 @@ fn normalize_name(s: &str) -> Checked<String> {
   Ok(name)
 }
 
+fn swap_mode(value: &Value) -> Checked<SwapMode> {
+  match value.as_str() {
+    Some("merge") => Ok(SwapMode::Merge),
+    Some("clean") => Ok(SwapMode::Clean),
+    _ => Err("换绑模式应为 merge 或 clean".into()),
+  }
+}
+
 fn edit(e: &mut Employee, args: &mut Value) -> Checked<()> {
   if args.get("name").is_some() {
     e.name = normalize_name(required(args, "name")?)?;
@@ -101,8 +131,14 @@ fn edit(e: &mut Employee, args: &mut Value) -> Checked<()> {
   if let Some(avatar) = args.get_mut("avatar") {
     e.avatar = serde_json::from_value(avatar.take())?;
   }
+  if let Some(mode) = args.get("swapMode") {
+    e.swap_mode = swap_mode(mode)?;
+  }
+  // Each map is replaced independently so text-only clients keep existing skill assets.
+  if let Some(binary) = args.get_mut("binaryFiles") {
+    e.binary_files = serde_json::from_value(binary.take())?;
+  }
   if let Some(files) = args.get_mut("files") {
-    // A complete replacement allows removing files. Omitting files keeps the old map intact.
     let next: Files = serde_json::from_value(files.take())?;
     if e.revision > 0
       && ["config/home.yaml", "config/skills.yaml"]
@@ -136,6 +172,20 @@ fn load(db: &Connection, id: &str, snapshot: Option<&str>) -> Checked<Employee> 
   Ok(serde_json::from_str(&raw)?)
 }
 
+// List and history return JSON directly. Supply typed defaults without rewriting old records
+// or copying large attachments through a second serialization.
+fn profile_json(raw: &str) -> Checked<Value> {
+  let mut value: Value = serde_json::from_str(raw)?;
+  let obj = value.as_object_mut().ok_or("员工档案格式无效")?;
+  obj.entry("binaryFiles").or_insert_with(|| json!({}));
+  obj
+    .entry("swapMode")
+    .or_insert_with(|| json!(SwapMode::default()));
+  obj.entry("syncEnabled").or_insert(Value::Bool(false));
+  obj.entry("autoTargets").or_insert_with(|| json!([]));
+  Ok(value)
+}
+
 fn snapshots(db: &Connection, id: &str) -> Checked<Value> {
   let mut query = db.prepare(
     "SELECT id,created_at,profile FROM snapshots WHERE employee_id=?1 ORDER BY revision DESC",
@@ -144,7 +194,7 @@ fn snapshots(db: &Connection, id: &str) -> Checked<Value> {
   let mut result = Vec::new();
   while let Some(row) = rows.next()? {
     let mut item = json!({"snapshotId":row.get::<_,String>(0)?, "createdAt":row.get::<_,i64>(1)?});
-    item["employee"] = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
+    item["employee"] = profile_json(row.get_ref(2)?.as_str()?)?;
     result.push(item);
   }
   Ok(Value::Array(result))
@@ -152,16 +202,17 @@ fn snapshots(db: &Connection, id: &str) -> Checked<Value> {
 
 fn swap(db: &Connection, e: &mut Employee, args: &Value) -> Checked<()> {
   let target = account(args)?;
-  let mode = required(args, "mode")?;
-  if !matches!(mode, "merge" | "clean") {
-    return Err("换绑模式应为 merge 或 clean".into());
-  }
+  let mode = args
+    .get("mode")
+    .map(swap_mode)
+    .transpose()?
+    .unwrap_or(e.swap_mode);
   if target == e.account_id {
     return Err("绑定账号没有变化".into());
   }
   // A reused account must never leak a previous employee's data. Clean starts with the
   // current profile alone. Only merge consults this employee's last copy at the target.
-  if mode == "merge" && target.is_some() {
+  if mode == SwapMode::Merge && target.is_some() {
     let prior: Option<String> = db
       .query_row(
         "SELECT profile FROM snapshots WHERE employee_id=?1 AND account_id=?2 ORDER BY revision DESC LIMIT 1",
@@ -170,9 +221,15 @@ fn swap(db: &Connection, e: &mut Employee, args: &Value) -> Checked<()> {
       )
       .optional()?;
     if let Some(raw) = prior {
-      for (path, text) in serde_json::from_str::<Employee>(&raw)?.files {
-        if !path.starts_with("config/") {
+      let prior: Employee = serde_json::from_str(&raw)?;
+      for (path, text) in prior.files {
+        if !path.starts_with("config/") && !e.binary_files.contains_key(&path) {
           e.files.entry(path).or_insert(text);
+        }
+      }
+      for (path, data) in prior.binary_files {
+        if !e.files.contains_key(&path) {
+          e.binary_files.entry(path).or_insert(data);
         }
       }
     }
@@ -188,7 +245,7 @@ fn save(db: &Connection, e: &mut Employee, action: &str) -> Checked<Value> {
   if e.description.chars().count() > 280 {
     return Err("员工描述最多 280 个字符".into());
   }
-  validate_files(&e.files)?;
+  profile_bytes(e)?;
   let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
   if e.revision == 0 {
     e.id = format!("em_{}", Uuid::new_v4().simple());
@@ -234,9 +291,13 @@ fn save(db: &Connection, e: &mut Employee, action: &str) -> Checked<Value> {
 }
 
 pub fn handle(root: &Path, action: &str, args: Value) -> Result<Value, String> {
+  if action == "employee_commit_remote" {
+    return Err("远端档案提交仅供内部同步使用".into());
+  }
   checked(root, action, args, |_, _| Ok(()))
 }
-pub fn checked(
+
+pub(crate) fn checked(
   root: &Path,
   action: &str,
   args: Value,
@@ -261,7 +322,7 @@ fn execute(
       let mut rows = query.query([])?;
       let mut list = Vec::new();
       while let Some(row) = rows.next()? {
-        list.push(serde_json::from_str(row.get_ref(0)?.as_str()?)?);
+        list.push(profile_json(row.get_ref(0)?.as_str()?)?);
       }
       return Ok(Value::Array(list));
     }
@@ -301,8 +362,12 @@ fn execute(
       tx.commit()?;
       return Ok(result);
     }
-    "employee_update" | "employee_delete" | "employee_swap" | "employee_undo"
-    | "employee_restore" => (),
+    "employee_update"
+    | "employee_delete"
+    | "employee_swap"
+    | "employee_undo"
+    | "employee_restore"
+    | "employee_commit_remote" => (),
     _ => return Err("未知员工操作".into()),
   }
 
@@ -318,6 +383,7 @@ fn execute(
   if args["revision"].as_i64() != Some(revision) {
     return Err("员工档案版本冲突，请刷新后重试".into());
   }
+  let mut unchanged = false;
   match action {
     "employee_delete" => {
       if required(&args, "confirmName")? != e.name {
@@ -334,7 +400,32 @@ fn execute(
       if let Some(auto) = args.get("autoSwap") {
         e.auto_swap = auto.as_bool().ok_or("autoSwap 必须是布尔值")?;
       }
+      if let Some(sync) = args.get("syncEnabled") {
+        e.sync_enabled = sync.as_bool().ok_or("syncEnabled 必须是布尔值")?;
+      }
+      if let Some(targets) = args.get("autoTargets") {
+        let targets = targets.as_array().ok_or("autoTargets 必须是账号 ID 数组")?;
+        let mut seen = BTreeSet::new();
+        e.auto_targets.clear();
+        for target in targets {
+          let id = account_id(target.as_str().ok_or("账号 ID 必须是字符串")?)?;
+          if seen.insert(id) {
+            e.auto_targets.push(id.to_owned());
+          }
+        }
+      }
       edit(&mut e, &mut args)?;
+    }
+    "employee_commit_remote" => {
+      // Only a complete remote read may replace backup-only settings. Missing maps must
+      // fail instead of silently clearing files after a partial sync.
+      let target = account(&args)?;
+      let files: Files = serde_json::from_value(args["files"].take())?;
+      let binary: Files = serde_json::from_value(args["binaryFiles"].take())?;
+      unchanged = target == e.account_id && files == e.files && binary == e.binary_files;
+      e.account_id = target;
+      e.files = files;
+      e.binary_files = binary;
     }
     "employee_swap" => swap(&tx, &mut e, &args)?,
     "employee_restore" => e = load(&tx, &e.id, Some(required(&args, "snapshotId")?))?,
@@ -357,6 +448,11 @@ fn execute(
     if let Some(id) = &e.account_id {
       validate(id, true)?;
     }
+  }
+  if unchanged {
+    // Polling an unchanged account must not evict earlier snapshots.
+    profile_bytes(&e)?;
+    return Ok(serde_json::to_value(e)?);
   }
   e.revision = revision;
   let result = save(&tx, &mut e, action)?;
@@ -394,7 +490,8 @@ fn allocate_identity(db: &Connection, e: &mut Employee, name: Option<&str>) -> C
   Ok(())
 }
 
-// Muse4AI format 1, restricted to UTF-8 text because files is a string map.
+// Muse4AI format 1 limits refer to original bytes, before base64 or ZIP compression.
+const SKILLS: &str = "workspace/custom-skills/";
 const MAX_FILES: usize = 2000;
 const MAX_FILE: usize = 4 * 1024 * 1024;
 const MAX_TOTAL: usize = 64 * 1024 * 1024;
@@ -436,22 +533,65 @@ fn profile_path(path: &str) -> bool {
         | "config/home.yaml"
         | "config/skills.yaml"
     ) || path.starts_with("memory/")
-      || path.starts_with("workspace/custom-skills/"))
+      || path.starts_with(SKILLS))
 }
 
-fn validate_files(files: &Files) -> Checked<()> {
-  if files.len() > MAX_FILES || files.values().map(String::len).sum::<usize>() > MAX_TOTAL {
-    return Err("员工档案超过 2000 个文件或 64 MiB".into());
+fn is_text(data: &[u8]) -> bool {
+  !data.contains(&0) && std::str::from_utf8(data).is_ok()
+}
+
+fn check_file(path: &str, size: usize, binary: bool, total: &mut usize) -> Result<(), String> {
+  if !profile_path(path) {
+    return Err("文件路径无效或超出员工档案范围".into());
   }
-  for (path, body) in files {
-    if !profile_path(path) {
-      return Err("文件路径无效或超出员工档案范围".into());
-    }
-    if body.len() > MAX_FILE || body.contains('\0') {
-      return Err("仅支持不超过 4 MiB 的 UTF-8 文本".into());
-    }
+  if binary && !path.starts_with(SKILLS) {
+    return Err("仅自定义技能目录支持二进制资源".into());
+  }
+  if size > MAX_FILE || size > MAX_TOTAL - *total {
+    return Err("员工档案单文件不得超过 4 MiB，总计不得超过 64 MiB".into());
+  }
+  *total += size;
+  Ok(())
+}
+
+pub(crate) fn check_profile(files: &BTreeMap<String, Vec<u8>>) -> Result<(), String> {
+  if files.len() > MAX_FILES {
+    return Err("员工档案超过 2000 个文件".into());
+  }
+  let mut total = 0;
+  for (path, bytes) in files {
+    check_file(path, bytes.len(), !is_text(bytes), &mut total)?;
   }
   Ok(())
+}
+
+fn profile_bytes(e: &Employee) -> Checked<BTreeMap<&str, Cow<'_, [u8]>>> {
+  if e.files.len() + e.binary_files.len() > MAX_FILES {
+    return Err("员工档案超过 2000 个文件".into());
+  }
+  let mut total = 0;
+  let mut files = BTreeMap::new();
+  for (path, text) in &e.files {
+    check_file(path, text.len(), false, &mut total)?;
+    if text.contains('\0') {
+      return Err("文本不能含 NUL，二进制资源请使用 binaryFiles".into());
+    }
+    files.insert(path.as_str(), Cow::Borrowed(text.as_bytes()));
+  }
+  for (path, encoded) in &e.binary_files {
+    if e.files.contains_key(path) {
+      return Err("files 与 binaryFiles 不能包含相同路径".into());
+    }
+    if encoded.len() > MAX_FILE.div_ceil(3) * 4 {
+      return Err("技能资源超过 4 MiB".into());
+    }
+    let bytes = STANDARD
+      .decode(encoded)
+      .map_err(|_| "技能资源 base64 编码无效")?;
+    check_file(path, bytes.len(), true, &mut total)?;
+    files.insert(path.as_str(), Cow::Owned(bytes));
+  }
+  Ok(files)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -459,6 +599,9 @@ struct FileRef {
   path: String,
   size: usize,
   sha256: String,
+  // Upstream ignores extra fields. Keep explicitly binary empty or UTF-8 assets on Board.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  binary: bool,
 }
 
 #[derive(Deserialize)]
@@ -473,19 +616,19 @@ struct Manifest {
   files: Vec<FileRef>,
 }
 
-fn digest(text: &str) -> String {
-  format!("{:x}", Sha256::digest(text.as_bytes()))
+fn digest(data: impl AsRef<[u8]>) -> String {
+  format!("{:x}", Sha256::digest(data))
 }
 
 fn export_zip(e: &Employee, at: String) -> Checked<String> {
-  validate_files(&e.files)?;
-  let files: Vec<_> = e
-    .files
+  let contents = profile_bytes(e)?;
+  let files: Vec<_> = contents
     .iter()
-    .map(|(path, text)| FileRef {
-      path: path.clone(),
-      size: text.len(),
-      sha256: digest(text),
+    .map(|(&path, bytes)| FileRef {
+      path: path.to_owned(),
+      size: bytes.len(),
+      sha256: digest(bytes),
+      binary: e.binary_files.contains_key(path) && is_text(bytes),
     })
     .collect();
   // Explicit allowlist keeps local IDs, bindings and automation state out of portable backups.
@@ -500,9 +643,9 @@ fn export_zip(e: &Employee, at: String) -> Checked<String> {
   let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
   zip.start_file("employee.json", options)?;
   zip.write_all(&manifest)?;
-  for (path, text) in &e.files {
+  for (path, bytes) in contents {
     zip.start_file(format!("files/{path}"), options)?;
-    zip.write_all(text.as_bytes())?;
+    zip.write_all(&bytes)?;
   }
   Ok(STANDARD.encode(zip.finish()?.into_inner()))
 }
@@ -532,7 +675,7 @@ fn import_zip(data: &str) -> Checked<Employee> {
     return Err("ZIP 有重复条目或目录异常".into());
   }
   let mut raw = None;
-  let mut files = Files::new();
+  let mut files = BTreeMap::new();
   let mut total = 0;
   for index in 0..count {
     let entry = archive.by_index(index)?;
@@ -575,21 +718,21 @@ fn import_zip(data: &str) -> Checked<Employee> {
       Some(path.to_owned())
     };
     // Never extract to disk. Read one byte past the claim to detect forged sizes and verify CRC.
-    let mut text = String::new();
+    let mut body = Vec::new();
     entry
       .take(size as u64 + 1)
-      .read_to_string(&mut text)
-      .map_err(|_| "ZIP 损坏或含非 UTF-8 文件")?;
-    if text.len() != size {
+      .read_to_end(&mut body)
+      .map_err(|_| "ZIP 文件损坏")?;
+    if body.len() != size {
       return Err("ZIP 文件大小不符".into());
     }
     if let Some(path) = path {
-      files.insert(path, text);
+      files.insert(path, body);
     } else {
-      raw = Some(text);
+      raw = Some(body);
     }
   }
-  let m: Manifest = serde_json::from_str(&raw.ok_or("ZIP 缺少 employee.json")?)
+  let m: Manifest = serde_json::from_slice(&raw.ok_or("ZIP 缺少 employee.json")?)
     .map_err(|_| "employee.json 格式无效")?;
   if m.format != 1 || files.len() != m.files.len() {
     return Err("档案格式或文件数量不符".into());
@@ -602,13 +745,20 @@ fn import_zip(data: &str) -> Checked<Employee> {
     ..Employee::default()
   };
   for item in m.files {
-    let text = files
+    let body = files
       .remove(&item.path)
       .ok_or("清单有重复项或缺少对应文件")?;
-    if text.len() != item.size || digest(&text) != item.sha256 {
+    if body.len() != item.size || digest(&body) != item.sha256 {
       return Err("档案文件校验失败".into());
     }
-    e.files.insert(item.path, text);
+    if item.binary || !is_text(&body) {
+      if !item.path.starts_with(SKILLS) {
+        return Err("仅自定义技能目录支持二进制资源".into());
+      }
+      e.binary_files.insert(item.path, STANDARD.encode(body));
+    } else {
+      e.files.insert(item.path, String::from_utf8(body)?);
+    }
   }
   Ok(e)
 }
@@ -617,6 +767,8 @@ fn import_zip(data: &str) -> Checked<Employee> {
 mod tests {
   use super::*;
   use tempfile::tempdir;
+
+  mod profile;
 
   fn call(root: &Path, action: &str, args: Value) -> Value {
     handle(root, action, args).unwrap()
@@ -642,7 +794,7 @@ mod tests {
     assert_eq!(call(root, "employee_list", json!({})), json!([]));
     let e = create(root);
     assert!(root.join("employees.sqlite3").is_file());
-    assert_eq!(e.as_object().unwrap().len(), 10);
+    assert_eq!(e.as_object().unwrap().len(), 14);
     assert_eq!(e["revision"], 1);
     assert_eq!(e["autoSwap"], false);
     assert!(e["updatedAt"].as_i64().unwrap() > 0);
@@ -1018,6 +1170,10 @@ mod tests {
       .is_err());
     }
     assert_eq!(history(root, id), json!([]));
-    assert!(validate_files(&Files::from([("SOUL.md".into(), "x".repeat(MAX_FILE + 1))])).is_err());
+    assert!(check_profile(&BTreeMap::from([(
+      "SOUL.md".into(),
+      vec![b'x'; MAX_FILE + 1]
+    )]))
+    .is_err());
   }
 }

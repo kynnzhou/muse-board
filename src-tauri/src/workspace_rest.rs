@@ -224,6 +224,16 @@ fn apply_query(tool: &str, query: &str, args: &mut Map<String, Value>) -> Result
   Ok(())
 }
 
+pub fn is_export_link(method: &str, target: &str) -> bool {
+  let Some((path, query)) = target.split_once('?') else {
+    return false;
+  };
+  method == "GET"
+    && matches!(capture("/v1/employees/{ref}/export", path), Ok(Some(_)))
+    && url::form_urlencoded::parse(query.as_bytes())
+      .any(|(key, _)| matches!(key.as_ref(), "sig" | "kid" | "exp"))
+}
+
 fn openapi() -> Value {
   let mut paths = json!({});
   for &(method, template, tool) in ROUTES {
@@ -248,6 +258,26 @@ fn openapi() -> Value {
       } else {
         json!([tool])
       };
+    }
+    if tool == "employee_export" {
+      if method == "GET" {
+        for (name, kind) in [("exp", "integer"), ("kid", "string"), ("sig", "string")] {
+          parameters.push(json!({"name":name,"in":"query","schema":{"type":kind}}));
+        }
+        op["parameters"] = json!(parameters);
+        op["description"] = json!("Download with a staff key or the exact URL issued by export-link.");
+        op["responses"] = json!({"200":{"description":"Employee ZIP","content":{"application/zip":{}}},
+          "401":{"description":"Missing or invalid key"},"403":{"description":"Invalid, expired or revoked link, or insufficient scope"},
+          "429":{"description":"Issuer rate limit exceeded"},"503":{"description":"Download unavailable"}});
+      } else {
+        op["description"] = json!("Staff only. The link downloads this ZIP for 10 minutes or until key revocation or listener restart.");
+        op["responses"] = json!({"200":{"description":"Temporary download link","content":{"application/json":{"schema":{
+          "type":"object","required":["employee","files","download_url","download_expires_at"],"properties":{
+            "employee":{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"handle":{"type":"string"}}},
+            "files":{"type":"integer"},"download_url":{"type":"string","format":"uri"},
+            "download_expires_at":{"type":"string","format":"date-time"}}}}}},
+          "401":{"description":"Missing or invalid key"},"403":{"description":"Staff permission required"}});
+      }
     }
     paths[template][method.to_ascii_lowercase()] = op;
   }
@@ -400,6 +430,22 @@ mod tests {
       paths["/v1/jobs"]["post"]["x-mcp-tools"],
       json!(["muse_generate", "muse_chat"])
     );
+  }
+
+  #[test]
+  fn only_downloads_with_link_parameters_use_ticket_authorization() {
+    let path = "/v1/employees/editor/export";
+    for query in ["sig=bad", "exp=0", "snapshot=s&kid=k", "%73ig=x"] {
+      assert!(is_export_link("GET", &format!("{path}?{query}")));
+    }
+    assert!(!is_export_link("GET", &format!("{path}?snapshot=s")));
+    assert!(!is_export_link("POST", &format!("{path}-link?sig=x")));
+    assert!(!is_export_link("GET", "/v1/employees/editor/files/export?sig=x"));
+    let doc = openapi();
+    let get = &doc["paths"]["/v1/employees/{ref}/export"]["get"];
+    assert!(get["responses"]["200"]["content"]["application/zip"].is_object());
+    let post = &doc["paths"]["/v1/employees/{ref}/export-link"]["post"];
+    assert_eq!(post["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["download_expires_at"]["format"], "date-time");
   }
 
   #[test]

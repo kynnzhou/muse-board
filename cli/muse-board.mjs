@@ -205,11 +205,7 @@ async function main() {
       return print({ version }, version);
     }
     const lang = f.lang ?? env.MUSE_BOARD_LANG ?? env.MUSE4AI_LANG ?? env.LANG ?? "en";
-    const [heading, hint] = /^vi/i.test(lang) ? ["Cách dùng", [
-      "Dùng - để đọc nội dung từ stdin. Với reply, nhập lời nhắn hoặc chọn --pick từ 1.",
-      "--wait chờ kết quả. --timeout tính bằng giây. Ctrl+C chỉ dừng chờ.",
-      "export -o - ghi ZIP ra stdout. swap mặc định dùng --merge, --clean có thể xoá tệp.",
-    ]] : /^zh/i.test(lang) ? ["用法", [
+    const [heading, hint] = /^zh/i.test(lang) ? ["用法", [
       "用 - 从标准输入读取正文。reply 可传文本或从 1 开始的 --pick 序号。",
       "--wait 等待结果，--timeout 以秒计。Ctrl+C 只停止等待。",
       "export -o - 将 ZIP 写入标准输出。swap 默认 --merge，--clean 可能删除文件。",
@@ -218,7 +214,7 @@ async function main() {
       "--wait waits for the result. --timeout uses seconds. Ctrl+C only stops waiting.",
       "export -o - writes ZIP to stdout. swap defaults to --merge. --clean may delete files.",
     ]];
-    console.log(heading + ": muse-board <command> [--json] [--url <url>] [--lang en|vi|zh] [-h] [-V]");
+    console.log(heading + ": muse-board <command> [--json] [--url <url>] [--lang en|zh] [-h] [-V]");
     for (const [name, syntax] of Object.entries(commands)) console.log("  " + name + " " + syntax);
     console.log(hint.join("\n"));
     return;
@@ -302,7 +298,27 @@ async function main() {
     }
     case "export": {
       const data = await call("employee_export", { ...employee, snapshot_id: f.snapshot }, slow);
-      const bytes = decode(data.data);
+      let bytes;
+      if (data.data != null) {
+        bytes = decode(data.data);
+      } else {
+        const source = new URL(url);
+        const link = new URL(data.download_url, source);
+        // Board advertises its bound IPv4 address even when the CLI uses localhost.
+        if (source.hostname === "localhost") source.hostname = "127.0.0.1";
+        if (link.origin !== source.origin || link.username || link.password || link.hash ||
+            !/^\/v1\/employees\/[^/]+\/export$/.test(link.pathname) ||
+            link.searchParams.get("snapshot") !== (f.snapshot ?? null) || link.searchParams.getAll("snapshot").length > 1) {
+          throw new Error("Invalid employee export link");
+        }
+        // Download links need no bearer key. Never follow a redirect with a signed URL.
+        const response = await fetch(link, { redirect: "error", signal: AbortSignal.timeout(slow) });
+        if (!response.ok) throw new Error("Export HTTP " + response.status);
+        if (response.headers.get("content-type")?.split(";")[0].trim() !== "application/zip") {
+          throw new Error("Expected a ZIP archive");
+        }
+        bytes = Buffer.from(await response.arrayBuffer());
+      }
       if (!bytes.length) throw new Error("Empty archive");
       if (f.out === "-") { process.stdout.write(bytes); return; }
       const file = resolve(f.out ?? ref.replace(/[\\/:*?"<>|]/g, "_") + ".zip");

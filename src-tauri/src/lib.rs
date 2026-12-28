@@ -16,6 +16,7 @@ mod media_api;
 mod employee_api;
 mod studio;
 mod employees;
+mod employee_remote;
 mod asset_library;
 mod doc_extract;
 mod extensions;
@@ -4208,6 +4209,7 @@ pub fn run() {
       std::thread::spawn(move || cleanup_stale_dropped_attachments(cleanup_dir));
       let session_mgr = Arc::new(SessionManager::new(app_data_dir));
       app.manage(Arc::clone(&session_mgr));
+      employee_remote::start(Arc::clone(&session_mgr));
 
       #[cfg(desktop)]
       {

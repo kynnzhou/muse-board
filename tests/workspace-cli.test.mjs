@@ -216,6 +216,12 @@ test("help, version and documented interface inventory agree without login", asy
   const { out } = await run(["-h", "--lang=zh"], { saved: true });
   assert.equal(out.match(/^  [a-z]+ /gm).length, 19);
   assert.match(out, /标准输入/);
+  assert.ok(out.includes("--lang en|zh]"));
+  const english = await run(["-h", "--lang=en"], { saved: true });
+  assert.match(english.out, /^Usage/);
+  for (const language of ["vi", "ja"]) {
+    assert.equal((await run(["-h", "--lang=" + language], { saved: true })).out, english.out);
+  }
   assert.ok(JSON.parse((await run(["--json", "-V"], { saved: true })).out).version);
   const readme = readFileSync(new URL("../cli/README.md", import.meta.url), "utf8");
   const documented = [...readme.matchAll(/^\| .((?:muse|employee|task|account)_\w+). /gm)].map(match => match[1]);

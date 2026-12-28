@@ -387,6 +387,11 @@ pub fn context(snap: &ManagerSnapshot, uid: &str) -> [String; 3] {
       .unwrap_or_default(),
   ]
 }
+fn handoff_context(t: &Value) -> String {
+  let excerpt = |s: &str| s.chars().take(800).collect::<String>();
+  format!("员工换绑后接续任务。下列历史摘录仅作背景。\n原问题：{}\n原回复：{}",
+    excerpt(field(t, "prompt")), excerpt(field(&t["result"], "content")))
+}
 pub async fn dispatch(
   app: &AppHandle,
   mgr: &Arc<SessionManager>,
@@ -398,11 +403,18 @@ pub async fn dispatch(
 ) -> Result<(Value, ManagerSnapshot), String> {
   let root = mgr.app_data_dir().await;
   let uid = field(&info, "accountId").to_owned();
-  let content = field(args, "prompt");
+  let prompt = field(args, "prompt");
+  let handoff;
+  let content = if let Some(summary) = info["handoffContext"].as_str() {
+    if prompt.trim().is_empty() { return Err("请填写追问内容".into()); }
+    handoff = format!("{summary}\n本次追问：{prompt}");
+    handoff.as_str()
+  } else { prompt };
   if content.trim().is_empty() || content.chars().count() > 60000 {
     return Err("请填写 1 至 60000 字的任务".into());
   }
   let snap = mgr.get_snapshot().await;
+  crate::employee_remote::available(&root, field(&info, "employeeId"), &uid)?;
   let ctx = expected.unwrap_or_else(|| context(&snap, &uid));
   info["provider"] = json!("muse");
   info["topicId"] = json!(ctx[0]);
@@ -419,8 +431,8 @@ pub async fn dispatch(
     Some(ctx.clone()),
     matches!(field(&t, "kind"), "image" | "video" | "employee" | "chat")
       && t["extendId"].is_null()
-      && args["action"] != "task_reply"
-      && (t["parentId"].is_null() || args["action"] == "task_rerun"),
+      && (t["handoff"] == true || (args["action"] != "task_reply"
+        && (t["parentId"].is_null() || args["action"] == "task_rerun"))),
   ))
   .await
   {
@@ -443,7 +455,7 @@ pub async fn dispatch(
 fn terminal(t: &Value) -> bool {
   matches!(field(t, "status"), "done" | "failed" | "cancelled")
 }
-fn check_binding(snap: &ManagerSnapshot, uid: &str, target: bool) -> Result<(), String> {
+pub(crate) fn check_binding(snap: &ManagerSnapshot, uid: &str, target: bool) -> Result<(), String> {
   use crate::storage::GroupReplyStatus::*;
   if target
     && !snap
@@ -466,7 +478,7 @@ fn check_binding(snap: &ManagerSnapshot, uid: &str, target: bool) -> Result<(), 
   Ok(())
 }
 // Serialize binding changes with dispatch until the manager has reserved the conversation.
-static STAFF: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static STAFF: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub fn employee(root: &Path, key: &str) -> Out {
   let rows = crate::employees::handle(root, "employee_list", json!({}))?;
   let rows = rows.as_array().ok_or("无效员工列表")?;
@@ -609,12 +621,18 @@ pub async fn task_action(
         if let Some(existing) = replay(&root, caller, &input)? {
           return Ok(existing);
         }
-        if t["kind"] == "employee"
-          && employee(&root, field(&t, "employeeId"))?["accountId"] != t["accountId"]
-        {
-          return Err("员工已换绑，请在新账号重新派工".into());
+        if t["kind"] == "employee" {
+          let current = employee(&root, field(&t, "employeeId"))?;
+          if current["accountId"] != t["accountId"] {
+            info["accountId"] = current["accountId"].clone();
+            info["handoff"] = json!(true);
+            if action == "task_reply" {
+              // Open a fresh topic. Carry only this task's text, never the previous account's session or attachments.
+              info["handoffContext"] = json!(handoff_context(&t));
+            }
+          }
         }
-        if action == "task_reply" {
+        if action == "task_reply" && info["handoff"] != true {
           original_topic(&t, &context(&snap, field(&t, "accountId")))?;
         }
       }
@@ -648,12 +666,20 @@ pub async fn run(app: &AppHandle, mgr: &Arc<SessionManager>, action: &str, args:
   if action.starts_with("studio_") {
     return crate::studio::handle(app, mgr, "board", action, args).await;
   }
+  if action.starts_with("employee_remote_") {
+    return crate::employee_remote::run(&root, mgr, action, args).await;
+  }
+  if action == "employee_commit_remote" { return Err("仅允许内部提交远端档案".into()); }
   if action.starts_with("employee_") {
     let _guard = STAFF.lock().await;
     let snap = mgr.get_snapshot().await;
+    if !matches!(action, "employee_list" | "employee_snapshots" | "employee_export") {
+      crate::employee_remote::available(&root, field(&args,"id"), field(&args,"accountId"))?;
+    }
     let action = action.to_owned();
     return tauri::async_runtime::spawn_blocking(move || {
       crate::employees::checked(&root, &action, args, |id, target| {
+        crate::employee_remote::available(&root, "", id)?;
         check_binding(&snap, id, target)
       })
     })
@@ -690,6 +716,14 @@ pub async fn run(app: &AppHandle, mgr: &Arc<SessionManager>, action: &str, args:
 #[cfg(test)]
 mod tests {
   use super::*;
+  #[test]
+  fn handoff_only_carries_bounded_task_text() {
+    let summary=handoff_context(&json!({"prompt":"原稿","accountId":"private",
+      "result":{"content":"中".repeat(900),"media":["private"]}}));
+    assert!(summary.contains("原稿"));
+    assert_eq!(summary.matches('中').count(),800);
+    assert!(!summary.contains("private"));
+  }
   #[test]
   fn repeated_requests_use_one_row_and_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
