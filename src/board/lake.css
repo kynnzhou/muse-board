@@ -160,3 +160,38 @@ html[data-lake] .mb-panel .team-compare > * { border-color:var(--mb-stroke); bac
   html[data-lake] #app .wx-desktop .group-messages { padding-inline:10px; }
   html[data-lake] .mb-panel .team-selector {max-width:100%;}
 }
+html[data-lake] .mb-panel .lake-create { display:grid; grid-template-columns:minmax(0,1fr) clamp(320px,32%,450px); gap:var(--pad); }
+.lake-create > .st-stack { overflow:auto; padding:1px 6px; }
+.lake-canvas { background:var(--mb-pane); display:flex; flex-direction:column; align-items:center; overflow:hidden; justify-content:center; border-radius:14px; padding:18px; gap:14px; }
+.lake-canvas > button { display:grid; justify-items:center; gap:12px; color:var(--mb-muted); }
+.lake-canvas > button svg { width:40px; height:40px; stroke-width:1.35; color:var(--mb-blue); }
+.lake-image { width:100%; height:100%; display:grid; place-items:center; overflow:hidden; }
+.lake-image img { width:100%; height:100%; min-height:0; object-fit:cover; }
+.lake-canvas > .lake-image { flex:1; min-height:0; }
+.lake-canvas > .lake-image img { object-fit:contain; }
+.lake-canvas small { overflow-wrap:anywhere; }
+.lake-film { display:flex; gap:8px; max-width:100%; overflow:auto; flex:none; }
+html[data-lake] .lake-film button { width:72px; height:54px; flex:none; padding:2px; border:2px solid transparent; border-radius:8px; overflow:hidden; }
+html[data-lake] .lake-film button[aria-pressed=true] { border-color:var(--mb-blue); }
+html[data-lake] .mb-studio .lake-create textarea.st-prompt { min-height:125px; background:var(--mb-pane); }
+.lake-check { flex-basis:100%; padding:12px; background:var(--mb-pane); border-radius:8px; max-height:200px; overflow:auto; overflow-wrap:anywhere; }
+html[data-lake] .mb-studio .lake-batch .st-job { display:grid; grid-template-columns:minmax(0,1fr) minmax(245px,34%); border:0; border-bottom:1px solid var(--mb-stroke); border-radius:0; padding:10px 0; }
+.lake-batch .st-job .st-bar strong { color:var(--mb-blue); min-width:46px; }
+.lake-batch .st-job small {grid-column:1/-1;}
+html[data-lake] .mb-panel .mb-assets > ul.lake-gallery {display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,265px),1fr)); gap:22px 18px; align-content:start; }
+html[data-lake] .mb-panel .lake-gallery li { grid-template-columns:minmax(0,1fr); border:none; padding:0; align-content:start; gap:9px; }
+html[data-lake] .mb-panel .lake-gallery li:has(.mb-asset-preview) {grid-column:1/-1;}
+html[data-lake] .lake-gallery li:has(.mb-asset-preview) .lake-cover {display:none;}
+html[data-lake] .mb-panel button.lake-cover { width:100%; aspect-ratio:1.65; display:grid; place-items:center; border-radius:11px; overflow:hidden; background:var(--mb-pane); }
+.lake-cover > svg {width:32px;height:32px;color:var(--mb-muted);}
+html[data-lake] .mb-panel .mb-asset-info input {float:right; width:17px; height:17px; margin-left:6px; accent-color:var(--mb-accent);}
+html[data-lake] .mb-assets .mb-asset-actions {flex-wrap:wrap;}
+html[data-lake] .mb-panel .mb-assets > p { margin:0 var(--pad) 14px; }
+html[data-lake] .mb-panel .lake-gallery .mb-asset-actions .mb-icon { width:28px; }
+html[data-lake] .mb-panel .lake-gallery .mb-asset-actions .mb-outline { font-size:12px; padding-inline:8px; }
+@container (max-width:840px){
+  html[data-lake] .mb-panel .lake-create { display:flex; flex-direction:column; }
+  .lake-create > .st-stack { overflow:visible; } .lake-canvas { min-height:250px; flex:none; max-height:55vh; }
+  html[data-lake] .mb-studio .lake-batch .st-job {grid-template-columns:1fr;}
+  html[data-lake] .mb-main.mb-assets {overflow:auto;} html[data-lake] .mb-assets > ul {overflow:visible;}
+}

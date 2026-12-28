@@ -40,6 +40,27 @@ try {
     }
   });
   await setupDesktop(page, true);
+  await page.addInitScript(images => {
+    const api = window.__TAURI_INTERNALS__, invoke = api.invoke;
+    window.writes = [];
+    api.invoke = async (cmd,args) => {
+      if (cmd === 'board_workspace') {
+        const {action,args:payload} = args;
+        if (action==='asset_list') return images.map((_,i)=>({id:String(i),name:'Lake '+(i+1)+'.webp', mimeType:'image/webp', sizeBytes:4096,archivedAtMs:1700000000000,sourceKind:'direct',sourceId:'muse:row-0',sourceMessageId:'image',accountUuid:'row-0'}));
+        if (action==='asset_preview') return images[+payload.id];
+        if (action==='studio_create') {
+          window.writes.push(action);
+          return {...payload,id:'studio-1',status:'done',assetIds:['1']};
+        }
+        if (action==='asset_export' || action==='task_create') window.writes.push(action);
+        if (action==='employee_list') return [{id:'emp',name:'Avery',handle:'studio',avatar:1,accountId:'row-0',files:{},description:'Studio',revision:1,updatedAt:1700000000000}];
+        if (action==='access_list') return {enabled:false,clients:[]};
+        if (action==='access_audit'||action==='access_pending') return [];
+        if (action==='remote_status') return {enabled:false};
+      }
+      return invoke(cmd,args);
+    };
+  },[1,2,3,4].map(i=>'data:image/webp;base64,'+readFileSync('src/board/art/'+i+'.webp','base64')));
   const classic = !!process.env.LAKE_BASELINE;
   const nav = name => page.locator('.lake-shell > nav').getByRole('button',{ name,exact:true }).click();
   const top = title => page.locator('.lake-top').getByTitle(title,{exact:true}).click();
@@ -50,7 +71,7 @@ try {
       localStorage.setItem('maam_theme_mode',theme);
       localStorage.setItem('muse.board.layout',classic?'classic':'lake');
     },{lang,theme,classic});
-    await page.goto('http://mock.local/');
+    await page.goto('https://mock.local/');
     await page.waitForSelector('.mb-row');
     await snap((classic?'original':'lake')+'-'+lang);
     if (!classic && lang === 'zh-CN') {
@@ -92,6 +113,26 @@ try {
       assert.equal(await page.locator('#cue-direct-input').inputValue(),'chat draft');
       await snap('lake-chat');
       await nav('团队中心'); await page.waitForSelector('.mb-team'); await snap('lake-team');
+      await nav('员工'); await page.waitForSelector('.emp-detail'); await snap('lake-employee');
+      await nav('素材库'); await page.waitForSelector('.lake-cover img'); await snap('lake-assets');
+      await page.locator('.mb-asset-info input').first().check();
+      await page.getByRole('button',{name:'批量导出'}).click();
+      await page.getByRole('button',{name:'用作参考'}).first().click();
+      await page.waitForSelector('.lake-canvas img');
+      await page.locator('.st-prompt').fill('风吹过湖面，远处群山渐渐隐入晨雾。');
+      await top('深色模式'); await snap('lake-studio');
+      await page.getByRole('button',{name:'校对任务'}).click();
+      await page.waitForSelector('.lake-check');
+      await nav('素材库'); await nav('创作台');
+      assert.match(await page.locator('.st-prompt').inputValue(),/湖面/);
+      assert.deepEqual(await page.evaluate(()=>window.writes),['asset_export']);
+      await page.getByRole('button',{name:'加入队列'}).click();
+      await page.waitForFunction(()=>localStorage.getItem('muse-board.studio.queue.v1'));
+      await nav('素材库');
+      await page.waitForFunction(()=>window.writes.includes('studio_create'));
+      await nav('创作台'); await page.waitForTimeout(2000);
+      assert.deepEqual(await page.evaluate(()=>window.writes),['asset_export','studio_create']);
+      await top('浅色模式');
       await nav('应用设置'); await page.waitForSelector('.settings-modal-card'); await snap('lake-settings');
       await page.locator('#settings-close-x-btn').click();
     }

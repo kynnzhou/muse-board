@@ -204,6 +204,10 @@ export function Board({
   const [teamQuery, findLibrary] = useState("");
   const scrollTop = useRef(0);
   const [target, setTarget] = useState("");
+  const [studioReady, startStudio] = useState(false);
+  const [incoming, setIncoming] = useState("");
+  const inStudio = !!lake && page === "创作台" && open;
+  useEffect(() => { if (inStudio) startStudio(true); }, [inStudio]);
   const consumed = useRef(entry && !open ? entry : undefined);
   const [drafts, setDrafts] = useState<Record<string, string>>(() => demo ? {} : readDrafts()),
     [checked, setChecked] = useState<Record<string, string>>({}),
@@ -362,7 +366,8 @@ export function Board({
   useEffect(() => {
     if (!open || !entry || (!!lake && entry === consumed.current)) return;
     consumed.current = entry;
-    setTarget(entry.studio || "");
+    setTarget("");
+    setIncoming(entry.studio || "");
     setPage(entry.studio ? "创作台" : entry.history ? "任务记录" : "");
     setTeam(false);
     setAccounts(entry.account !== undefined);
@@ -974,7 +979,11 @@ export function Board({
           setTarget(id || ""); setTeam(to === "团队中心"); setPage(to === "团队中心" ? "" : to); showDrawer(false);
         }
       }}/>}
-    {open && <div
+    {/* Keep the single queue owner alive while the user checks chat or picks assets. */}
+    {lake && (inStudio || studioReady) && <div className={inStudio ? "mb-panel" : ""} hidden={!inStudio}>
+      <Studio visible={inStudio} reference={incoming} consumed={() => setIncoming("")} accounts={rows.map(r => r.account)}/>
+    </div>}
+    {open && !inStudio && <div
       className={
         "mb-panel" +
         (collapsed ? " folded" : "") +
@@ -1196,7 +1205,7 @@ export function Board({
       {page === "员工" ? <Employees openTeam={lake ? id => { select(id); findLibrary(""); setPage(""); setTeam(true); } : undefined} key={target} initialId={target} accounts={rows.map(r => r.account)} dispatch={async (employeeId, prompt, revision, autonomous) => {
         const requestId = crypto.getRandomValues(new Uint32Array(4)).join("-");
         await invoke("board_workspace", {action: "task_create", args: {employeeId, prompt, revision, requestId, autonomous}});
-      }}/> : page === "任务记录" ? <TaskCenter key={target} initialId={target} back={historyButton}/> : page === "外部接入" ? <AgentAccess/> : page === "创作台" ? <Studio reference={target} accounts={rows.map(r => r.account)}/> : page === "素材库" ? <Assets key={target} initialId={target}/> : team ? <Team queue={queue} rows={rows} selected={selected} select={select} query={lake ? teamQuery : query} search={lake ? findLibrary : undefined} clear={lake ? () => findLibrary("") : reset} notify={notify} add={add} /> :
+      }}/> : page === "任务记录" ? <TaskCenter key={target} initialId={target} back={historyButton}/> : page === "外部接入" ? <AgentAccess/> : page === "创作台" ? <Studio accounts={rows.map(r => r.account)}/> : page === "素材库" ? <Assets create={lake ? id => { setIncoming(id); setPage("创作台"); } : undefined} key={target} initialId={target}/> : team ? <Team queue={queue} rows={rows} selected={selected} select={select} query={lake ? teamQuery : query} search={lake ? findLibrary : undefined} clear={lake ? () => findLibrary("") : reset} notify={notify} add={add} /> :
       <main className="mb-main">
         <div className="mb-heading">
           <h1>{accounts ? tr("账号管理") : tr("任务工作台")}</h1>

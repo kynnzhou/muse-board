@@ -13,6 +13,7 @@ import {
   type Asset, type Batch, type Call, type Job, type Task,
 } from "./studioQueue";
 import "./studio.css";
+import { AssetImage } from "./AssetImage";
 
 type Accounts = { uuid: string; alias: string }[];
 const workspace: Call = (action, args) => invoke("board_workspace", { action, args });
@@ -367,7 +368,10 @@ type Draft = {
 };
 const empty: Draft = { project: "", pool: [], prompt: "", kind: "image", repeat: "1", refs: [], rows: [], raw: "" };
 
-export function Studio({ accounts, reference }: { reference?: string; accounts: { uuid: string; alias: string }[] }) {
+export function Studio({ accounts, visible, reference, consumed }: { visible?: boolean; reference?: string; consumed?: () => void; accounts: { uuid: string; alias: string }[] }) {
+  const lake = visible !== undefined;
+  const [focus, setFocus] = useState("");
+  const [review, check] = useState(false);
   const tabs = [text("创作", "Create"), text("批量", "Batch"), text("队列", "Queue"), text("素材与产物", "Assets and results")];
   const [tab, setTab] = useState(0);
   const [draft, setDraft] = useState<Draft>(empty);
@@ -405,10 +409,8 @@ export function Studio({ accounts, reference }: { reference?: string; accounts: 
     let live = true;
     try {
       const references = sessionStorage.getItem(referenceKey);
-      if (references || reference) {
-        const refs: string[] = JSON.parse(references || "[]");
-        if (reference && !refs.includes(reference)) refs.push(reference);
-        change({ refs });
+      if (references) {
+        change({ refs: JSON.parse(references) });
         sessionStorage.removeItem(referenceKey);
         setNotice("已从素材库载入参考图，请核对后提交。");
       }
@@ -440,21 +442,33 @@ export function Studio({ accounts, reference }: { reference?: string; accounts: 
   }, [queue, ids]);
   useEffect(() => {
     let live = true;
-    workspace<Asset[]>("asset_list", { details: true }).then(list => { if (live) setAssets(list); })
+    if (visible === false) return;
+    workspace<Asset[]>("asset_list", { details: true }).then(list => {
+      if (!live) return;
+      setAssets(list);
+      if (reference) {
+        const source = list.find(a => a.id === reference);
+        consumed?.(); check(false);
+        if (!source) { setError(text("来源素材已不可用。","The source asset is unavailable.")); return; }
+        if (isVideo(source)) { show(3); pick(source, source.taskId || ""); return; }
+        show(0); addReference(source.id); setFocus(source.id);
+        setNotice("已从素材库载入参考图，请核对后提交。");
+      }
+    })
       .catch(e => { if (live) setError("读取素材失败 · " + report(e)); });
     return () => { live = false; };
-  }, [revision, delivered]);
+  }, [revision, delivered, visible, reference]);
 
   async function run(action: () => unknown) {
     setError(""); setNotice("");
     try { await action(); } catch (e) { setError(report(e)); }
   }
-  function change(patch: Partial<Draft>) { setDraft(d => ({ ...d, ...patch })); }
+  function change(patch: Partial<Draft>) { check(false); setDraft(d => ({ ...d, ...patch })); }
   function edit(i: number, patch: Partial<Row>) {
     change({ rows: rows.map((r, n) => n === i ? { ...r, ...patch } : r) });
   }
   function show(index: number) {
-    setTab(index); setChoice(undefined); setNotice(""); setError("");
+    check(false); setTab(index); setChoice(undefined); setNotice(""); setError("");
     area.current?.scrollTo(0, 0);
   }
   function start(b: Batch) {
@@ -466,6 +480,7 @@ export function Studio({ accounts, reference }: { reference?: string; accounts: 
   }
   function addReference(id: string) {
     if (!id) return;
+    check(false); setFocus(id);
     setDraft(d => ({ ...d, refs: [...new Set([...d.refs, id])] }));
   }
   async function addFiles(list: File[]) {
@@ -497,6 +512,9 @@ export function Studio({ accounts, reference }: { reference?: string; accounts: 
     return index;
   }, [batches]);
   const open = (id: string) => run(() => workspace("asset_open", { id }));
+  const candidates = refs.flatMap(id => images.filter(a => a.id === id));
+  const current = candidates.find(a => a.id === focus) ?? candidates[0];
+  const canvas = lake && !batch && tab === 0;
   return <main className="mb-main mb-studio">
     <div className="mb-heading">
       <h1>{text("创作工作台", "Creative Studio")}</h1>
@@ -510,7 +528,14 @@ export function Studio({ accounts, reference }: { reference?: string; accounts: 
     </div>
     {error && <div role="alert" className="st-msg">{productionMessage(error)}</div>}
     {notice && <div role="status" className="st-msg">{productionMessage(notice)}</div>}
-    <div className="st-scroll" ref={area}>
+    <div className={"st-scroll" + (canvas ? " lake-create" : batch && lake ? " lake-batch" : "")} ref={area}>
+      {canvas && <section className="lake-canvas" onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault(); run(()=>addFiles(Array.from(e.dataTransfer.files)));}}>
+        {current ? <>
+          <AssetImage key={current.id} id={current.id} name={current.name} full/>
+          <div className="lake-film">{candidates.map(a=><button key={a.id} title={a.name} aria-pressed={a === current} onClick={()=>setFocus(a.id)}><AssetImage id={a.id} name={a.name}/></button>)}</div>
+          <small>{current.name} · {text("来源账号", "Source")} {current.accountUuid ? accountName(accounts,current.accountUuid) : "—"}</small>
+        </> : <button disabled={uploading} onClick={()=>files.current?.click()}><ImagePlus/><strong>{text("拖入参考图或点击上传","Drop a reference image or click to upload")}</strong><small>{text("也可以直接输入提示词开始创作","Or start with a text prompt")}</small></button>}
+      </section>}
       {choice && <Selection key={choice.asset.id} {...choice} accounts={accounts} run={run} start={start} close={() => setChoice(undefined)} />}
       {tab === 2 && queue && <QueueView key={batches[0]?.id} queue={queue} accounts={accounts} run={run} assets={assets} pick={pick}
         reuse={j => { change({ prompt: j.prompt, kind: j.kind, refs: j.referenceIds }); show(0); }} />}
@@ -555,7 +580,7 @@ export function Studio({ accounts, reference }: { reference?: string; accounts: 
             const saved = localStorage.getItem(draftKey);
             if (!saved) throw Error("还没有保存的草稿");
             const data: Draft = JSON.parse(saved);
-            setDraft(data); setNotice("已载入草稿，确认后再加入队列");
+            check(false); setDraft(data); setNotice("已载入草稿，确认后再加入队列");
           })}>{text("载入草稿", "Load draft")}</Button>
         </div>
         <div className="st-bar">
@@ -628,9 +653,16 @@ export function Studio({ accounts, reference }: { reference?: string; accounts: 
           </div>)}
         </>}
         <div className="st-bar st-submit">
+          {lake && review && <div className="lake-check" role="status">
+            <strong>{text("校对任务", "Review tasks")} · {count}</strong>
+            <p>{text("执行账号", "Run with")} · {pool.length ? pool.map(id=>accountName(accounts,id)).join(", ") : text("自动选择可用账号", "Automatic account selection")}</p>
+            <p>{batch ? text("按表格逐行执行，仅提交校验通过的批次。", "Rows run in order after batch validation.") : prompt}</p>
+            <Button onClick={()=>check(false)}>{text("返回修改","Edit")}</Button>
+          </div>}
           <Button variant="primary" disabled={!!invalid || !queue || uploading} onClick={() => run(() => {
+            if (lake && !review) { check(true); return; }
             if (!invalid) start(makeBatch(batch ? inputs : [{ prompt, kind, line: 1, repeat: +repeat, referenceIds: refs }], project, pool));
-          })}><Play />{text("加入队列", "Add to queue")}</Button>
+          })}><Play />{lake && !review ? text("校对任务","Review tasks") : text("加入队列", "Add to queue")}</Button>
           <span>{batch && text(`${rows.length} 行 · `, rows.length === 1 ? "1 row · " : `${rows.length} rows · `)}
             {text(`${count} 项 · 本机素材库`, `${count} ${count === 1 ? "task" : "tasks"} · Local asset library`)}</span>
           {invalid && <small>{productionMessage(invalid)}</small>}
