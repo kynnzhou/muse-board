@@ -3,6 +3,17 @@
 mod browser_bridge;
 mod desktop_tools;
 mod workspace;
+mod agent_access;
+#[cfg(desktop)]
+mod workspace_api;
+#[cfg(desktop)]
+mod workspace_rest;
+#[cfg(desktop)]
+mod workspace_tools;
+#[cfg(desktop)]
+mod media_api;
+#[cfg(desktop)]
+mod employee_api;
 mod studio;
 mod employees;
 mod asset_library;

@@ -43,7 +43,7 @@ import "./employee.css";
 
 type Props = {
   accounts: { uuid: string; alias: string }[];
-  dispatch: (employeeId: string, prompt: string, revision: number) => Promise<void>;
+  dispatch: (employeeId: string, prompt: string, revision: number, autonomous: boolean) => Promise<void>;
 };
 const titles = {
   create: "新建员工",
@@ -362,6 +362,7 @@ function EmployeeDialog({
   const [error, fail] = useState("");
   const [busy, setBusy] = useState(false);
   const [text, setText] = useState("");
+  const [autonomous, enableFollow] = useState(false);
   const [included, include] = useState<string[]>([]);
   const [file, setFile] = useState<File>();
   const run: Run = async (fn, message) => {
@@ -437,6 +438,9 @@ function EmployeeDialog({
                   onChange={(ev) => setText(ev.target.value)}
                 />
               </label>
+              <label><input type="checkbox" checked={autonomous} onChange={ev => enableFollow(ev.target.checked)} />
+                允许自动继续文字回答（最多 6 轮，审批和选稿仍需手动处理）
+              </label>
               {Object.keys(e.files).length > 0 && <details>
                 <summary>附加员工档案（已选 {included.length}）</summary>
                 {Object.keys(e.files).map(name => <label key={name}>
@@ -451,7 +455,7 @@ function EmployeeDialog({
                   !text.trim() || !accounts.some((a) => a.uuid === e.accountId)
                 }
                 onClick={() =>
-                  run(() => dispatch(e.id, [text.trim(), ...included.map(name => name + "\n" + e.files[name])].join("\n\n"), e.revision), "已提交任务")
+                  run(() => dispatch(e.id, [text.trim(), ...included.map(name => name + "\n" + e.files[name])].join("\n\n"), e.revision, autonomous), "已提交任务")
                 }
               >
                 确认派发

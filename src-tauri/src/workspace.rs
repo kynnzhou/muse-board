@@ -23,6 +23,23 @@ pub fn field<'a>(v: &'a Value, k: &str) -> &'a str {
 fn decode(s: String) -> Out {
   serde_json::from_str(&s).map_err(|e| e.to_string())
 }
+pub fn replay(root: &Path, caller: &str, args: &Value) -> Result<Option<Value>, String> {
+  let Some(request) = args["requestId"].as_str().or(args["request_id"].as_str()) else {
+    return Ok(None);
+  };
+  // Existing claims are never deleted, including after manual removal.
+  if db(root)?
+    .query_row(
+      "SELECT EXISTS(SELECT 1 FROM work WHERE caller=?1 AND request=?2)",
+      params![caller, request.trim()],
+      |r| r.get::<_, bool>(0),
+    )
+    .map_err(err)?
+  {
+    return claim(root, caller, args, json!({})).map(|(t, _)| Some(t));
+  }
+  Ok(None)
+}
 // Claim before sending. Interrupted requests stay visible and must not be replayed.
 pub fn claim(
   root: &Path,
@@ -135,6 +152,141 @@ fn reply(root: &Path, m: &GroupChatMessage) -> Value {
  }).collect();
   json!({"status":m.status,"content":m.content,"error":m.error,"media":media,"message_id":m.id,"sender_name":m.sender_name,"account_uuid":m.sender.as_ref().map(|s|&s.uuid)})
 }
+fn archive_files(root: &Path, t: &mut Value, m: &GroupChatMessage) {
+  use crate::asset_library::{self, ArchiveSource};
+  let mut ids = Vec::new();
+  for item in &m.media {
+    let Some(file) = item
+      .local_path
+      .as_deref()
+      .filter(|s| asset_library::valid_cache_file(s))
+    else {
+      continue;
+    };
+    let source = ArchiveSource {
+      original_name: item.name.clone().unwrap_or_else(|| file.into()),
+      mime_type: item
+        .mime_type
+        .clone()
+        .unwrap_or_else(|| "application/octet-stream".into()),
+      provider_id: Some("muse".into()),
+      account_uuid: Some(field(t, "accountId").into()),
+      source_kind: "studio".into(),
+      source_id: field(t, "id").into(),
+      source_message_id: m.id.clone(),
+      cache_file: file.into(),
+      task_id: Some(field(t, "id").into()),
+    };
+    if let Ok(asset) = asset_library::archive(
+      &root.join("asset_library"),
+      &root.join("media_cache").join(file),
+      &source,
+    ) {
+      ids.push(asset.id);
+    }
+  }
+  if ids.len() != m.media.len() {
+    t["result"]["archiveWarning"] = json!("部分附件未归档，请核对原会话")
+  }
+  t["assetIds"] = json!(ids);
+}
+
+// Delegate only an explicit text continuation. Never select an arbitrary label or handle approval.
+fn follow_prompt(t: &Value) -> Option<&'static str> {
+  let labels = t["choices"].as_array()?;
+  if t["autonomous"] != true
+    || t["kind"] != "employee"
+    || t["status"] != "done"
+    || t["followCount"].as_u64().unwrap_or(0) >= 6
+    || labels.is_empty()
+    || labels.len() > 3
+    || t["result"]["media"]
+      .as_array()
+      .is_some_and(|v| !v.is_empty())
+  {
+    return None;
+  }
+  let mut proceed = false;
+  for label in labels {
+    match label.as_str()?.trim().to_ascii_lowercase().as_str() {
+      "继续" | "继续写作" | "继续回答" | "continue" | "continue writing" | "continue answer" => {
+        proceed = true
+      }
+      "停止" | "结束" | "stop" | "finish" => (),
+      _ => return None,
+    }
+  }
+  proceed.then_some("请仅按原任务继续文字回答。不要代替用户选稿、授权、发布、付费或更改外部数据。需要确认时请停止。")
+}
+async fn follow(app: AppHandle, mgr: Arc<SessionManager>, id: String) -> Result<(), String> {
+  let root = mgr.app_data_dir().await;
+  let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1800);
+  loop {
+    if std::time::Instant::now() >= deadline {
+      return Ok(());
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let snap = mgr.get_snapshot().await;
+    let mut task = refresh(&root, &snap, get(&root, &id)?)?;
+    if matches!(field(&task, "status"), "submitted" | "running") {
+      continue;
+    }
+    let Some(prompt) = follow_prompt(&task) else {
+      return Ok(());
+    };
+    let _guard = STAFF.lock().await;
+    let caller = field(&task, "caller").to_owned();
+    if caller != "board" && !crate::agent_access::active(&root, &caller) {
+      return Ok(());
+    }
+    let uid = field(&task, "accountId").to_owned();
+    if employee(&root, field(&task, "employeeId"))?["accountId"] != uid {
+      return Ok(());
+    }
+    let ctx = context(&snap, &uid);
+    original_topic(&task, &ctx)?;
+    let old = task.to_string();
+    let mut turns = task["turns"].as_array().cloned().unwrap_or_default();
+    turns.push(
+      json!({"messageId":task["messageId"],"text":task["result"]["content"],"followup":prompt}),
+    );
+    task["followCount"] = json!(turns.len());
+    task["turns"] = json!(turns);
+    // The next turn consumes its budget before sending. A crash must not reset or repeat it.
+    task["status"] = json!("needs_review");
+    task["messageId"] = Value::Null;
+    task["choices"] = Value::Null;
+    if db(&root)?
+      .execute(
+        "UPDATE work SET body=?2 WHERE id=?1 AND body=?3",
+        params![id, task.to_string(), old],
+      )
+      .map_err(err)?
+      != 1
+    {
+      return Ok(());
+    }
+    let result = Box::pin(mgr.send_direct_message_checked(
+      &app,
+      "muse",
+      &uid,
+      prompt,
+      None,
+      Some(ctx.clone()),
+      false,
+    ))
+    .await;
+    if caller != "board" {
+      crate::agent_access::log(&root, &caller, "task_followup", result.is_ok());
+    }
+    let next = context(&result?, &uid);
+    if next[2].is_empty() || next[2] == ctx[2] {
+      return Ok(());
+    }
+    linked(&root, &mut task, &next[2])?;
+  }
+}
+
 pub fn refresh(root: &Path, snap: &ManagerSnapshot, mut t: Value) -> Out {
   if matches!(field(&t, "status"), "done" | "failed" | "cancelled") || t["messageId"].is_null() {
     return Ok(t);
@@ -192,6 +344,11 @@ pub fn refresh(root: &Path, snap: &ManagerSnapshot, mut t: Value) -> Out {
   if matches!(field(&t, "kind"), "image" | "video") {
     if let Some(m) = find_reply(snap, &t) {
       crate::studio::finish(root, &mut t, m)?;
+    }
+  }
+  if status == "done" && matches!(field(&t, "kind"), "employee" | "chat") {
+    if let Some(m) = find_reply(snap, &t) {
+      archive_files(root, &mut t, m)
     }
   }
   if before != t {
@@ -263,7 +420,7 @@ pub async fn dispatch(
     matches!(field(&t, "kind"), "image" | "video" | "employee" | "chat")
       && t["extendId"].is_null()
       && args["action"] != "task_reply"
-      && t["parentId"].is_null(),
+      && (t["parentId"].is_null() || args["action"] == "task_rerun"),
   ))
   .await
   {
@@ -345,7 +502,7 @@ fn choices(content: &str) -> Value {
   }
   json!(items)
 }
-fn original_topic(t: &Value, ctx: &[String; 3]) -> Result<(), String> {
+pub fn original_topic(t: &Value, ctx: &[String; 3]) -> Result<(), String> {
   if t["topicId"] != ctx[0] || ctx[2].is_empty() || t["messageId"] != ctx[2] {
     return Err("请切回原话题并核对最新一条回复后再追问".into());
   }
@@ -381,11 +538,14 @@ pub async fn task_action(
   input["action"] = json!(action);
   let mut info = json!({});
   if action == "task_create" {
+    if let Some(existing) = replay(&root, caller, &input)? {
+      return Ok(existing);
+    }
     let e = employee(&root, field(&args, "employeeId"))?;
     if args.get("revision").is_some() && e["revision"] != args["revision"] {
       return Err("员工档案已变更，请刷新核对".into());
     }
-    info = json!({"employeeId":e["id"],"employeeName":e["name"],"accountId":e["accountId"],"kind":"employee","title":args["title"]});
+    info = json!({"employeeId":e["id"],"employeeName":e["name"],"accountId":e["accountId"],"kind":"employee","title":args["title"],"autonomous":args["autonomous"]==true});
   } else {
     let id = field(&args, "id");
     let old = get(&root, id)?;
@@ -446,17 +606,8 @@ pub async fn task_action(
         }
         info["parentId"] = json!(id);
         // A successful reply changes the last message. Resolve its retry before checking the topic.
-        if let Some(request) = input["requestId"].as_str().or(input["request_id"].as_str()) {
-          if db(&root)?
-            .query_row(
-              "SELECT EXISTS(SELECT 1 FROM work WHERE caller=?1 AND request=?2)",
-              params![caller, request.trim()],
-              |r| r.get::<_, bool>(0),
-            )
-            .map_err(err)?
-          {
-            return claim(&root, caller, &input, json!({})).map(|(t, _)| t);
-          }
+        if let Some(existing) = replay(&root, caller, &input)? {
+          return Ok(existing);
         }
         if t["kind"] == "employee"
           && employee(&root, field(&t, "employeeId"))?["accountId"] != t["accountId"]
@@ -481,10 +632,19 @@ pub async fn task_action(
   let ctx = context(&snap, uid);
   info["prompt"] = input["prompt"].clone();
   let (t, _) = dispatch(app, mgr, caller, &input, info, Some(ctx), files).await?;
+  if t["autonomous"] == true && t["status"] == "submitted" {
+    let (app, mgr, id) = (app.clone(), mgr.clone(), field(&t, "id").to_owned());
+    tauri::async_runtime::spawn(async move {
+      let _ = follow(app, mgr, id).await;
+    });
+  }
   Ok(t)
 }
 pub async fn run(app: &AppHandle, mgr: &Arc<SessionManager>, action: &str, args: Value) -> Out {
   let root = mgr.app_data_dir().await;
+  if action.starts_with("access_") {
+    return crate::agent_access::handle(&root, action, args);
+  }
   if action.starts_with("studio_") {
     return crate::studio::handle(app, mgr, "board", action, args).await;
   }
@@ -552,6 +712,23 @@ mod tests {
     .is_err());
     assert!(claim(root, "two", &args, json!({})).unwrap().1);
     assert_eq!(list(root).unwrap().len(), 2);
+  }
+  #[test]
+  fn followup_only_continues_explicit_text_choices_within_budget() {
+    let mut t = json!({"kind":"employee","status":"done","choices":["继续","停止"]});
+    assert!(follow_prompt(&t).is_none());
+    t["autonomous"] = json!(true);
+    assert!(follow_prompt(&t).is_some());
+    t["followCount"] = json!(6);
+    assert!(follow_prompt(&t).is_none());
+    t["followCount"] = json!(1);
+    for label in ["同意", "版本一", "发布", "删除", "确认付款"] {
+      t["choices"] = json!(["继续", label]);
+      assert!(follow_prompt(&t).is_none());
+    }
+    t["choices"] = json!(["继续"]);
+    t["status"] = json!("waiting_approval");
+    assert!(follow_prompt(&t).is_none());
   }
   #[test]
   fn follow_up_requires_original_latest_message() {

@@ -262,7 +262,7 @@ pub fn open_path(library: &Path, id: &str) -> Result<PathBuf, String> {
   checked_path(library, &asset)
 }
 
-fn valid_cache_file(file: &str) -> bool {
+pub fn valid_cache_file(file: &str) -> bool {
   // Windows device names still refer to devices when followed by an extension.
   let stem = file.split('.').next().unwrap_or_default().to_ascii_uppercase();
   !stem.is_empty() && !matches!(stem.as_str(), "NUL" | "CON" | "PRN" | "AUX")

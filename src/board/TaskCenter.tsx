@@ -20,9 +20,11 @@ type Task = {
   batchId?: string;
   parentId?: string;
   choices?: string[];
+  turns?: {messageId: string; text: string; followup: string}[];
   result?: {
     content?: string;
     error?: string;
+    archiveWarning?: string;
     media?: { name?: string; kind: string; local_path?: string }[];
     replies?: { sender_name: string; content: string }[];
   };
@@ -144,6 +146,8 @@ function TaskDetail({ task, tasks, disabled, run, open }: {
         {task.parentId && !parents.length && <li>来源任务 {task.parentId}</li>}
         <li><div className="tc-line"><b>任务内容</b><small>{new Date(task.createdAt).toLocaleString("zh-CN")}</small></div>
           <p>{task.prompt}</p></li>
+        {task.turns?.map(turn => <li key={turn.messageId}><p>{turn.text}</p><small>自动跟进 · {turn.followup}</small></li>)}
+        {result?.archiveWarning && <li className="tc-error">{result.archiveWarning}</li>}
         {result?.content && <li><b>任务结果</b><p>{result.content}</p></li>}
         {result?.replies?.map((reply, i) => <li key={i}><b>{reply.sender_name}</b><p>{reply.content}</p></li>)}
         {!!result?.media?.length && <li><b>附件 · {result.media.length}</b>

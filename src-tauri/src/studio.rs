@@ -143,7 +143,7 @@ fn busy(message: &GroupChatMessage) -> bool {
     )
 }
 
-fn account(
+pub fn account(
   accounts: &[AccountRecord],
   chats: &[CueDirectChatRecord],
   requested: &str,

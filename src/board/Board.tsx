@@ -7,8 +7,9 @@ import {
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Tabs from "@radix-ui/react-tabs";
 import { Team } from "./Team";
+import { AgentAccess } from "./AgentAccess";
 import { Studio } from "./Studio";
-import { Archive, ListChecks, Clapperboard } from "lucide-react";
+import { Archive, ListChecks, KeyRound, Clapperboard } from "lucide-react";
 import { Assets } from "./Assets";
 import { TaskCenter } from "./TaskCenter";
 import { Employees } from "./Employees";
@@ -755,7 +756,7 @@ export function Board({
             <BookOpen /><span>团队中心</span>
           </Button>}
           {!demo && ([
-            ["员工", UsersRound], ["任务记录", ListChecks], ["创作台", Clapperboard], ["素材库", Archive],
+            ["员工", UsersRound], ["任务记录", ListChecks], ["创作台", Clapperboard], ["素材库", Archive], ["外部接入", KeyRound],
           ] as const).map(([name, Icon]) => (
             <Button key={name} variant="link" aria-label={name} aria-pressed={page === name}
               onClick={() => { setPage(name); setTeam(false); showDrawer(false); }}>
@@ -917,10 +918,10 @@ export function Board({
           </div>
         )}
       </header>
-      {page === "员工" ? <Employees accounts={rows.map(r => r.account)} dispatch={async (employeeId, prompt, revision) => {
+      {page === "员工" ? <Employees accounts={rows.map(r => r.account)} dispatch={async (employeeId, prompt, revision, autonomous) => {
         const requestId = crypto.getRandomValues(new Uint32Array(4)).join("-");
-        await invoke("board_workspace", {action: "task_create", args: {employeeId, prompt, revision, requestId}});
-      }}/> : page === "任务记录" ? <TaskCenter/> : page === "创作台" ? <Studio accounts={rows.map(r => r.account)}/> : page === "素材库" ? <Assets/> : team ? <Team queue={queue} rows={rows} selected={selected} select={select} query={query} clear={reset} notify={notify} add={add} /> :
+        await invoke("board_workspace", {action: "task_create", args: {employeeId, prompt, revision, requestId, autonomous}});
+      }}/> : page === "任务记录" ? <TaskCenter/> : page === "外部接入" ? <AgentAccess/> : page === "创作台" ? <Studio accounts={rows.map(r => r.account)}/> : page === "素材库" ? <Assets/> : team ? <Team queue={queue} rows={rows} selected={selected} select={select} query={query} clear={reset} notify={notify} add={add} /> :
       <main className="mb-main">
         <div className="mb-heading">
           <h1>{accounts ? "账号管理" : "任务工作台"}</h1>

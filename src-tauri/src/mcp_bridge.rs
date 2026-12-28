@@ -2276,6 +2276,11 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, HashMap<St
       headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
     }
   }
+  let body_limit = if headers.get("authorization").is_some_and(|v| v.starts_with("Bearer mbk_") || v.starts_with("bearer mbk_")) {
+    32 * 1024 * 1024
+  } else {
+    2 * 1024 * 1024
+  };
   let is_chunked = headers
     .get("transfer-encoding")
     .map(|v| {
@@ -2290,7 +2295,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, HashMap<St
     let mut pos = 0usize;
     loop {
       while raw[pos..].windows(2).position(|w| w == b"\r\n").is_none() {
-        if raw.len() > 2 * 1024 * 1024 + 65_536 {
+        if raw.len() > body_limit + 65_536 {
           return Err("请求体过大".to_string());
         }
         let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut tmp))
@@ -2311,7 +2316,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, HashMap<St
       if chunk_len == 0 {
         break;
       }
-      if decoded.len().saturating_add(chunk_len) > 2 * 1024 * 1024 {
+      if decoded.len().saturating_add(chunk_len) > body_limit {
         return Err("请求体过大".to_string());
       }
       while raw.len() < pos + chunk_len + 2 {
@@ -2334,7 +2339,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, HashMap<St
     .get("content-length")
     .and_then(|v| v.parse().ok())
     .unwrap_or(0);
-  if content_len > 2 * 1024 * 1024 {
+  if content_len > body_limit {
     return Err("请求体过大".to_string());
   }
   let mut body = buf[header_end + 4..].to_vec();
@@ -2347,6 +2352,9 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, HashMap<St
       break;
     }
     body.extend_from_slice(&tmp[..n]);
+  }
+  if body.len() < content_len {
+    return Err("请求体未完整结束".to_string());
   }
   body.truncate(content_len);
   Ok((req_line, headers, body))
@@ -2366,6 +2374,11 @@ async fn handle_local_mcp_http(
     .or_else(|| auth_header.strip_prefix("bearer "))
     .map(str::trim)
     .unwrap_or("");
+  // Client keys never fall through to shared desktop-control tools, even after revocation.
+  if presented_token.starts_with("mbk_") || req_line.split_whitespace().nth(1).is_some_and(|p| p.starts_with("/v1/")) {
+    let mime = headers.get("content-type").map(String::as_str).unwrap_or("");
+    return crate::workspace_api::serve(&mut stream, &app, &mgr, presented_token, &req_line, mime, &body).await;
+  }
   if expected_token.is_empty() || !constant_time_eq(presented_token, expected_token) {
     let _ = write_http_response(&mut stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#).await;
     return Ok(());
@@ -2741,4 +2754,61 @@ done
     assert!(stripped.contains("我先查一下账号再派发任务："));
     assert!(stripped.contains("稍等片刻。"));
   }
+}
+
+// Exercise the real parser and both transports on an ephemeral loopback port, with no user accounts.
+#[cfg(all(test,target_os="windows"))]
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn workspace_loopback(){
+  use crate::agent_access;
+  let dir=tempfile::tempdir().unwrap();
+  let root=dir.path();
+  let app=tauri::Builder::<tauri::Wry>::default().any_thread()
+    .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+  let handle=app.handle().clone();
+  let mgr=Arc::new(SessionManager::new(root.to_owned()));
+  let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let base=format!("http://{}",listener.local_addr().unwrap());
+  let server=tokio::spawn(async move {
+    while let Ok((s,_))=listener.accept().await{
+      let _=handle_local_mcp_http(s,handle.clone(),mgr.clone(),"test-legacy",Default::default()).await;
+    }
+  });
+  let key=|scope:&str|agent_access::handle(root,"access_create",json!({"name":"test","scope":scope})).unwrap();
+  let staff=key("staff");let read=key("read");
+  let token=staff["key"].as_str().unwrap();let reader=read["key"].as_str().unwrap();
+  let _ = crate::platform::default_rustls_crypto_provider().install_default();
+  let http=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap();
+  let url=format!("{base}/v1/employees");
+  let profile=json!({"name":"Test Employee","handle":"writer"});
+  for (k,status) in [("test-legacy",401),(reader,403),(token,200)]{
+    let res=http.post(&url).bearer_auth(k).json(&profile).send().await.unwrap();
+    assert_eq!(res.status().as_u16(),status,"{}",res.text().await.unwrap());
+  }
+  let file=format!("{url}/writer/files/SOUL.md");
+  let write=http.put(&file).bearer_auth(token).header("Content-Type","text/plain").body("local profile").send().await.unwrap();
+  assert_eq!(write.status().as_u16(),200,"{}",write.text().await.unwrap());
+  let head=http.head(&file).bearer_auth(token).send().await.unwrap();
+  assert_eq!(head.headers()["content-length"],"13");
+  assert_eq!(http.get(&file).bearer_auth(token).send().await.unwrap().text().await.unwrap(),"local profile");
+  let backup=http.get(format!("{url}/writer/export")).bearer_auth(token).send().await.unwrap().bytes().await.unwrap();
+  assert!(backup.starts_with(b"PK"));
+  let mcp=format!("{base}/mcp");
+  let call=|k:&str,name:&str|http.post(&mcp).bearer_auth(k).json(&json!({"id":1,"method":"tools/call","jsonrpc":"2.0","params":{"name":name,"arguments":{}}}));
+  for tool in ["diehao_list_tasks","task_create","employee_export","muse_asset_content"]{
+    let packet:Value=call(reader,tool).send().await.unwrap().json().await.unwrap();
+    assert_eq!(packet["result"]["isError"],true);
+  }
+  let response:Value=call(reader,"employee_list").send().await.unwrap().json().await.unwrap();
+  assert_eq!(response["result"]["structuredContent"]["employees"][0]["handle"],"writer");
+  if std::env::var_os("MUSE_TEST_CLI").is_some(){
+    let result=std::process::Command::new("node").arg(concat!(env!("CARGO_MANIFEST_DIR"),"/../cli/muse-board.mjs"))
+      .args(["employees","--json"]).env("MUSE_BOARD_MCP_URL",&mcp).env("MUSE_BOARD_MCP_TOKEN",reader)
+      .env("MUSE_BOARD_CONFIG",root.join("cli.json")).output().unwrap();
+    assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("writer"));
+  }
+  agent_access::handle(root,"access_revoke",json!({"id":read["id"]})).unwrap();
+  assert_eq!(call(reader,"employee_list").send().await.unwrap().status().as_u16(),401);
+  server.abort();
 }
