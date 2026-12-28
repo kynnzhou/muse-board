@@ -13,10 +13,10 @@
 
 [前往最新正式版](https://github.com/kynnzhou/muse-board/releases/latest) · [全部版本](https://github.com/kynnzhou/muse-board/releases)
 
-| 系统 | 0.12.3 首次安装 |
+| 系统 | 0.12.4 首次安装 |
 | --- | --- |
-| macOS 13+，Apple 芯片 | [下载 ZIP](https://github.com/kynnzhou/muse-board/releases/download/v0.12.3/Muse-Board-0.12.3-macOS-Apple-Silicon.zip)，解压后将 Muse Board.app 放入「应用程序」 |
-| Windows 10/11 x64 | [安装程序](https://github.com/kynnzhou/muse-board/releases/download/v0.12.3/Muse-Board-0.12.3-Windows-x64-Setup.exe) 或 [免安装 ZIP](https://github.com/kynnzhou/muse-board/releases/download/v0.12.3/Muse-Board-0.12.3-Windows-x64.zip) |
+| macOS 13+，Apple 芯片 | [下载 ZIP](https://github.com/kynnzhou/muse-board/releases/download/v0.12.4/Muse-Board-0.12.4-macOS-Apple-Silicon.zip)，解压后将 Muse Board.app 放入「应用程序」 |
+| Windows 10/11 x64 | [安装程序](https://github.com/kynnzhou/muse-board/releases/download/v0.12.4/Muse-Board-0.12.4-Windows-x64-Setup.exe) 或 [免安装 ZIP](https://github.com/kynnzhou/muse-board/releases/download/v0.12.4/Muse-Board-0.12.4-Windows-x64.zip) |
 
 0.10.x 及更早版本请先保存草稿，等任务结束后从托盘完全退出，再手动升级一次。0.11.0 起可在应用中选择「检查更新」。下载后会校验更新包和版本，确认后安装并重启。Windows 免安装版在线升级后会转为当前用户安装版。
 
