@@ -26,6 +26,27 @@ const commands = {
   accounts: "", swap: "<employee> --to <account> [--merge|--clean]",
   login: "[--key <key|->] [--no-check]", logout: "",
 };
+const descriptions = {
+  status: ["查看服务与权限", "Show service status and permissions"],
+  employees: ["列出员工", "List employees"],
+  employee: ["查看员工资料", "Show an employee"],
+  assign: ["派发任务，重试时复用请求编号", "Assign a task and reuse its request ID on retry"],
+  task: ["查看任务和回复选项", "Show a task and reply options"],
+  wait: ["等待并输出任务结果", "Wait for the task and print its answer"],
+  reply: ["发送追问或选择一项回复", "Send a follow-up or pick an option"],
+  cancel: ["请求取消任务", "Request cancellation"],
+  rerun: ["重新派发任务", "Run a task again"],
+  tasks: ["按员工或状态查询任务", "List tasks by employee or status"],
+  sync: ["从绑定账号同步档案", "Sync the profile from the linked account"],
+  files: ["列出档案文件", "List profile files"],
+  cat: ["输出文件原始内容", "Print the original file bytes"],
+  export: ["导出当前档案或指定快照", "Export the current profile or a snapshot"],
+  import: ["从 ZIP 新建未绑定员工", "Create an unbound employee from a ZIP"],
+  accounts: ["列出账号", "List accounts"],
+  swap: ["更换绑定账号", "Change the linked account"],
+  login: ["保存本机连接配置", "Save the local connection settings"],
+  logout: ["删除本机连接配置", "Remove the local connection settings"],
+};
 const options = {};
 for (const name of "help version json wait clean merge force no-check".split(" ")) options[name] = { type: "boolean" };
 for (const name of "url lang key title timeout request-id employee status limit before out snapshot name to pick".split(" ")) {
@@ -75,7 +96,8 @@ function parse() {
     flags[name] = +n;
   }
   if (cmd === "swap" && (!flags.to || (flags.merge && flags.clean))) usage("Use --to and at most one of --merge, --clean");
-  if (flags["request-id"]?.length > 100) usage("--request-id exceeds 100 characters");
+  if (flags["request-id"] && !/^[ -~]{1,100}$/.test(flags["request-id"])) usage("--request-id needs 1 to 100 printable ASCII characters");
+  if (flags.title?.length > 120) usage("--title exceeds 120 characters");
   return { cmd, args, flags };
 }
 
@@ -121,6 +143,7 @@ async function readKey(key) {
 function message(value) {
   const text = value === "-" ? readFileSync(0, "utf8").replace(/\r?\n$/, "") : value;
   if (!text.trim()) usage("Empty message");
+  if (text.length > 32000) usage("Message exceeds 32000 characters");
   return text;
 }
 
@@ -133,10 +156,15 @@ function decode(data) {
 
 function choices(task) {
   const items = task.choices ?? task.result?.choices ?? [];
-  return (Array.isArray(items) ? items : items.options ?? [])
-    .flatMap(item => item?.options ?? item)
+  const groups = Array.isArray(items) ? items : [items];
+  return groups.flatMap(item => Array.isArray(item?.options) ? item.options : item?.options === undefined ? [item] : [])
     .map(item => typeof item === "string" ? item : item?.label)
     .filter(label => typeof label === "string" && label.trim());
+}
+
+function canReply(task) {
+  if (task.actions == null) return success.includes(task.status);
+  return Array.isArray(task.actions) && task.actions.includes("reply");
 }
 
 function asTask(data) {
@@ -159,7 +187,9 @@ function showTask(task, detail = false) {
   if (text) console.log(text);
   const media = result.media ?? result.files;
   if (media?.length) console.error(JSON.stringify(media));
-  choices(task).forEach((label, i) => console.error((i + 1) + ". " + label));
+  const options = choices(task);
+  options.forEach((label, i) => console.error((i + 1) + ". " + label));
+  if (options.length && canReply(task)) console.error("muse-board reply " + code + " --pick <n>");
 }
 
 const success = ["done", "completed", "succeeded", "waiting_reply", "waiting_input"];
@@ -168,7 +198,7 @@ const ended = [...success, "failed", "error", "cancelled", "canceled", "needs_re
 async function waitFor(call, code, timeout, task) {
   const end = timeout == null ? Infinity : performance.now() + timeout * 1000;
   if (timeout === 0 && !task) {
-    try { task = asTask(await call("task_get", { code }, 5000)); }
+    try { task = asTask(await call("task_get", { task: code }, 5000)); }
     catch (error) { if (error.name !== "TimeoutError") throw error; }
   }
   while (!ended.includes(task?.status)) {
@@ -178,7 +208,7 @@ async function waitFor(call, code, timeout, task) {
     const requestLimit = (seconds + 10) * 1000;
     const start = performance.now();
     try {
-      const result = await call("task_wait", { code, timeout_seconds: seconds }, Math.ceil(Math.min(remaining, requestLimit)));
+      const result = await call("task_wait", { task: code, timeout_seconds: seconds }, Math.ceil(Math.min(remaining, requestLimit)));
       task = asTask(result);
     } catch (error) {
       if (error.name === "TimeoutError" && remaining <= requestLimit) break;
@@ -204,8 +234,9 @@ async function main() {
       const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
       return print({ version }, version);
     }
-    const lang = f.lang ?? env.MUSE_BOARD_LANG ?? env.MUSE4AI_LANG ?? env.LANG ?? "en";
-    const [heading, hint] = /^zh/i.test(lang) ? ["用法", [
+    const lang = f.lang ?? env.MUSE_BOARD_LANG ?? env.MUSE4AI_LANG ?? env.LC_ALL ?? env.LC_MESSAGES ?? env.LANG ?? "en";
+    const zh = /^zh/i.test(lang);
+    const [heading, hint] = zh ? ["用法", [
       "用 - 从标准输入读取正文。reply 可传文本或从 1 开始的 --pick 序号。",
       "--wait 等待结果，--timeout 以秒计。Ctrl+C 只停止等待。",
       "export -o - 将 ZIP 写入标准输出。swap 默认 --merge，--clean 可能删除文件。",
@@ -215,7 +246,9 @@ async function main() {
       "export -o - writes ZIP to stdout. swap defaults to --merge. --clean may delete files.",
     ]];
     console.log(heading + ": muse-board <command> [--json] [--url <url>] [--lang en|zh] [-h] [-V]");
-    for (const [name, syntax] of Object.entries(commands)) console.log("  " + name + " " + syntax);
+    for (const [name, syntax] of Object.entries(commands)) {
+      console.log("  " + name + " " + syntax + "  " + descriptions[name][zh ? 0 : 1]);
+    }
     console.log(hint.join("\n"));
     return;
   }
@@ -254,10 +287,10 @@ async function main() {
       return list(data, "tasks", t => [t.code ?? t.id, t.employee?.handle ?? t.employeeId, t.status, t.title ?? t.prompt]);
     }
     case "task": {
-      const data = await call("task_get", { code: ref });
+      const data = await call("task_get", { task: ref });
       return json ? print(data) : showTask(asTask(data), true);
     }
-    case "cancel": return print(await call("task_cancel", { code: ref }));
+    case "cancel": return print(await call("task_cancel", { task: ref }));
     case "wait": return waitFor(call, ref, f.timeout);
     case "assign":
     case "reply":
@@ -269,13 +302,12 @@ async function main() {
       } else if (cmd === "reply") {
         let text;
         if (f.pick) {
-          const latest = asTask(await call("task_get", { code: ref }));
-          const allowed = latest.actions?.includes("reply") ?? success.includes(latest.status);
+          const latest = asTask(await call("task_get", { task: ref }));
           text = choices(latest)[f.pick - 1];
-          if (!allowed || !text) usage("That option is unavailable. Check muse-board task " + ref);
+          if (!canReply(latest) || !text) usage("That option is unavailable. Check muse-board task " + ref);
         } else text = message(value);
-        data = await call("task_reply", { code: ref, message: text });
-      } else data = await call("task_rerun", { code: ref });
+        data = await call("task_reply", { task: ref, message: text });
+      } else data = await call("task_rerun", { task: ref });
       const task = asTask(data);
       const code = task.code ?? task.id;
       return f.wait ? waitFor(call, code, f.timeout, task) : print(data, code);

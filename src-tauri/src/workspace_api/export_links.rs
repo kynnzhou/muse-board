@@ -50,7 +50,7 @@ impl ExportLinks {
 
   pub(super) fn issue(
     &self,
-    port: u16,
+    origin: &str,
     issuer: &str,
     employee: &Value,
     snapshot: Option<&str>,
@@ -86,7 +86,7 @@ impl ExportLinks {
       query.append_pair("snapshot", sid);
     }
     let target = format!("/v1/employees/{id}/export?{}", query.finish());
-    let url = format!("http://127.0.0.1:{port}{target}");
+    let url = format!("{origin}{target}");
     self.prune();
     let mut tickets = self.0.lock().map_err(|_| "下载服务不可用")?;
     if tickets.len() >= MAX_LINKS
@@ -147,8 +147,8 @@ fn reserve(root: &Path, issuer: &str) -> rusqlite::Result<Option<bool>> {
   )?;
   let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
   let active: bool = tx.query_row(
-    "SELECT EXISTS(SELECT 1 FROM clients WHERE id=?1 AND revoked IS NULL AND digest IS NOT NULL AND scope='staff')",
-    [issuer], |r| r.get(0))?;
+    "SELECT EXISTS(SELECT 1 FROM clients c LEFT JOIN grants g ON g.client=c.id WHERE id=?1 AND revoked IS NULL AND digest IS NOT NULL AND scope='staff' AND (g.client IS NULL OR g.expires>?2))",
+    rusqlite::params![issuer,now_ms() as i64], |r| r.get(0))?;
   if !active {
     return Ok(None);
   }
@@ -195,7 +195,7 @@ mod tests {
     let zip = super::super::archive(&result).unwrap();
     let link = links
       .issue(
-        19732,
+        "http://127.0.0.1:19732",
         key["id"].as_str().unwrap(),
         &employee,
         Some("x+y &z"),

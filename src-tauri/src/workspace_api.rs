@@ -26,7 +26,7 @@ struct Client<'a> {
   id: &'a str,
   scope: &'a str,
   links: &'a ExportLinks,
-  port: u16,
+  origin: &'a str,
 }
 fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
   let val = field(args, key).trim();
@@ -265,7 +265,7 @@ impl Client<'_> {
     let snapshot = args["snapshot_id"].as_str().map(str::to_owned);
     let exported = employee_api::handle(self.app, self.mgr, "employee_export", args).await?;
     let zip = archive(&exported)?;
-    self.links.issue(self.port, self.id, employee, snapshot.as_deref(), zip)
+    self.links.issue(self.origin, self.id, employee, snapshot.as_deref(), zip)
   }
   async fn call(&self, action: &str, args: Value, transport: &str) -> Out {
     if !authorized(self.scope, action, transport == "MCP") || !args.is_object() {
@@ -350,11 +350,22 @@ async fn rest(
   target: &str,
   mime: &str,
   body: &[u8],
+  idempotency_key: Option<&str>,
 ) -> Result<(), String> {
   let head = method == "HEAD";
-  let input = if method == "PUT" && mime.split(';').next().unwrap_or("").trim() == "application/octet-stream" {
+  let mut input = if method == "PUT" && mime.split(';').next().unwrap_or("").trim() == "application/octet-stream" {
     json!({"base64":STANDARD.encode(body)})
   } else { rest_body(body, mime)? };
+  // The original CLI retries POST /v1/tasks with a header instead of a JSON field.
+  // Normalize before routing so both forms share validation and the same durable claim.
+  if method == "POST" && target.split('?').next() == Some("/v1/tasks") {
+    if let (Some(key), Some(fields)) = (idempotency_key, input.as_object_mut()) {
+      if fields.get("request_id").is_some_and(|value| value != key) {
+        return Err("Idempotency-Key 与 request_id 不一致".into());
+      }
+      fields.insert("request_id".into(), json!(key));
+    }
+  }
   let (action, args) = workspace_rest::route(method, target, input)?;
   let result = if action == "_response" {
     args
@@ -445,10 +456,12 @@ pub async fn serve(
   app: &AppHandle,
   mgr: &Arc<SessionManager>,
   links: &ExportLinks,
+  origin: &str,
   token: &str,
   line: &str,
   mime: &str,
   body: &[u8],
+  idempotency_key: Option<&str>,
 ) -> Result<(), String> {
   let mut parts = line.split_whitespace();
   let method = parts.next().unwrap_or("");
@@ -466,15 +479,11 @@ pub async fn serve(
     };
     return send(stream, status, JSON, json!({"error":error}).to_string().as_bytes(), false).await;
   }
-  let Some((id, scope)) = agent_access::authenticate(&root, token) else {
-    return send(
-      stream,
-      "401 Unauthorized",
-      JSON,
-      br#"{"error":"unauthorized or rate limited"}"#,
-      head,
-    )
-    .await;
+  let Some((id, scope)) = agent_access::authenticate_at(&root, token, origin) else {
+    if target == "/mcp" {
+      return stream.write_all(agent_access::oauth::challenge(origin).as_bytes()).await.map_err(|e|e.to_string());
+    }
+    return send(stream, "401 Unauthorized", JSON, br#"{"error":"unauthorized or rate limited"}"#, head).await;
   };
   let c = Client {
     app,
@@ -483,10 +492,10 @@ pub async fn serve(
     id: &id,
     scope: &scope,
     links,
-    port: stream.local_addr().map_err(|e| e.to_string())?.port(),
+    origin,
   };
   let result = if target.starts_with("/v1/") {
-    rest(stream, &c, method, target, mime, body).await
+    rest(stream, &c, method, target, mime, body, idempotency_key).await
   } else if target == "/mcp" && method == "POST" {
     match rpc(&c, body).await {
       Ok(Value::Null) => send(stream, "202 Accepted", JSON, b"", false).await,

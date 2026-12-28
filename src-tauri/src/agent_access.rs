@@ -16,6 +16,9 @@ const WINDOW_MS: i64 = 60_000;
 const PREFIX: &str = "mbk_";
 const SCOPES: [&str; 3] = ["read", "generate", "staff"];
 
+#[path = "agent_oauth.rs"]
+pub(crate) mod oauth;
+
 /// Unknown permissions fail closed on either side of the check.
 pub fn allows(scope: &str, required: &str) -> bool {
   let rank = |s: &str| SCOPES.iter().position(|&v| v == s);
@@ -39,6 +42,10 @@ fn db(root: &Path) -> rusqlite::Result<Connection> {
      );
      CREATE TABLE IF NOT EXISTS hits(client TEXT NOT NULL REFERENCES clients(id), at INTEGER NOT NULL);
      CREATE INDEX IF NOT EXISTS hits_by_client ON hits(client,at);
+     CREATE TABLE IF NOT EXISTS grants(
+       client TEXT PRIMARY KEY REFERENCES clients(id), app TEXT NOT NULL, issuer TEXT NOT NULL,
+       expires INTEGER NOT NULL, refresh BLOB UNIQUE, deadline INTEGER NOT NULL
+     );
      CREATE TABLE IF NOT EXISTS audit(
        client TEXT NOT NULL REFERENCES clients(id), operation TEXT NOT NULL,
        success INTEGER NOT NULL, at INTEGER NOT NULL
@@ -87,6 +94,7 @@ fn manage(root: &Path, action: &str, args: Value) -> Result<Value, Box<dyn std::
   std::fs::create_dir_all(root)?;
   let mut conn = db(root)?;
   match action {
+    "access_pending" | "access_decide" => oauth::desktop(root, action, &args),
     "access_create" => {
       let name = args["name"].as_str().unwrap_or("").trim();
       let scope = args["scope"].as_str().unwrap_or("");
@@ -129,17 +137,19 @@ fn manage(root: &Path, action: &str, args: Value) -> Result<Value, Box<dyn std::
         return Err("密钥不存在或已撤销，请刷新列表".into());
       }
       tx.execute("DELETE FROM hits WHERE client=?1", [id])?;
+      tx.execute("UPDATE grants SET refresh=NULL WHERE client=?1", [id])?;
       record(&tx, id, "access_revoke", true, at)?;
       tx.commit()?;
       Ok(json!(true))
     }
     "access_list" => {
       let mut stmt = conn.prepare(
-        "SELECT id,name,scope,created,revoked,last_used FROM clients ORDER BY rowid DESC",
+        "SELECT id,name,scope,created,revoked,last_used,issuer,expires,deadline FROM clients c LEFT JOIN grants g ON g.client=c.id ORDER BY c.rowid DESC",
       )?;
       let clients=stmt.query_map([],|r| Ok(json!({
         "id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"scope":r.get::<_,String>(2)?,
-        "createdAt":r.get::<_,i64>(3)?,"revokedAt":r.get::<_,Option<i64>>(4)?,"lastUsedAt":r.get::<_,Option<i64>>(5)?
+        "createdAt":r.get::<_,i64>(3)?,"revokedAt":r.get::<_,Option<i64>>(4)?,"lastUsedAt":r.get::<_,Option<i64>>(5)?,
+        "issuer":r.get::<_,Option<String>>(6)?,"expiresAt":r.get::<_,Option<i64>>(7)?,"refreshUntil":r.get::<_,Option<i64>>(8)?
       })))?.collect::<rusqlite::Result<Vec<_>>>()?;
       let config = endpoint(root);
       Ok(json!({"clients":clients,"limitPerMinute":LIMIT,
@@ -168,7 +178,12 @@ pub fn handle(root: &Path, action: &str, args: Value) -> Result<Value, String> {
   })
 }
 
+#[cfg(test)]
 fn admit(root: &Path, token: &str, at: i64) -> rusqlite::Result<Option<(String, String)>> {
+  admit_at(root, token, at, "")
+}
+
+fn admit_at(root: &Path, token: &str, at: i64, issuer: &str) -> rusqlite::Result<Option<(String, String)>> {
   if token.len() != PREFIX.len() + 43 || !token.starts_with(PREFIX) {
     return Ok(None);
   }
@@ -178,8 +193,8 @@ fn admit(root: &Path, token: &str, at: i64) -> rusqlite::Result<Option<(String, 
   let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
   let found = tx
     .query_row(
-      "SELECT id,scope FROM clients WHERE digest=?1 AND revoked IS NULL",
-      [&digest[..]],
+      "SELECT id,scope FROM clients c LEFT JOIN grants g ON g.client=c.id WHERE digest=?1 AND revoked IS NULL AND (g.client IS NULL OR (g.issuer=?2 AND g.expires>?3))",
+      params![&digest[..],issuer,at],
       |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
     )
     .optional()?;
@@ -219,11 +234,16 @@ fn admit(root: &Path, token: &str, at: i64) -> rusqlite::Result<Option<(String, 
 }
 
 pub fn active(root: &Path, id: &str) -> bool {
-  db(root).and_then(|conn|conn.query_row("SELECT EXISTS(SELECT 1 FROM clients WHERE id=?1 AND revoked IS NULL AND scope IN ('generate','staff'))",[id],|row|row.get(0))).unwrap_or(false)
+  db(root).and_then(|conn|conn.query_row("SELECT EXISTS(SELECT 1 FROM clients c LEFT JOIN grants g ON g.client=c.id WHERE id=?1 AND revoked IS NULL AND scope IN ('generate','staff') AND (g.client IS NULL OR g.expires>?2))",params![id,now()],|row|row.get(0))).unwrap_or(false)
 }
 
+#[cfg(test)]
 pub fn authenticate(root: &Path, token: &str) -> Option<(String, String)> {
   admit(root, token, now()).ok().flatten()
+}
+
+pub fn authenticate_at(root: &Path, token: &str, issuer: &str) -> Option<(String, String)> {
+  admit_at(root, token, now(), issuer).ok().flatten()
 }
 
 pub fn log(root: &Path, id: &str, operation: &str, success: bool) {

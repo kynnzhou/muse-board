@@ -23,6 +23,24 @@
   border-radius: 12px;
   padding: 16px 18px;
 }
+.aa-request {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--mb-stroke);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.aa-request small {
+  user-select: text;
+  -webkit-user-select: text;
+}
+.aa-request strong code {
+  color: var(--mb-blue);
+  font-size: 18px;
+  letter-spacing: 0.1em;
+}
 .aa-guide .aa-row > svg,
 .aa-guide summary {
   color: var(--mb-blue);

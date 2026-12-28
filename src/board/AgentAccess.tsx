@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -10,18 +10,23 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { Button } from "./Button";
+import { getLanguage, tBackend } from "../i18n";
+import { AgentSkill } from "./AgentSkill";
+import { AgentRemote } from "./AgentRemote";
 import "./team.css";
 import "./agent-access.css";
 
-const permissions = {
-  read: ["只读", "查看允许访问的状态和结果，不能派发任务或修改资料。"],
-  generate: ["生成", "包含只读权限，可创建和取消任务，可能消耗账号额度。"],
+const text = (zh: string, en: string) => getLanguage() === "en" ? en : zh;
+const scopes = () => ({
+  read: [text("只读", "Read only"), text("查看允许访问的状态和结果，不能派发任务或修改资料。", "View permitted status and results without sending tasks or editing profiles.")],
+  generate: [text("生成", "Generate"), text("包含只读权限，可创建和取消任务，可能消耗账号额度。", "Includes read access. Can create and cancel tasks, which may use account credits.")],
   staff: [
-    "员工管理",
-    "包含生成权限，还能修改员工档案和绑定。只授权给可信客户端。",
+    text("员工管理", "Staff"),
+    text("包含生成权限，还能修改员工档案和绑定。只授权给可信客户端。", "Includes generation and editing employee profiles and bindings. Grant only to trusted apps."),
   ],
-};
-type Scope = keyof typeof permissions;
+});
+type Scope = keyof ReturnType<typeof scopes>;
+type Request = {id: string; name: string; scope: Scope; redirect: string; issuer: string; expiresAt: number; approved: boolean};
 type Client = {
   id: string;
   name: string;
@@ -29,6 +34,9 @@ type Client = {
   createdAt: number;
   lastUsedAt: number | null;
   revokedAt: number | null;
+  issuer?: string;
+  expiresAt?: number;
+  refreshUntil?: number;
 };
 type Settings = {
   endpoint: string | null;
@@ -41,16 +49,19 @@ type Modal =
   | { kind: "create" }
   | { kind: "revoke"; client: Client }
   | { kind: "key"; key: string };
-const operations: Record<string, string> = {
-  access_create: "生成密钥",
-  access_revoke: "撤销密钥",
-  rate_limit: "超过调用上限",
-  redacted: "已隐藏操作名",
-};
+const operations = (): Record<string, string> => ({
+  oauth_connect: text("授权应用", "App connected"),
+  oauth_refresh: text("刷新授权", "Token refreshed"),
+  oauth_revoke: text("撤销授权", "App disconnected"),
+  access_create: text("生成密钥", "Create key"),
+  access_revoke: text("撤销密钥", "Revoke key"),
+  rate_limit: text("超过调用上限", "Rate limited"),
+  redacted: text("已隐藏操作名", "Redacted"),
+});
 const time = (at: number) =>
-  new Date(at).toLocaleString("zh-CN", { hour12: false });
+  new Date(at).toLocaleString(getLanguage(), { hour12: false });
 function access<T>(
-  action: "access_list" | "access_create" | "access_revoke" | "access_audit",
+  action: "access_list" | "access_create" | "access_revoke" | "access_audit" | "access_pending" | "access_decide",
   args: object = {},
 ) {
   return invoke<T>("board_workspace", { action, args });
@@ -60,27 +71,81 @@ function CopyValue({ value, label }: { value: string; label: string }) {
   async function copy() {
     try {
       await navigator.clipboard.writeText(value);
-      setStatus("已复制");
+      setStatus(text("已复制", "Copied"));
     } catch {
-      setStatus("请选中文字手动复制");
+      setStatus(text("请选中文字手动复制", "Select the text and copy it manually"));
     }
   }
   return (
     <div className="aa-row">
       <code>{value}</code>
       <Button onClick={copy}>
-        {status === "已复制" ? <Check /> : <Copy />}
-        {"复制" + label}
+        {status === text("已复制", "Copied") ? <Check /> : <Copy />}
+        {text("复制", "Copy ") + label}
       </Button>
       {status && <small role="status">{status}</small>}
     </div>
   );
 }
 
+function Consent({ reload }: {reload: () => void}) {
+  const [pending, setPending] = useState<Request[]>([]);
+  const [pin, setPin] = useState<{id: string; value: string}>();
+  const [busy, setBusy] = useState(false);
+  const [issue, setIssue] = useState(false);
+  useEffect(() => {
+    let live = true;
+    let timer: number;
+    async function poll() {
+      try {
+        const rows = await access<Request[]>("access_pending");
+        if (!live) return;
+        if (pin && !rows.some(r => r.id === pin.id)) {
+          setPin(undefined);
+          reload();
+        }
+        setPending(rows);
+        setIssue(false);
+      } catch { if (live) setIssue(true); }
+      if (live) timer = window.setTimeout(poll, 3000);
+    }
+    void poll();
+    return () => { live = false; window.clearTimeout(timer); };
+  }, [pin, reload]);
+  async function decide(id: string, allow: boolean) {
+    setBusy(true);
+    try {
+      const result = await access<{pin?: string}>("access_decide", {id, allow});
+      if (result.pin) setPin({id, value: result.pin});
+      else setPin(previous => previous?.id === id ? undefined : previous);
+      if (!allow) setPending(rows => rows.filter(r => r.id !== id));
+    } catch {setIssue(true);} finally {setBusy(false);}
+  }
+  return <section className="aa-guide">
+    <b>{text("OAuth 应用授权", "OAuth app authorization")}</b>
+    <small>{text("在客户端选择 OAuth 并连接上方地址。仅批准自己发起且编号、权限与回调地址一致的请求。", "Choose OAuth in your client and connect to the address above. Only approve requests you started after checking the ID, scope and callback.")}</small>
+    {issue && <small role="alert">{text("无法更新授权请求，请刷新。", "Could not update requests. Refresh and retry.")}</small>}
+    {pending.map(r => <article key={r.id} className="aa-request">
+      <b>{r.name} · <code>{r.id.slice(0,8)}</code></b>
+      <small>{r.issuer} → {r.redirect}</small>
+      <span>{scopes()[r.scope][0]} · {scopes()[r.scope][1]}</span>
+      <small>{text("申请有效至 ", "Request expires ")}{time(r.expiresAt)}</small>
+      <div className="aa-row">
+        {pin?.id === r.id ? <strong role="status">{text("在原授权页输入 ", "Enter on the original page ")}<code>{pin.value}</code></strong> :
+          <Button disabled={busy} onClick={() => decide(r.id, true)}>{r.approved ? text("重新生成配对码", "Replace code") : text("批准并显示配对码", "Approve and show code")}</Button>}
+        <Button disabled={busy} onClick={() => decide(r.id, false)}>{text("拒绝", "Deny")}</Button>
+      </div>
+    </article>)}
+  </section>;
+}
+
 export function AgentAccess() {
+  const permissions = scopes();
+  const events = operations();
   const [settings, setSettings] = useState<Settings>();
   const [audit, setAudit] = useState<Entry[]>([]);
   const [revision, refresh] = useState(0);
+  const reload = useCallback(() => refresh(n => n + 1), []);
   const [loading, setLoading] = useState(true);
   const [error, fail] = useState("");
   const [saving, setSaving] = useState(false);
@@ -103,7 +168,7 @@ export function AgentAccess() {
         }
       })
       .catch((err) => {
-        if (active) fail(String(err));
+        if (active) fail(tBackend(String(err)));
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -136,7 +201,7 @@ export function AgentAccess() {
         refresh((n) => n + 1);
       }
     } catch (err) {
-      fail(String(err));
+      fail(tBackend(String(err)));
     } finally {
       setSaving(false);
     }
@@ -147,11 +212,11 @@ export function AgentAccess() {
     <>
       <main className="mb-main mb-team aa-main">
         <div className="mb-heading">
-          <h1>Agent 连接</h1>
+          <h1>{text("外部接入", "External access")} </h1>
           <div className="aa-row">
             <Button
               variant="icon"
-              aria-label="刷新连接设置"
+              aria-label={text("刷新连接设置", "Refresh connections")}
               disabled={loading}
               onClick={() => refresh((n) => n + 1)}
             >
@@ -168,96 +233,84 @@ export function AgentAccess() {
               }}
             >
               <Plus />
-              新建密钥
+              {text("新建密钥", "New key")}
             </Button>
           </div>
         </div>
-        {error && !modal && <p role="alert">{error} 请刷新连接设置。</p>}
-        {loading && <p role="status">正在读取本机连接设置…</p>}
+        {error && !modal && <p role="alert">{error} {text("请刷新连接设置。", "Refresh the connection settings.")}</p>}
+        {loading && <p role="status">{text("正在读取本机连接设置…", "Loading connections…")} </p>}
         {settings && (
           <>
             <div className="aa-guide">
               <div className="aa-row">
                 <ShieldCheck />
-                <b>本机 MCP</b>
+                <b>{text("本机 MCP", "Local MCP")} </b>
                 <small>
                   {settings.enabled === null
-                    ? "未读取到端口配置"
+                    ? text("未读取到端口配置", "Port unknown")
                     : settings.enabled
-                      ? "设置已启用"
-                      : "设置未启用"}
+                      ? text("设置已启用", "Enabled")
+                      : text("设置未启用", "Disabled")}
                 </small>
               </div>
               {settings.endpoint && (
                 <CopyValue
                   key={settings.endpoint}
                   value={settings.endpoint}
-                  label="地址"
+                  label={text("地址", "endpoint")}
                 />
               )}
               <details open={!settings.enabled || !clients.length}>
-                <summary>连接指南</summary>
+                <summary>{text("连接指南", "Connection guide")} </summary>
                 <ol>
-                  <li>
-                    在设置中启用「本地 MCP
-                    Server」，确认服务显示运行中，再刷新本页。
-                  </li>
-                  <li>
-                    为每个客户端单独生成密钥。优先选择只读，按需授予生成或员工管理权限。
-                  </li>
-                  <li>
-                    在本机客户端选择 HTTP
-                    MCP，填入上方地址。将密钥保存到客户端的 Bearer
-                    令牌字段，或设置请求头{" "}
-                    <code>Authorization: Bearer &lt;密钥&gt;</code>
-                    。不要将密钥写入网址。
-                  </li>
-                  <li>
-                    连接后执行 <code>tools/list</code>
-                    ，刷新调用记录。若密钥丢失，撤销旧密钥后重新生成。
-                  </li>
+                  <li>{text("在设置中启用本地 MCP Server，确认运行后刷新本页。", "Enable Local MCP Server in Settings. Refresh here once it is running.")}</li>
+                  <li>{text("每个客户端使用单独密钥，优先授予只读权限。", "Use one key per client and start with read-only access.")}</li>
+                  <li>{text("选择 HTTP MCP。将密钥放在 Bearer 字段，切勿写入网址。", "Choose HTTP MCP. Use the Bearer field and keep keys out of URLs.")} <code>Authorization: Bearer &lt;key&gt;</code></li>
+                  <li>{text("连接后执行 tools/list 并检查调用记录。丢失密钥时先撤销再新建。", "Run tools/list and check Activity. Revoke lost keys before replacing them.")}</li>
                 </ol>
               </details>
             </div>
+            <Consent reload={reload} />
+            <AgentRemote />
+            <AgentSkill />
             <div className="team-tabs">
               <button
                 type="button"
                 aria-pressed={!history}
                 onClick={() => viewHistory(false)}
               >
-                调用方 <span>{clients.length}</span>
+                {text("调用方 ", "Clients ")} <span>{clients.length}</span>
               </button>
               <button
                 type="button"
                 aria-pressed={history}
                 onClick={() => viewHistory(true)}
               >
-                调用记录
+                {text("调用记录", "Activity")}
               </button>
             </div>
             {history ? (
               <>
                 <small>
-                  最近 100
-                  条记录，仅包含调用方、操作、时间和结果。相同调用方在一分钟内的限流事件合并显示。
+                  {text("仅显示最近 100 次操作及结果，每分钟合并同一调用方的限流事件。", "Last 100 events. Rate limits are grouped by client per minute.")}
                 </small>
                 <div className="aa-table">
-                  {!audit.length && <p>暂无调用记录</p>}
+                  {!audit.length && <p>{text("暂无调用记录", "No activity yet")} </p>}
                   {audit.map((row, i) => (
                     <div className="aa-event" key={i}>
                       <div>
-                        <b>{labels.get(row.id) ?? "未知调用方"}</b>
+                        <b>{labels.get(row.id) ?? text("未知调用方", "Unknown client")}</b>
                         <small>
                           {row.id.slice(-8)} · {time(row.at)}
                         </small>
                       </div>
                       <code>
-                        {Object.hasOwn(operations, row.operation)
-                          ? operations[row.operation]
+                        {Object.hasOwn(events, row.operation)
+                          ? events[row.operation]
                           : row.operation}
                       </code>
                       <span className={row.success ? "aa-ok" : "aa-denied"}>
-                        {row.success ? "成功" : "失败"}
+                        {row.success ? text("成功", "Success") : text("失败", "Failed")}
                       </span>
                     </div>
                   ))}
@@ -266,45 +319,45 @@ export function AgentAccess() {
             ) : (
               <>
                 <small>
-                  每把密钥在连续 60 秒内最多认证 {settings.limitPerMinute}{" "}
-                  次。更换权限时请生成新密钥并撤销旧密钥。
+                  {text("每个连接在连续 60 秒内的认证上限为 ", "Authentication limit per connection in 60 seconds is ")}{settings.limitPerMinute}
                 </small>
                 {!clients.length ? (
                   <div className="team-empty">
                     <KeyRound />
-                    <b>还没有调用方</b>
-                    <p>点击「新建密钥」为第一个客户端授权。</p>
+                    <b>{text("还没有调用方", "No clients yet")} </b>
+                    <p>{text("点击「新建密钥」为第一个客户端授权。", "Create a key to authorize your first client.")} </p>
                   </div>
                 ) : (
                   <div className="aa-table">
                     {clients.map((c) => (
                       <div key={c.id} className="aa-client">
                         <div>
-                          <b>{c.name}</b>
+                          <b>{c.name}{c.issuer && " · OAuth"}</b>
+                          {c.issuer && <small>{c.issuer} · {text("令牌到期 ", "Token expires ")}{time(c.expiresAt!)} · {text("可刷新至 ", "Renew until ")}{time(c.refreshUntil!)}</small>}
                           <small>
-                            {c.id.slice(-8)} · 创建于 {time(c.createdAt)}
+                            {c.id.slice(-8)}{text(" · 创建于 ", " · Created ")} {time(c.createdAt)}
                           </small>
                         </div>
-                        <span>{permissions[c.scope]?.[0] ?? "未知权限"}</span>
+                        <span>{permissions[c.scope]?.[0] ?? text("未知权限", "Unknown scope")}</span>
                         <small>
                           {c.revokedAt
-                            ? "撤销于 " + time(c.revokedAt)
+                            ? text("撤销于 ", "Revoked ") + time(c.revokedAt)
                             : c.lastUsedAt
-                              ? "上次认证 " + time(c.lastUsedAt)
-                              : "尚未使用"}
+                              ? text("上次认证 ", "Last used ") + time(c.lastUsedAt)
+                              : text("尚未使用", "Unused")}
                         </small>
                         {c.revokedAt ? (
-                          <small>已撤销</small>
+                          <small>{text("已撤销", "Revoked")} </small>
                         ) : (
                           <Button
                             disabled={loading}
-                            aria-label={"撤销 " + c.name + " " + c.id.slice(-8)}
+                            aria-label={text("撤销 ", "Revoke ") + c.name + " " + c.id.slice(-8)}
                             onClick={() => {
                               fail("");
                               show({ kind: "revoke", client: c });
                             }}
                           >
-                            撤销
+                            {text("撤销", "Revoke")}
                           </Button>
                         )}
                       </div>
@@ -333,25 +386,25 @@ export function AgentAccess() {
           >
             <Dialog.Title>
               {modal.kind === "create"
-                ? "新建密钥"
+                ? text("新建密钥", "New key")
                 : modal.kind === "key"
-                  ? "请保存密钥"
-                  : "撤销密钥"}
+                  ? text("请保存密钥", "Save this key")
+                  : text("撤销连接", "Revoke access")}
             </Dialog.Title>
             <Dialog.Description>
               {modal.kind === "create"
-                ? "使用容易区分的名称，例如开发机上的编辑器。"
+                ? text("使用容易区分的名称，例如开发机上的编辑器。", "Use a descriptive name, such as your desktop editor.")
                 : modal.kind === "key"
                   ? name.trim() +
                     " · " +
                     permissions[scope][0] +
-                    "。密钥仅显示这一次，关闭后无法再次查看。"
-                  : "撤销后，此密钥无法再通过认证。其他调用方不受影响。"}
+                    text("。密钥仅显示这一次，关闭后无法再次查看。", ". Save this key now. It will only be shown once.")
+                  : text("立即停止此调用方的访问和授权刷新，不影响其他连接。", "This client will immediately lose access and cannot renew it. Other clients are unaffected.")}
             </Dialog.Description>
             {modal.kind === "create" && (
               <>
                 <label>
-                  调用方名称
+                  {text("调用方名称", "Client name")}
                   <input
                     autoComplete="off"
                     value={name}
@@ -360,7 +413,7 @@ export function AgentAccess() {
                   />
                 </label>
                 <label>
-                  访问权限
+                  {text("访问权限", "Access scope")}
                   <select
                     disabled={saving}
                     value={scope}
@@ -385,18 +438,18 @@ export function AgentAccess() {
               </b>
             )}
             {modal.kind === "key" && (
-              <CopyValue value={modal.key} label="密钥" />
+              <CopyValue value={modal.key} label={text("密钥", "key")} />
             )}
             {error && <p role="alert">{error}</p>}
             <div className="aa-row">
               {modal.kind === "key" ? (
                 <Button variant="primary" onClick={close}>
-                  已保存，关闭
+                  {text("已保存，关闭", "Saved, close")}
                 </Button>
               ) : (
                 <>
                   <Button disabled={saving} onClick={close}>
-                    取消
+                    {text("取消", "Cancel")}
                   </Button>
                   <Button
                     variant="primary"
@@ -405,7 +458,7 @@ export function AgentAccess() {
                     }
                     onClick={submit}
                   >
-                    {modal.kind === "create" ? "生成密钥" : "确认撤销"}
+                    {modal.kind === "create" ? text("生成密钥", "Create key") : text("确认撤销", "Confirm revocation")}
                   </Button>
                 </>
               )}

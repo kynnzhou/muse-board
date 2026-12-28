@@ -20,6 +20,7 @@ async function fixture(t, respond) {
   const server = createServer(async (req, res) => {
     assert.equal(req.url, "/mcp");
     assert.equal(req.method, "POST");
+    assert.equal(req.headers["mcp-protocol-version"], "2025-06-18");
     assert.equal(req.headers.authorization, "Bearer " + key);
     let body = "";
     req.setEncoding("utf8");
@@ -76,7 +77,7 @@ test("login checks status, logout only removes the isolated config", async t => 
   assert.deepEqual(calls, [["muse_status", {}], ["muse_status", {}]]);
 });
 
-test("employee, account and task commands use Board argument names", async t => {
+test("employee, account and task commands use the shared MCP argument names", async t => {
   const { run, calls } = await fixture(t, name => name === "employee_set_account" ? { swap: { status: "done" } } : task);
   const cases = [
     [["employees"], "employee_list", {}],
@@ -87,10 +88,10 @@ test("employee, account and task commands use Board argument names", async t => 
     [["swap", "E", "--to", "A"], "employee_set_account", { employee: "E", account: "A", mode: "merge" }],
     [["swap", "E", "--to=A", "--clean"], "employee_set_account", { employee: "E", account: "A", mode: "clean" }],
     [["tasks", "--status", "done", "--limit", "7", "--before", "V-8", "--employee", "E"], "task_list", { status: "done", limit: 7, before: "V-8", employee: "E" }],
-    [["task", "V-3"], "task_get", { code: "V-3" }],
-    [["cancel", "V-3"], "task_cancel", { code: "V-3" }],
-    [["rerun", "V-3"], "task_rerun", { code: "V-3" }],
-    [["reply", "V-3", "--", "--ok"], "task_reply", { code: "V-3", message: "--ok" }],
+    [["task", "V-3"], "task_get", { task: "V-3" }],
+    [["cancel", "V-3"], "task_cancel", { task: "V-3" }],
+    [["rerun", "V-3"], "task_rerun", { task: "V-3" }],
+    [["reply", "V-3", "--", "--ok"], "task_reply", { task: "V-3", message: "--ok" }],
   ];
   for (const [args, name, params] of cases) {
     assert.ok(JSON.parse((await run(["--json", ...args])).out));
@@ -105,7 +106,7 @@ test("assign preserves stdin and request ID and waits by public code", async t =
   assert.equal(out, "完成\n");
   assert.deepEqual(calls, [
     ["task_create", { employee: "E", prompt: "一\n二", request_id: "fixed", title: "样例" }],
-    ["task_wait", { code: "V-3", timeout_seconds: 9 }],
+    ["task_wait", { task: "V-3", timeout_seconds: 9 }],
   ]);
   assert.equal((await run(["assign", "E", "x"])).out, "V-3\n");
   assert.ok(calls.at(-1)[1].request_id);
@@ -115,7 +116,7 @@ test("reply --pick fetches current options and rejects stale choices", async t =
   let current = { ...task, choices: ["A", { label: " B " }] };
   const { run, calls } = await fixture(t, name => name === "task_get" ? current : task);
   await run(["reply", task.code, "--pick=2", "--wait"]);
-  assert.deepEqual(calls[1], ["task_reply", { code: task.code, message: " B " }]);
+  assert.deepEqual(calls[1], ["task_reply", { task: task.code, message: " B " }]);
   current = { ...task, result: { choices: [{ options: ["甲", "乙"] }] } };
   await run(["reply", task.code, "--pick", "1"]);
   assert.equal(calls[3][1].message, "甲");
@@ -162,11 +163,50 @@ test("cat and ZIP streams preserve every byte, exports require explicit replacem
   assert.deepEqual(calls.at(-1), ["employee_import", { data }]);
 });
 
+test("malformed choices and non-array actions cannot authorize a reply", async t => {
+  const current = { id: "V-3", status: "done", result: { choices: [{ options: "malformed" }, { options: [" 一 ", "二"] }] } };
+  const { run, calls } = await fixture(t, name => ({ task: name === "task_reply" ? task : current }));
+  const waited = await run(["wait", "V-3"]);
+  assert.match(waited.err, /1\.  一 /);
+  assert.match(waited.err, /reply V-3 --pick/);
+  await run(["reply", "V-3", "--pick=1"]);
+  assert.deepEqual(calls.at(-1), ["task_reply", { task: "V-3", message: " 一 " }]);
+  current.actions = "cannot_reply";
+  await run(["reply", "V-3", "--pick=1"], { exit: 1 });
+  assert.equal(calls.at(-1)[0], "task_get");
+});
+
+test("structured errors and rate limits preserve server exit codes", async t => {
+  const { run, calls } = await fixture(t, (name, args, res, id) => {
+    if (name === "muse_status") return res.writeHead(429).end();
+    const error = { status: 503, code: "unavailable", detail: "Try later " + key };
+    res.end(JSON.stringify({ jsonrpc: "2.0", id, result: { isError: true, structuredContent: { error } } }));
+  });
+  await run(["status"], { exit: 2 });
+  const failure = await run(["assign", "E", "test", "--json"], { exit: 2 });
+  assert.match(JSON.parse(failure.out).error.title, /Try later/);
+  assert.equal(calls.length, 2);
+});
+
+test("signed snapshot downloads reject changed versions and cross-origin destinations", async t => {
+  let download_url;
+  const { run, url } = await fixture(t, () => ({ download_url }));
+  const origin = new URL(url).origin;
+  for (const link of [origin + "/v1/employees/e/export?snapshot=current", origin + "/v1/employees/e/export?snapshot=old&snapshot=old",
+    origin.replace("http:", "https:") + "/v1/employees/e/export?snapshot=old"]) {
+    download_url = link;
+    const { out, err } = await run(["export", "E", "--snapshot=old", "-o", "-"], { exit: 2 });
+    assert.equal(out, "");
+    assert.match(err, /Invalid employee export link/);
+  }
+});
+
 test("bad input fails before any mutations", async t => {
   const { run, calls } = await fixture(t, () => task);
   for (const args of [
     ["assign", "E", "text", "--wait", "--timeout=-1"], ["reply", "V-3", "both", "--pick=2"],
     ["tasks", "--limit=101"], ["swap", "E", "--to=A", "--clean", "--merge"],
+    ["assign", "E", "test", "--request-id=a\nb"], ["assign", "E", "test", "--title", "x".repeat(121)],
     ["status", "--url=https://example.invalid"], ["cancel", "V-3", "--wait"],
   ]) {
     const { out } = await run([...args, "--json"], { exit: 1 });
@@ -216,9 +256,11 @@ test("help, version and documented interface inventory agree without login", asy
   const { out } = await run(["-h", "--lang=zh"], { saved: true });
   assert.equal(out.match(/^  [a-z]+ /gm).length, 19);
   assert.match(out, /标准输入/);
+  assert.match(out, /assign .*派发/);
   assert.ok(out.includes("--lang en|zh]"));
   const english = await run(["-h", "--lang=en"], { saved: true });
   assert.match(english.out, /^Usage/);
+  assert.match(english.out, /assign .*Assign/);
   for (const language of ["vi", "ja"]) {
     assert.equal((await run(["-h", "--lang=" + language], { saved: true })).out, english.out);
   }

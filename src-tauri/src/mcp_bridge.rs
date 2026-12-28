@@ -2148,6 +2148,7 @@ impl LocalMcpServerRuntime {
   }
 
   pub fn stop(&self) {
+    crate::agent_remote::stop();
     if let Ok(mut stop_guard) = self.server_stop.lock() {
       if let Some(tx) = stop_guard.take() {
         let _ = tx.send(());
@@ -2365,14 +2366,49 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, HashMap<St
 }
 
 async fn handle_local_mcp_http(
-  mut stream: TcpStream,
+  stream: TcpStream,
   app: tauri::AppHandle,
   mgr: Arc<SessionManager>,
   expected_token: &str,
   tasks: LocalMcpTaskMap,
   links: &crate::workspace_api::ExportLinks,
 ) -> Result<(), String> {
+  handle_http(stream,app,mgr,expected_token,tasks,links,None).await
+}
+
+pub(crate) async fn remote_workspace(
+  stream: TcpStream, app: tauri::AppHandle, mgr: Arc<SessionManager>, origin: String,
+  links: Arc<crate::workspace_api::ExportLinks>,
+) -> Result<(), String> {
+  // No desktop credential or task map is shared with the optional HTTPS gateway.
+  handle_http(stream,app,mgr,"",Default::default(),&links,Some(&origin)).await
+}
+
+async fn handle_http(
+  mut stream: TcpStream, app: tauri::AppHandle, mgr: Arc<SessionManager>,
+  expected_token: &str, tasks: LocalMcpTaskMap, links: &crate::workspace_api::ExportLinks,
+  public: Option<&str>,
+) -> Result<(), String> {
   let (req_line, headers, body) = read_http_request(&mut stream).await?;
+  let port = stream.local_addr().map_err(|e|e.to_string())?.port();
+  let host = headers.get("host").map(String::as_str).unwrap_or("");
+  let origin = match public {
+    Some(base) if base.strip_prefix("https://").is_some_and(|h| h.eq_ignore_ascii_case(host)) => base.to_owned(),
+    None if host == format!("localhost:{port}") || host == format!("127.0.0.1:{port}") => format!("http://{host}"),
+    _ => return write_http_response(&mut stream, "400 Bad Request", "{}").await.map_err(|e|e.to_string()),
+  };
+  if headers.get("origin").is_some_and(|v|v != &origin) {
+    return write_http_response(&mut stream,"403 Forbidden","{}").await.map_err(|e|e.to_string());
+  }
+  let mut parts = req_line.split_whitespace();
+  let method = parts.next().unwrap_or_default();
+  let target = parts.next().unwrap_or_default();
+  let mime = headers.get("content-type").map(String::as_str).unwrap_or("");
+  if target.starts_with("/.well-known/") || target.starts_with("/oauth/") {
+    let root = mgr.app_data_dir().await;
+    let reply = crate::agent_access::oauth::http(&root,&origin,method,target,mime,&body);
+    return stream.write_all(reply.as_bytes()).await.map_err(|e|e.to_string());
+  }
   let auth_header = headers.get("authorization").map(String::as_str).unwrap_or("");
   let presented_token = auth_header
     .strip_prefix("Bearer ")
@@ -2380,9 +2416,9 @@ async fn handle_local_mcp_http(
     .map(str::trim)
     .unwrap_or("");
   // Client keys never fall through to shared desktop-control tools, even after revocation.
-  if presented_token.starts_with("mbk_") || req_line.split_whitespace().nth(1).is_some_and(|p| p.starts_with("/v1/")) {
-    let mime = headers.get("content-type").map(String::as_str).unwrap_or("");
-    return crate::workspace_api::serve(&mut stream, &app, &mgr, links, presented_token, &req_line, mime, &body).await;
+  if public.is_some() || presented_token.starts_with("mbk_") || target.starts_with("/v1/")
+      || (target == "/mcp" && !constant_time_eq(presented_token,expected_token)) {
+    return crate::workspace_api::serve(&mut stream, &app, &mgr, links, &origin, presented_token, &req_line, mime, &body, headers.get("idempotency-key").map(String::as_str)).await;
   }
   if expected_token.is_empty() || !constant_time_eq(presented_token, expected_token) {
     let _ = write_http_response(&mut stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#).await;
@@ -2774,6 +2810,16 @@ async fn workspace_loopback(){
   let mgr=Arc::new(SessionManager::new(root.to_owned()));
   let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
   let base=format!("http://{}",listener.local_addr().unwrap());
+  // Exercise the proxy entry entirely on loopback, without running a public tunnel.
+  let gateway=TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let external=format!("http://{}",gateway.local_addr().unwrap());
+  let (remote_app, remote_mgr)=(handle.clone(),mgr.clone());
+  let proxy=tokio::spawn(async move {
+    let links=Arc::new(crate::workspace_api::ExportLinks::default());
+    while let Ok((s,_))=gateway.accept().await {
+      let _=remote_workspace(s,remote_app.clone(),remote_mgr.clone(),"https://board.example".into(),links.clone()).await;
+    }
+  });
   let server=tokio::spawn(async move {
     let links=crate::workspace_api::ExportLinks::default();
     while let Ok((s,_))=listener.accept().await{
@@ -2786,6 +2832,7 @@ async fn workspace_loopback(){
   let _ = crate::platform::default_rustls_crypto_provider().install_default();
   let http=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap();
   let url=format!("{base}/v1/employees");
+  crate::agent_access::oauth::test_flow(root, &base).await;
   let profile=json!({"name":"Test Employee","handle":"writer"});
   for (k,status) in [("test-legacy",401),(reader,403),(token,200)]{
     let res=http.post(&url).bearer_auth(k).json(&profile).send().await.unwrap();
@@ -2797,6 +2844,39 @@ async fn workspace_loopback(){
   let head=http.head(&file).bearer_auth(token).send().await.unwrap();
   assert_eq!(head.headers()["content-length"],"13");
   assert_eq!(http.get(&file).bearer_auth(token).send().await.unwrap().text().await.unwrap(),"local profile");
+  let remote=|path:&str| http.get(format!("{external}{path}")).header("Host","board.example");
+  let meta:Value=remote("/.well-known/oauth-authorization-server").send().await.unwrap().json().await.unwrap();
+  assert_eq!(meta["issuer"],"https://board.example");
+  assert_eq!(http.get(format!("{external}/mcp")).send().await.unwrap().status(),400);
+  assert_eq!(remote("/mcp").bearer_auth("test-legacy").send().await.unwrap().status(),401);
+  let packet:Value=http.post(format!("{external}/v1/employees/writer/export-link")).header("Host","board.example")
+    .bearer_auth(token).send().await.unwrap().json().await.unwrap();
+  let download=packet["download_url"].as_str().unwrap().strip_prefix("https://board.example").unwrap();
+  assert_eq!(remote(download).send().await.unwrap().status(),200);
+  let task=http.post(format!("{base}/v1/tasks")).bearer_auth(token).header("Idempotency-Key","original");
+  let conflict=task.json(&json!({"employee":"writer","prompt":"test","request_id":"other"})).send().await.unwrap();
+  assert_eq!(conflict.status(),400);
+  assert!(conflict.text().await.unwrap().contains("Idempotency-Key"));
+  // Simulate a lost response after the original dispatch. No Muse account is needed
+  // to recover its receipt, and the header and JSON clients must see the same task.
+  let employee=crate::workspace::employee(root,"writer").unwrap();
+  let input=json!({"employeeId":employee["id"],"action":"task_create","prompt":"test",
+    "requestId":"original","title":null,"autonomous":false});
+  let (claimed,_)=crate::workspace::claim(root,staff["id"].as_str().unwrap(),&input,
+    json!({"employeeId":employee["id"],"kind":"employee","provider":"muse"})).unwrap();
+  for header in [true,false] {
+    let mut body=json!({"employee":"writer","prompt":"test"});
+    let mut retry=http.post(format!("{base}/v1/tasks")).bearer_auth(token);
+    if header {retry=retry.header("Idempotency-Key","original");} else {body["request_id"]=json!("original");}
+    let reply:Value=retry.json(&body).send().await.unwrap().json().await.unwrap();
+    assert_eq!(reply["task"]["id"],claimed["id"],"{reply}");
+  }
+  if let Some(cli)=std::env::var_os("MUSE4AI_REFERENCE_CLI") {
+    let result=std::process::Command::new("node").arg(cli).args(["--json","employees"])
+      .env("MUSE4AI_URL",&base).env("MUSE4AI_KEY",reader).env("MUSE4AI_CONFIG",root.join("reference.json")).output().unwrap();
+    assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("writer"));
+  }
   let backup=http.get(format!("{url}/writer/export")).bearer_auth(token).send().await.unwrap().bytes().await.unwrap();
   assert!(backup.starts_with(b"PK"));
   let mcp=format!("{base}/mcp");
@@ -2877,6 +2957,8 @@ async fn workspace_loopback(){
   for target in [signed, tool_url] {
     assert_eq!(http.get(target).send().await.unwrap().status().as_u16(), 403);
   }
+  assert_eq!(remote(download).send().await.unwrap().status(),403);
+  proxy.abort();
   agent_access::handle(root,"access_revoke",json!({"id":read["id"]})).unwrap();
   assert_eq!(call(reader,"employee_list").send().await.unwrap().status().as_u16(),401);
   server.abort();

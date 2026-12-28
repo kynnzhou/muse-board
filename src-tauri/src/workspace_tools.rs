@@ -239,21 +239,14 @@ const TOOLS: &[Tool] = &[
     "generate",
     "向员工派发任务，重试时使用原 request_id 避免重复派发。",
     &["employee", "prompt"],
-    &[
-      "title",
-      "request_id",
-      "wait_seconds",
-      "autonomous",
-      "attachments",
-      "revision",
-    ],
+    &["title", "request_id", "wait_seconds", "autonomous"],
   ),
   (
     "task_reply",
     "generate",
     "向已有任务追加消息或回复所选选项的正文。",
     &["message"],
-    &["task", "code", "wait_seconds", "request_id", "attachments"],
+    &["task", "code", "wait_seconds", "request_id"],
   ),
   (
     "task_cancel",
@@ -309,28 +302,28 @@ pub fn required(action: &str) -> Option<&'static str> {
   }
 }
 
-fn field(action: &str, key: &str) -> Value {
+pub(crate) fn field(action: &str, key: &str) -> Value {
   match key {
     "kind" => json!({"type":"string", "enum":["image","video"]}),
     "site" => json!({"type":"string", "enum":["muse"]}),
     "prompt" | "message" => {
       let max = match action {
         "muse_generate" => 4000,
-        "muse_chat" => 32000,
-        _ => 60000,
+        _ => 32000,
       };
       json!({"type":"string", "minLength":1, "maxLength":max})
     }
+    "title" => json!({"type":"string", "maxLength":120}),
     "request_id" => {
-      json!({"type":"string", "minLength":1, "maxLength":100, "description":"同一请求的重试使用相同的唯一编号。"})
+      json!({"type":"string", "minLength":1, "maxLength":100, "pattern":"^[ -~]*[!-~][ -~]*$", "description":"同一请求的重试使用相同的唯一编号。"})
     }
     "reference_ids" => {
-      json!({"type":"array", "minItems":1, "maxItems":6, "items":{"type":"string","minLength":1}})
+      json!({"type":"array", "minItems":1, "maxItems":6, "items":field(action,"reference_id")})
     }
     "attachments" => json!({"type":"array", "maxItems":6, "items":{"oneOf":[
-      {"type":"object", "properties":{"reference_id":{"type":"string","minLength":1}},
+      {"type":"object", "properties":{"reference_id":field(action,"reference_id")},
        "required":["reference_id"], "additionalProperties":false},
-      {"type":"object", "properties":{"filename":{"type":"string","minLength":1}, "mime":{"type":"string"},
+      {"type":"object", "properties":{"filename":{"type":"string","minLength":1,"maxLength":240}, "mime":{"type":"string","maxLength":100},
         "data_base64":{"type":"string","minLength":1,"contentEncoding":"base64"}},
        "required":["filename","data_base64"], "additionalProperties":false}
     ]}}),
@@ -338,9 +331,13 @@ fn field(action: &str, key: &str) -> Value {
     "status" if action == "muse_list_jobs" => {
       json!({"type":"string", "enum":["queued","running","succeeded","failed","needs_review","cancelled"]})
     }
+    "status" if action == "task_list" => {
+      json!({"type":"string", "enum":["queued","submitted","running","waiting_account","waiting_approval","needs_review","done","failed","cancelled"]})
+    }
     "limit" => json!({"type":"integer", "minimum":1, "maximum":100}),
     "after_version" => json!({"type":"integer", "minimum":0, "maximum":999_999_999_999_999u64}),
-    "wait_seconds" | "timeout_seconds" => {
+    "timeout_seconds" => json!({"type":"integer", "minimum":1, "maximum":120}),
+    "wait_seconds" => {
       let max = if action.starts_with("task_") { 120 } else { 50 };
       json!({"type":"integer", "minimum":0, "maximum":max})
     }
@@ -350,7 +347,9 @@ fn field(action: &str, key: &str) -> Value {
     "directive" => json!({"type":"string", "minLength":1, "maxLength":1000}),
     "times" => json!({"type":"integer", "minimum":1, "maximum":6}),
     "target_seconds" => json!({"type":"integer", "minimum":15, "maximum":60, "multipleOf":5}),
-    "employee" => json!({"type":"string", "minLength":1, "description":"员工标识、ID 或姓名。"}),
+    "employee" => {
+      json!({"type":"string", "minLength":1, "maxLength":200, "description":"员工标识、ID 或姓名。"})
+    }
     "name" | "confirm_name" => json!({"type":"string", "minLength":1, "maxLength":60}),
     "handle" => {
       json!({"type":"string", "minLength":2, "maxLength":40, "pattern":"^[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9]$"})
@@ -359,16 +358,21 @@ fn field(action: &str, key: &str) -> Value {
     "revision" => {
       json!({"type":"integer", "minimum":1, "description":"预期的员工档案版本，版本不一致时停止。"})
     }
-    "avatar" => json!({"type":"integer", "minimum":0, "maximum":5}),
+    "avatar" => json!({"type":"integer", "minimum":0, "maximum":u32::MAX}),
     "auto_swap" | "autonomous" => json!({"type":"boolean"}),
     "account" if action == "employee_set_account" => {
-      json!({"type":["string","null"], "minLength":1, "description":"Muse 账号别名或 ID，传 null 解绑。"})
+      json!({"type":["string","null"], "minLength":1, "maxLength":200, "description":"Muse 账号别名或 ID，传 null 解绑。"})
     }
     "mode" => json!({"type":"string", "enum":["merge","clean"]}),
     "swap_mode" => {
       json!({"type":"string", "enum":["merge","clean"], "description":"员工的默认换绑模式。"})
     }
-    "snapshot_id" if action == "employee_export" => {
+    "account" if action.starts_with("employee_") => {
+      json!({"type":"string", "minLength":1, "maxLength":200})
+    }
+    "before" | "cursor" => json!({"type":"string", "minLength":1, "maxLength":40}),
+    "account" | "snapshot_id" | "swap_id" | "job_id" | "chain_id" | "asset_id"
+    | "conversation_id" | "reference_id" | "reference_asset_id" => {
       json!({"type":"string", "minLength":1, "maxLength":100})
     }
     "path" => {
@@ -376,14 +380,22 @@ fn field(action: &str, key: &str) -> Value {
     }
     "text" => json!({"type":"string"}),
     "base64" => json!({"type":"string", "contentEncoding":"base64"}),
-    "data" | "reference_image_base64" => {
+    "reference_image_base64" => {
+      json!({"type":"string", "minLength":1, "maxLength":11_184_812, "contentEncoding":"base64"})
+    }
+    "data" => {
       json!({"type":"string", "minLength":1, "contentEncoding":"base64"})
     }
     "task" | "code" => {
-      json!({"type":"string", "minLength":1, "description":"任务编号，task 和 code 只传一项。"})
+      json!({"type":"string", "minLength":1, "maxLength":40, "description":"任务编号，task 和 code 只传一项。"})
     }
     _ => json!({"type":"string", "minLength":1}),
   }
+}
+
+pub(crate) fn reference_sources() -> Value {
+  json!([{"required":["reference_id"]}, {"required":["reference_ids"]},
+    {"required":["reference_asset_id"]}, {"required":["reference_image_base64"]}])
 }
 
 fn schema(action: &str, required: &[&str], optional: &[&str]) -> Value {
@@ -394,14 +406,13 @@ fn schema(action: &str, required: &[&str], optional: &[&str]) -> Value {
     .collect();
   let mut input = json!({"type":"object", "properties":properties, "required":required, "additionalProperties":false});
   if optional.contains(&"code") {
-    // CLI sends code, REST and Muse4AI use task. Conflicting selectors must not be accepted.
+    // Older Board callers use code. Only one selector may identify the target.
     input["oneOf"] = json!([{"required":["task"]},{"required":["code"]}]);
   }
   match action {
     "muse_generate" => {
       // No reference is valid for text-only generation. Otherwise exactly one source is allowed.
-      let sources = json!([{"required":["reference_id"]}, {"required":["reference_ids"]},
-        {"required":["reference_asset_id"]}, {"required":["reference_image_base64"]}]);
+      let sources = reference_sources();
       input["anyOf"] = json!([{"not":{"anyOf":sources}}, {"oneOf":sources}]);
     }
     "employee_update" => {
@@ -411,7 +422,9 @@ fn schema(action: &str, required: &[&str], optional: &[&str]) -> Value {
       input["oneOf"] = json!([{"required":["text"]},{"required":["base64"]}])
     }
     "muse_extend_video" => {
-      input["oneOf"] = json!([{"required":["asset_id"]},{"required":["conversation_id"]}]);
+      if optional.contains(&"asset_id") {
+        input["oneOf"] = json!([{"required":["asset_id"]},{"required":["conversation_id"]}]);
+      }
       input["not"] = json!({"required":["times","target_seconds"]});
       input["if"] = json!({"properties":{"mode":{"const":"directive"}},"required":["mode"]});
       input["then"] = json!({"required":["directive"]});
@@ -420,6 +433,22 @@ fn schema(action: &str, required: &[&str], optional: &[&str]) -> Value {
     _ => {}
   }
   input
+}
+
+// A REST path supplies selectors that MCP must carry in the arguments object.
+pub(crate) fn rest_body(action: &str, selectors: &[&str]) -> Value {
+  let &(_, _, _, required, optional) = TOOLS
+    .iter()
+    .find(|t| t.0 == action)
+    .expect("known REST tool");
+  let body_fields = |keys: &'static [&'static str]| {
+    keys
+      .iter()
+      .copied()
+      .filter(|k| !selectors.contains(k))
+      .collect::<Vec<_>>()
+  };
+  schema(action, &body_fields(required), &body_fields(optional))
 }
 
 pub fn tools(scope: &str) -> Value {
@@ -468,6 +497,37 @@ mod tests {
         assert!(!props.contains_key(internal));
       }
     }
+  }
+
+  #[test]
+  fn shared_client_fields_and_limits_match_the_supported_inputs() {
+    let all = tools("staff");
+    let props = |name: &str| {
+      &all
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == name)
+        .unwrap()["inputSchema"]["properties"]
+    };
+    assert_eq!(props("task_create")["prompt"]["maxLength"], 32000);
+    assert_eq!(props("task_create")["title"]["maxLength"], 120);
+    assert_eq!(props("task_reply")["message"]["maxLength"], 32000);
+    for tool in ["task_create", "task_reply"] {
+      assert!(props(tool).get("attachments").is_none());
+      assert!(props(tool).get("revision").is_none());
+    }
+    assert_eq!(props("task_wait")["timeout_seconds"]["minimum"], 1);
+    assert_eq!(props("task_create")["wait_seconds"]["minimum"], 0);
+    assert_eq!(props("task_list")["before"]["maxLength"], 40);
+    assert_eq!(props("employee_restore")["snapshot_id"]["maxLength"], 100);
+    assert_eq!(props("employee_swap_retry")["swap_id"]["maxLength"], 100);
+    assert_eq!(props("muse_get_job")["job_id"]["maxLength"], 100);
+    assert_eq!(
+      props("muse_generate")["reference_ids"]["items"]["maxLength"],
+      100
+    );
+    assert_eq!(props("employee_create")["avatar"]["maximum"], u32::MAX);
   }
 
   #[test]

@@ -35,12 +35,14 @@ export function createClient({ url, token }) {
     // A transport failure may occur after a mutation has already been committed.
     const response = await fetch(address, {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(timeoutMs),
-      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+      // The upstream default (2025-03-26) may return only a human-readable summary.
+      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18" },
       body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }),
     });
     if (!response.ok) {
       const message = "MCP HTTP " + response.status;
-      if (response.status < 500) usage(message);
+      if (response.status < 500 && response.status !== 429) usage(message);
       throw new Error(message);
     }
     const packet = await response.json();
@@ -48,9 +50,12 @@ export function createClient({ url, token }) {
     const result = packet.result;
     const text = result?.content?.find(part => part.type === "text")?.text;
     if (packet.error || result?.isError) {
-      const reason = packet.error?.message || text || "Tool rejected the request";
+      const problem = result?.structuredContent?.error;
+      const reason = packet.error?.message || problem?.detail || text || "Tool rejected the request";
       const message = String(reason).replaceAll(token, "[redacted]");
-      if (packet.error && packet.error.code !== -32602) throw new Error(message);
+      if ((packet.error && packet.error.code !== -32602) || problem?.status === 429 || problem?.status >= 500) {
+        throw new Error(message);
+      }
       usage(message);
     }
     if (result?.structuredContent != null) return result.structuredContent;

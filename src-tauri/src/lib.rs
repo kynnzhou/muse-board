@@ -4,6 +4,8 @@ mod browser_bridge;
 mod desktop_tools;
 mod workspace;
 mod agent_access;
+mod agent_skill;
+mod agent_remote;
 #[cfg(desktop)]
 mod workspace_api;
 #[cfg(desktop)]
@@ -3253,6 +3255,13 @@ async fn load_chat_history(
 #[tauri::command]
 async fn board_workspace(app:AppHandle, mgr: State<'_,Arc<SessionManager>>, webview:tauri::Webview, action:String, args:serde_json::Value) -> Result<serde_json::Value,String> {
   if webview.label() != "manager" {return Err("仅工作台可用".into())}
+  // Keep ingress management and skill writes out of the callable workspace API.
+  if action.starts_with("remote_") {
+    return agent_remote::handle(&app, &mgr, &action, args).await;
+  }
+  if action.starts_with("skill_") {
+    return agent_skill::handle(&mgr.app_data_dir().await, &action, args);
+  }
   workspace::run(&app,&mgr,&action,args).await
 }
 
