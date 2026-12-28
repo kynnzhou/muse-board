@@ -222,6 +222,8 @@
 }
 .mb-nav {
   grid-row: 1/-1;
+  min-height: 0;
+  overflow-y: auto;
   padding: 0 13px 14px;
   background: var(--mb-pane);
   border-right: 1px solid var(--mb-stroke);

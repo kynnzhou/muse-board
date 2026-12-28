@@ -3,6 +3,7 @@
 mod browser_bridge;
 mod desktop_tools;
 mod workspace;
+mod studio;
 mod employees;
 mod asset_library;
 mod doc_extract;
@@ -669,7 +670,7 @@ async fn send_direct_message(
     return workspace::dispatch(&app,&mgr,"board",&args,info,Some(ctx),attachments).await.map(|(_,snap)|snap)
   }
   mgr
-    .send_direct_message_checked(&app, &provider_id, &uuid, &content, attachments, board_context)
+    .send_direct_message_checked(&app, &provider_id, &uuid, &content, attachments, board_context, false)
     .await
 }
 

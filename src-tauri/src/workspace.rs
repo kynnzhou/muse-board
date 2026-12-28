@@ -189,6 +189,11 @@ pub fn refresh(root: &Path, snap: &ManagerSnapshot, mut t: Value) -> Out {
     "needs_review"
   };
   t["status"] = json!(status);
+  if matches!(field(&t, "kind"), "image" | "video") {
+    if let Some(m) = find_reply(snap, &t) {
+      crate::studio::finish(root, &mut t, m)?;
+    }
+  }
   if before != t {
     // Polling from another window must never overwrite a newer or manually resolved task.
     if db(root)?
@@ -255,6 +260,10 @@ pub async fn dispatch(
     content,
     files,
     Some(ctx.clone()),
+    matches!(field(&t, "kind"), "image" | "video" | "employee" | "chat")
+      && t["extendId"].is_null()
+      && args["action"] != "task_reply"
+      && t["parentId"].is_null(),
   ))
   .await
   {
@@ -476,6 +485,9 @@ pub async fn task_action(
 }
 pub async fn run(app: &AppHandle, mgr: &Arc<SessionManager>, action: &str, args: Value) -> Out {
   let root = mgr.app_data_dir().await;
+  if action.starts_with("studio_") {
+    return crate::studio::handle(app, mgr, "board", action, args).await;
+  }
   if action.starts_with("employee_") {
     let _guard = STAFF.lock().await;
     let snap = mgr.get_snapshot().await;

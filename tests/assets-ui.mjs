@@ -71,10 +71,22 @@ test("archive recent and earlier attachments, retry locally and reopen by ID", a
           if (cmd !== "board_workspace") return invoke(cmd, payload);
           const { action, args } = payload;
           window.archiveCalls.push(payload);
-          if (action === "asset_list") return rows;
+          if (action === "asset_list" || action === "asset_rescan") {
+            if (action === "asset_rescan" && !rows.some((r) => r.id === "clip1")) {
+              const clip = { ...rows[0], sourceKind: "studio", mimeType: "video/mp4", favorite: false };
+              rows.push({ ...clip, name: "second.mp4", id: "clip2", taskId: "step2", extendId: "step1" },
+                { ...clip, name: "first.mp4", id: "clip1", taskId: "step1" });
+            }
+            return structuredClone(rows.filter((r) => !!r.trashedAtMs === args.trashed));
+          }
+          const item = rows.find((r) => r.id === args.id);
+          if (action === "asset_trash") item.trashedAtMs = 456;
+          if (action === "asset_restore") item.trashedAtMs = null;
+          if (action === "asset_favorite") item.favorite = args.value;
           if (action === "asset_archive") {
             if (window.archiveCalls.length === 1) throw Error("private path");
             const row = { ...args, id: args.sourceMessageId, name: args.originalName, sizeBytes: 12, archivedAtMs: 123 };
+            if (row.id === "old") Object.assign(row, { sourceKind: "studio", project: "Blue Sky", batchId: "batch-1", mimeType: "image/png" });
             rows.push(row);
             return row;
           }
@@ -101,6 +113,40 @@ test("archive recent and earlier attachments, retry locally and reopen by ID", a
       assert.equal(calls[2].args.cacheFile, "old.txt");
       assert.deepEqual(calls[4].args, { id: "old" });
       assert.doesNotMatch(JSON.stringify(calls), /private/);
+      const library = page.locator("#archive");
+      const click = (name) => library.getByRole("button", { name, exact: true }).click();
+      const search = library.getByRole("searchbox");
+      await search.fill("blue SKY");
+      await library.getByLabel("类型", { exact: true }).selectOption("image");
+      await library.getByLabel("批次", { exact: true }).selectOption("batch-1");
+      await library.getByLabel("账号", { exact: true }).selectOption("row-0");
+      await library.getByLabel("归档日期").fill("2020-01-01");
+      assert.equal(await library.locator("li").count(), 0);
+      await library.getByLabel("归档日期").fill("");
+      assert.equal(await library.locator("li").count(), 1);
+      await click("收藏素材");
+      await click("收藏");
+      await click("导出副本");
+      await click("定位原件");
+      await click("移入回收站");
+      await click("回收站");
+      await library.getByRole("button", { name: "恢复" }).waitFor();
+      assert.equal(await library.getByRole("button", { name: "打开原件" }).count(), 0);
+      await click("恢复");
+      await click("收藏");
+      await click("重新扫描");
+      await library.getByRole("button", { name: "取消收藏" }).waitFor();
+      const updates = await page.evaluate(() => window.archiveCalls.slice(5));
+      for (const action of ["asset_favorite", "asset_export", "asset_reveal", "asset_trash", "asset_restore"]) {
+        assert.equal(updates.find((c) => c.action === action)?.args.id, "old");
+      }
+      assert.equal(updates.at(-1).action, "asset_rescan");
+      await click("全部");
+      await click("查看续接链 · 2");
+      await library.getByText("first.mp4").waitFor();
+      await library.locator("li").filter({ hasText: "first.mp4" }).getByRole("button", { name: "移入回收站" }).click();
+      await library.getByText("first.mp4").waitFor({ state: "detached" });
+      assert.equal(await library.getByText("second.mp4").count(), 1);
       assert.deepEqual(await page.evaluate(() => [...window.calls, ...window.actions]), []);
       assert.deepEqual(errors, []);
       await page.close();
