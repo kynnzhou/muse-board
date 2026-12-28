@@ -595,7 +595,7 @@ const museNetDraftState: {
 };
 
 type ModalMode =
-  | { kind: "muse-board"; entry?: { account?: string; history?: boolean } }
+  | { kind: "muse-board"; entry?: { account?: string; history?: boolean; studio?: string } }
   | { kind: "none" }
   | ({ kind: "add"; providerId: ProviderId } & AccountDraft)
   | ({ kind: "rename"; account: AccountRecord } & AccountDraft)
@@ -1797,7 +1797,9 @@ function archiveButton(owner: string, messageId: string, cacheFile?: string | nu
   const key = JSON.stringify([owner, messageId, cacheFile]);
   const pending = archiving.has(key);
   const label = pending ? tHtml("保存中…") : failedArchive === key ? tHtml("重试归档") : tHtml("归档");
-  return `<button class="${cls}" type="button" data-asset-archive="${escapeHtml(key)}" ${pending ? "disabled" : ""}>${label}</button>`;
+  const create = lakeLayout && cls === "mini-link-btn" && modal.kind === "none"
+    ? `<button class="${cls}" type="button" data-asset-archive="${escapeHtml(key)}" data-create-from-image ${pending ? "disabled" : ""}>${getLanguage() === "en" ? "Archive & create" : "归档并创作"}</button>` : "";
+  return `<button class="${cls}" type="button" data-asset-archive="${escapeHtml(key)}" ${pending ? "disabled" : ""}>${label}</button>${create}`;
 }
 
 async function archiveAttachment(button: HTMLButtonElement): Promise<void> {
@@ -1822,7 +1824,7 @@ async function archiveAttachment(button: HTMLButtonElement): Promise<void> {
   button.textContent = t("保存中…");
   let notice: string;
   try {
-    await invoke("board_workspace", {
+    const saved = await invoke<{id: string; mimeType: string; sizeBytes: number}>("board_workspace", {
       action: "asset_archive",
       args: {
         sourceKind, sourceId, sourceMessageId: message.id, taskId, cacheFile,
@@ -1834,6 +1836,13 @@ async function archiveAttachment(button: HTMLButtonElement): Promise<void> {
     });
     if (failedArchive === key) failedArchive = "";
     notice = t("已保存到本机附件归档。");
+    if (button.hasAttribute("data-create-from-image") && modal.kind === "none" && button.isConnected) {
+      if (["image/jpeg","image/png","image/webp"].includes(saved.mimeType) && saved.sizeBytes <= 20*1024*1024) {
+        await setModal({kind:"muse-board",entry:{studio:saved.id}});
+        return;
+      }
+      notice = getLanguage() === "en" ? "Archived. This image cannot be used as a reference." : "已归档，图片格式或大小不支持作为参考。";
+    }
   } catch {
     failedArchive = key;
     notice = t("归档失败，请检查本机缓存和磁盘空间后重试。无需重发消息。");
@@ -3449,10 +3458,16 @@ function getEffectiveRailWidth(): number {
   return 0; // Platform filters now live inside the session column.
 }
 
+function desktopContentWidth(): number {
+  if (!document.documentElement.hasAttribute("data-lake")) return window.innerWidth;
+  const style = getComputedStyle(document.documentElement);
+  return window.innerWidth - parseFloat(style.getPropertyValue("--lake-side")) - parseFloat(style.getPropertyValue("--lake-edge"));
+}
+
 function getEffectiveListWidth(): number {
   const raw = desktopSidebarLayout.listVisible ? desktopSidebarLayout.listWidth : 0;
   if (raw <= 0) return 0;
-  const vw = window.innerWidth;
+  const vw = desktopContentWidth();
   if (Number.isFinite(vw) && vw > 320) {
     const rw = getEffectiveRailWidth();
     const maxList = Math.max(0, Math.floor(vw - rw - 260));
@@ -3917,10 +3932,10 @@ function computeDesktopSplitLayout(): {
   const leftVisible = isDesktopSplitLeftVisible();
   const leftW = leftVisible ? getDesktopLeftPaneWidth() : 0;
   const minStageW = leftVisible ? 280 : 0;
-  const availWithList = window.innerWidth - leftW - minStageW - rightRailSpace - 230;
+  const availWithList = desktopContentWidth() - leftW - minStageW - rightRailSpace - 230;
   const effectiveListVisible = desktopSplitSocialListVisible && availWithList >= 260;
   const rightExtra = rightRailSpace + (effectiveListVisible ? 230 : 0);
-  const avail = window.innerWidth - leftW - minStageW - rightExtra;
+  const avail = desktopContentWidth() - leftW - minStageW - rightExtra;
   const maxAllowed = Math.max(220, Math.min(960, avail));
   const minPaneW = Math.min(260, maxAllowed);
   const splitWidth = Math.max(minPaneW, Math.min(desktopSplitSocialWidth, maxAllowed));
@@ -4260,7 +4275,7 @@ function canShowDesktopDrawer(): boolean {
         })()
       : 76
     : 0;
-  return desktopDrawerOpen && window.innerWidth - getDesktopLeftPaneWidth() - splitExtra >= 605;
+  return desktopDrawerOpen && desktopContentWidth() - getDesktopLeftPaneWidth() - splitExtra >= 605;
 }
 
 async function setDesktopDrawerOpen(open: boolean): Promise<void> {
@@ -33004,6 +33019,7 @@ async function bootstrap(): Promise<void> {
     }
     syncDesktopLeftPaneWidthToBackend(false);
   };
+  window.addEventListener("lake-layout", handleDesktopLayoutChange);
   window.addEventListener("resize", handleDesktopLayoutChange);
   window.visualViewport?.addEventListener("resize", handleDesktopLayoutChange);
   requestAnimationFrame(handleDesktopLayoutChange);

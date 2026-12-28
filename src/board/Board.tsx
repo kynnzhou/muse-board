@@ -157,7 +157,7 @@ function ReviewStatus({ id, read }: { id: string; read: ReadReview }) {
 export type BoardProps = {
   lake?: LakeHost;
   open: boolean;
-  entry?: { account?: string; history?: boolean };
+  entry?: { account?: string; history?: boolean; studio?: string };
   queue: BoardQueue;
   close(): void;
   add(): void;
@@ -362,8 +362,8 @@ export function Board({
   useEffect(() => {
     if (!open || !entry || (!!lake && entry === consumed.current)) return;
     consumed.current = entry;
-    setTarget("");
-    setPage(entry.history ? "任务记录" : "");
+    setTarget(entry.studio || "");
+    setPage(entry.studio ? "创作台" : entry.history ? "任务记录" : "");
     setTeam(false);
     setAccounts(entry.account !== undefined);
     setQuery("");
@@ -1193,10 +1193,10 @@ export function Board({
           </div>
         )}
       </header></>}
-      {page === "员工" ? <Employees key={target} initialId={target} accounts={rows.map(r => r.account)} dispatch={async (employeeId, prompt, revision, autonomous) => {
+      {page === "员工" ? <Employees openTeam={lake ? id => { select(id); findLibrary(""); setPage(""); setTeam(true); } : undefined} key={target} initialId={target} accounts={rows.map(r => r.account)} dispatch={async (employeeId, prompt, revision, autonomous) => {
         const requestId = crypto.getRandomValues(new Uint32Array(4)).join("-");
         await invoke("board_workspace", {action: "task_create", args: {employeeId, prompt, revision, requestId, autonomous}});
-      }}/> : page === "任务记录" ? <TaskCenter key={target} initialId={target} back={historyButton}/> : page === "外部接入" ? <AgentAccess/> : page === "创作台" ? <Studio accounts={rows.map(r => r.account)}/> : page === "素材库" ? <Assets key={target} initialId={target}/> : team ? <Team queue={queue} rows={rows} selected={selected} select={select} query={lake ? teamQuery : query} search={lake ? findLibrary : undefined} clear={lake ? () => findLibrary("") : reset} notify={notify} add={add} /> :
+      }}/> : page === "任务记录" ? <TaskCenter key={target} initialId={target} back={historyButton}/> : page === "外部接入" ? <AgentAccess/> : page === "创作台" ? <Studio reference={target} accounts={rows.map(r => r.account)}/> : page === "素材库" ? <Assets key={target} initialId={target}/> : team ? <Team queue={queue} rows={rows} selected={selected} select={select} query={lake ? teamQuery : query} search={lake ? findLibrary : undefined} clear={lake ? () => findLibrary("") : reset} notify={notify} add={add} /> :
       <main className="mb-main">
         <div className="mb-heading">
           <h1>{accounts ? tr("账号管理") : tr("任务工作台")}</h1>

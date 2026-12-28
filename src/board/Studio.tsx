@@ -367,7 +367,7 @@ type Draft = {
 };
 const empty: Draft = { project: "", pool: [], prompt: "", kind: "image", repeat: "1", refs: [], rows: [], raw: "" };
 
-export function Studio({ accounts }: { accounts: { uuid: string; alias: string }[] }) {
+export function Studio({ accounts, reference }: { reference?: string; accounts: { uuid: string; alias: string }[] }) {
   const tabs = [text("创作", "Create"), text("批量", "Batch"), text("队列", "Queue"), text("素材与产物", "Assets and results")];
   const [tab, setTab] = useState(0);
   const [draft, setDraft] = useState<Draft>(empty);
@@ -405,8 +405,10 @@ export function Studio({ accounts }: { accounts: { uuid: string; alias: string }
     let live = true;
     try {
       const references = sessionStorage.getItem(referenceKey);
-      if (references) {
-        change({ refs: JSON.parse(references) });
+      if (references || reference) {
+        const refs: string[] = JSON.parse(references || "[]");
+        if (reference && !refs.includes(reference)) refs.push(reference);
+        change({ refs });
         sessionStorage.removeItem(referenceKey);
         setNotice("已从素材库载入参考图，请核对后提交。");
       }

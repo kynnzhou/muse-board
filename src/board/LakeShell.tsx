@@ -50,6 +50,7 @@ export function LakeShell({ host, page, rows, go, controls, queueLabel, version,
   const settings = host.mode === "settings";
   useLayoutEffect(() => {
     document.documentElement.toggleAttribute("data-lake-folded", small);
+    window.dispatchEvent(new Event("lake-layout"));
     return () => document.documentElement.removeAttribute("data-lake-folded");
   }, [small]);
   useLayoutEffect(() => {

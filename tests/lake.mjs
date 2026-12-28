@@ -86,6 +86,12 @@ try {
         await nav('会话中心'); await page.waitForSelector('#app:not([inert])');
       }
       await nav('任务工作台');
+      await page.locator('.lake-shell nav button[title="CEO007"]').click();
+      await page.locator('#cue-direct-input').fill('chat draft');
+      await nav('任务工作台'); await nav('会话中心');
+      assert.equal(await page.locator('#cue-direct-input').inputValue(),'chat draft');
+      await snap('lake-chat');
+      await nav('团队中心'); await page.waitForSelector('.mb-team'); await snap('lake-team');
       await nav('应用设置'); await page.waitForSelector('.settings-modal-card'); await snap('lake-settings');
       await page.locator('#settings-close-x-btn').click();
     }

@@ -49,6 +49,7 @@ import "./employee.css";
 
 type Props = {
   initialId?: string;
+  openTeam?: (account: string) => void;
   accounts: { uuid: string; alias: string }[];
   dispatch: (employeeId: string, prompt: string, revision: number, autonomous: boolean) => Promise<void>;
 };
@@ -108,7 +109,7 @@ async function download(e: Employee, snapshotId?: string) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
-export function Employees({ accounts, dispatch, initialId }: Props) {
+export function Employees({ accounts, dispatch, initialId, openTeam }: Props) {
   const [list, setList] = useState<Employee[]>([]);
   const [selected, select] = useState(initialId || "");
   const [query, search] = useState("");
@@ -288,6 +289,8 @@ export function Employees({ accounts, dispatch, initialId }: Props) {
                       {automation(current)}
                     </small>
                   </div>
+                  {openTeam && current.accountId && accounts.some(a=>a.uuid===current.accountId) &&
+                    <Button onClick={() => openTeam(current.accountId!)}><UsersRound/>{text("团队中心","Team Center")}</Button>}
                   <Button onClick={() => open("remote")}>
                     <RefreshCw />
                     {titles().remote}
