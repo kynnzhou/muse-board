@@ -8,6 +8,7 @@ import { Board, type BoardProps } from "./Board";
 
 let root: Root | undefined;
 let active = false;
+let shared = false;
 const queue = new BoardQueue({
   send: (uuid, content, boardContext, original) =>
     invoke<ManagerSnapshot>("send_direct_message", {
@@ -33,7 +34,8 @@ export function mountBoard(
   state: ManagerSnapshot,
   actions: Omit<BoardProps, "open" | "queue" | "demo">,
 ) {
-  if (!open && !active) return;
+  if (!open && !active && !actions.lake && !shared) return;
+  shared = !!actions.lake;
   if (!root) {
     const container = document.createElement("div");
     document.body.append(container);

@@ -41,6 +41,9 @@ try {
   });
   await setupDesktop(page, true);
   const classic = !!process.env.LAKE_BASELINE;
+  const nav = name => page.locator('.lake-shell > nav').getByRole('button',{ name,exact:true }).click();
+  const top = title => page.locator('.lake-top').getByTitle(title,{exact:true}).click();
+  const snap = async name => { await page.waitForTimeout(250); await page.screenshot({path:shots+'/'+name+'.png'}); };
   for (const [lang,theme] of [['zh-CN','light'], ['en','dark']]) {
     await page.addInitScript(({lang,theme,classic})=>{
       localStorage.setItem('maam_language',lang);
@@ -49,7 +52,35 @@ try {
     },{lang,theme,classic});
     await page.goto('http://mock.local/');
     await page.waitForSelector('.mb-row');
-    await page.screenshot({path: shots+'/'+(classic?'original':'lake')+'-'+lang+'.png'});
+    await snap((classic?'original':'lake')+'-'+lang);
+    if (!classic && lang === 'zh-CN') {
+      await top('任务队列');
+      await page.locator('.lake-pop select').selectOption({label:'4'});
+      await page.keyboard.press('Escape');
+      await page.keyboard.press('Control+k');
+      await page.locator('.lake-pop input').fill('账号管理');
+      await page.keyboard.press('Enter');
+      await page.waitForSelector('.lake-pop',{state:'hidden'});
+      await page.locator('.mb-row').first().click();
+      await page.getByRole('button',{name:'打开 Muse 网页'}).click();
+      await page.waitForSelector('.wx-stage-webview');
+      const bounds = () => page.waitForFunction(()=>{
+        const rect = document.querySelector('.wx-stage-webview')?.getBoundingClientRect();
+        const bottom = document.querySelector('.wx-stage-header')?.getBoundingClientRect().bottom;
+        return rect && Math.abs(window.bounds.width - rect.left - 1)<1 && Math.abs(window.bounds.topOffset-bottom)<1;
+      });
+      await bounds(); await snap('lake-web');
+      await top('切换侧栏'); await bounds(); await top('切换侧栏'); await bounds();
+      await top('后退'); await page.waitForSelector('.mb-panel');
+      await top('前进'); await page.waitForSelector('.wx-stage-webview');
+      for (let i=0; i<20; i++) {
+        await nav('任务工作台'); await page.waitForSelector('.mb-row');
+        await nav('会话中心'); await page.waitForSelector('#app:not([inert])');
+      }
+      await nav('任务工作台');
+      await nav('应用设置'); await page.waitForSelector('.settings-modal-card'); await snap('lake-settings');
+      await page.locator('#settings-close-x-btn').click();
+    }
     if (!classic) assert.equal(await page.locator('.lake-shell').count(),1);
   }
   assert.deepEqual(errors, []);

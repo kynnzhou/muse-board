@@ -48,6 +48,7 @@ import "./team.css";
 import "./employee.css";
 
 type Props = {
+  initialId?: string;
   accounts: { uuid: string; alias: string }[];
   dispatch: (employeeId: string, prompt: string, revision: number, autonomous: boolean) => Promise<void>;
 };
@@ -107,9 +108,9 @@ async function download(e: Employee, snapshotId?: string) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
-export function Employees({ accounts, dispatch }: Props) {
+export function Employees({ accounts, dispatch, initialId }: Props) {
   const [list, setList] = useState<Employee[]>([]);
-  const [selected, select] = useState("");
+  const [selected, select] = useState(initialId || "");
   const [query, search] = useState("");
   const [modal, show] = useState<Modal>();
   const [loading, setLoading] = useState(true);

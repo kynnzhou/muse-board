@@ -211,9 +211,9 @@ function TaskDetail({ task, tasks, disabled, run, open }: {
   );
 }
 
-export function TaskCenter() {
+export function TaskCenter({ initialId = "" }: { initialId?: string } = {}) {
   const [tasks, setTasks] = useState<Task[]>([]);
-  const [selected, select] = useState("");
+  const [selected, select] = useState(initialId);
   const [query, search] = useState("");
   const [status, setStatus] = useState("");
   const [kind, setKind] = useState("");

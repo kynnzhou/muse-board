@@ -56,6 +56,9 @@ if (typeof window !== "undefined") {
 }
 import "./styles.css";
 import "./board/shell.css";
+import { preference, remember } from "./board/LakeShell";
+let lakeLayout = preference("layout") === "lake";
+let lakeOverlay = false;
 import { reviewStatus, currentSummary, reviewSources, reviewRoot, reviewDelivery } from "./board/group-review";
 import { refreshReviewRows } from "./board/review";
 import {
@@ -4093,7 +4096,7 @@ function waitNextFramePainted(): Promise<void> {
 }
 
 function computeDesktopOverlayShouldHide(): boolean {
-  return (
+  return (lakeOverlay ||
     modal.kind !== "none" ||
     hasActiveExtensionModal() ||
     Boolean(findDesktopExtensionTab(desktopTab)?.hidesNativeWebview) ||
@@ -10459,6 +10462,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     `;
 
     const appearanceTabHtml = `
+      ${isMobile ? "" : `<div class="appearance-section"><div class="appearance-row-head">
+        <div class="appearance-title">${getLanguage() === "en" ? "Desktop layout" : "桌面布局"}</div>
+        <div class="appearance-seg" role="group">
+          ${[false,true].map(enabled => `<button class="appearance-seg-btn ${enabled === lakeLayout ? "active" : ""}" type="button" data-layout-lake="${enabled}" aria-pressed="${enabled === lakeLayout}">${getLanguage() === "en" ? (enabled ? "Mist Lake" : "Classic") : (enabled ? "雾湖" : "经典")}</button>`).join("")}
+        </div></div></div>`}
       <div class="appearance-section">
         <div class="appearance-row-head">
           <div>
@@ -18428,6 +18436,7 @@ function render(): void {
     pendingRenderAfterComposition = false;
   }
   document.documentElement.dataset.platform = snapshot.platform;
+  document.documentElement.toggleAttribute("data-lake", lakeLayout && !isMobilePlatform(snapshot.platform));
   const sameModal = modal.kind !== "none" && modal.kind === lastRenderedModalKind;
   saveScrollPosition(sameModal);
 
@@ -19648,7 +19657,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       lightweightChat: Boolean(acc.lightweightChat),
     });
   }
+  document.querySelectorAll<HTMLElement>("[data-layout-lake]").forEach(button => {
+    button.onclick = () => {
+      lakeLayout = button.dataset.layoutLake === "true";
+      remember("layout", lakeLayout ? "lake" : "classic");
+      rerenderPreservingScroll();
+    };
+  });
   mountBoard(modal.kind === "muse-board", state, {
+    lake: lakeLayout && !isMobilePlatform(state.platform) ? {
+      mode: state.conflicts.length || hasActiveExtensionModal() ? "blocked" : modal.kind === "muse-board" ? "board" : modal.kind === "none" ? "chat" : modal.kind === "settings" ? "settings" : "blocked",
+      openBoard: () => { void setModal({kind:"muse-board"}); },
+      overlay: visible => { lakeOverlay = visible; syncDesktopOverlayActive(); },
+      command: () => { void setModal({kind:"command-palette", query:""}).then(() => document.getElementById("cmd-palette-input")?.focus()); },
+    } : undefined,
     entry: modal.kind === "muse-board" ? modal.entry : undefined,
     windowAction: (action) => { void invoke("window_control", { action }).catch(() => {}); },
     theme: (dark) => {

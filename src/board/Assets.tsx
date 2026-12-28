@@ -81,10 +81,10 @@ function videoChains(items: Asset[], visible: Asset[]) {
   return groups;
 }
 
-export function Assets() {
+export function Assets({ initialId = "" }: { initialId?: string } = {}) {
   const [items, setItems] = useState<Asset[]>([]);
   const [view, setView] = useState<"all" | "favorites" | "trash">("all");
-  const [filters, setFilters] = useState(empty);
+  const [filters, setFilters] = useState({ ...empty, query: initialId });
   const [revision, refresh] = useState(0);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
