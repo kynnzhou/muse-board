@@ -131,6 +131,8 @@ try {
     ["idleCheck", "空闲唤醒中", "30 秒"],
     ["idleStalled", "空闲等待刷新", "错峰刷新"],
     ["panelStalled", "批准页等待刷新", "未加载"],
+    ["verifyingReload", "正在核实刷新", "重新加载"],
+    ["checkingConnection", "正在确认连接", "60 秒"],
     ["cooldown", "刷新冷却中", "10 分钟"],
   ]) {
     await page.evaluate((value) => { window.report = value; }, status);

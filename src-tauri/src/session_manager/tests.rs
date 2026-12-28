@@ -16,13 +16,44 @@
     for status in ["idleCheck", "holdDraft", "manual", "holdTask", "cooldown", "notReady"] {
       assert_eq!(a.request(status, true, 5), None);
     }
-    a.finish(100, true);
-    assert_eq!(a.request("idleStalled", true, 600_099), None);
+    a.attempted(100, 1, false);
+    assert_eq!(a.request("idleStalled", true, 30_099), None);
     assert_eq!(b.request("stalled", false, 200), Some(true));
-    b.finish(200, false);
+    b.attempted(200, 1, true);
     assert_eq!(b.request("stalled", false, 12_199), None);
     assert_eq!(b.request("stalled", false, 12_200), Some(true));
-    assert_eq!(a.request("panelStalled", true, 600_100), Some(false));
+    assert_eq!(a.request("panelStalled", true, 30_100), Some(false));
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn web_review_reload_needs_a_new_document_and_stable_connection_to_reset_backoff() {
+    let mut a = ReviewRecovery::default();
+    a.attempted(0, 10, false);
+    a.observe(4_000, 10, false);
+    assert!(!a.startup_done);
+    assert_eq!(a.phase(4_000), "verifyingReload");
+    assert_eq!(a.request("disconnected", true, 30_000), Some(false));
+    a.attempted(30_000, 10, false);
+    a.observe(34_000, 11, true);
+    assert!(a.startup_done);
+    assert_eq!(a.phase(34_000), "checkingConnection");
+    a.observe(38_000, 11, false);
+    assert_eq!(a.request("idleStalled", true, 149_999), None);
+    assert_eq!(a.request("idleStalled", true, 150_000), Some(false));
+    a.attempted(150_000, 11, false);
+    a.observe(154_000, 12, false);
+    assert_eq!(a.phase(154_000), "cooldown");
+    assert_eq!(a.request("idleStalled", true, 749_999), None);
+    assert_eq!(a.request("idleStalled", true, 750_000), Some(false));
+    a.attempted(750_000, 12, false);
+    a.observe(754_000, 13, true);
+    // A suspended machine does not supply continuous observations.
+    a.observe(814_000, 13, true);
+    assert_eq!(a.phase(814_000), "cooldown");
+    for i in 1..=15 { a.observe(814_000 + i * 4_000, 13, true); }
+    assert_eq!(a.phase(874_000), "");
+    assert_eq!(a.request("idleStalled", true, 875_000), Some(false));
   }
 
   #[cfg(desktop)]
