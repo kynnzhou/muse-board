@@ -46,6 +46,9 @@ pub fn report(hint: &str) {
 }
 
 pub fn init() {
+  // WebView2 gives this inherited override priority over every per-account data directory.
+  // Clear it for this process before starting the runtime so profiles stay isolated.
+  std::env::remove_var("WEBVIEW2_USER_DATA_FOLDER");
   if let Some(path) = path() {
     if path.metadata().is_ok_and(|m| m.len() > 128 * 1024) {
       let _ = fs::rename(&path, path.with_extension("previous.log"));
