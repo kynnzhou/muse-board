@@ -34,7 +34,10 @@ test("AgentRemote requires consent, shows session state and stops every mode", a
       ` },
   });
   const browser = await chromium.launch({
-    executablePath: process.env.CHROME_PATH, headless: true,
+    // GitHub's Ubuntu runner ships Chrome, but npm ci does not install Playwright browsers.
+    executablePath: process.env.CHROME_PATH,
+    channel: !process.env.CHROME_PATH && process.env.GITHUB_ACTIONS === "true" && process.platform === "linux" ? "chrome" : undefined,
+    headless: true,
     args: ["--disable-background-networking", "--disable-component-update"],
   });
   t.after(() => browser.close());
