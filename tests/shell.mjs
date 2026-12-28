@@ -256,6 +256,10 @@ try {
     { id: "goal", role: "user", content: "写一份书店开业活动策划", targets: [], createdAtMs: Date.now() },
     { ...row("poster", 0, "海报以暖色灯光和书店的橱窗为主画面。".repeat(260)),
       media: Array.from({ length: 6 }, (_, i) => ({ kind: "file", url: "", name: "草稿" + i + ".txt" })) },
+    { ...row("poster-delivery", 0, "最终交付正文：暖色灯光下的书店橱窗。\n```note_action\n{\"secret\":\"hide\"}\n```", "reply"),
+      replyToId: "poster", task: { kind: "reply", userMsgId: "goal" },
+      media: [{ kind: "file", url: "", name: "成稿.txt" }],
+      noteActions: [{ id: "note-1", kind: "append", status: "executed", title: "笔记动作" }] },
     row("intro", 2, "街角新开了一家书店。周末来读第一本书。"),
     row("video", 3, "三镜脚本，先从玻璃门上的倒影开始。"),
     row("first", 1, refusal, "commander_summary"),
@@ -269,14 +273,17 @@ try {
   assert.equal(await page.locator("[data-retry-msg-id]").getAttribute("data-retry-msg-id"), "last");
   assert.equal(await page.locator(".review-source").count(), 3);
   assert.equal(await page.locator(".group-round-chip.warn .group-round-badge").textContent(), "汇总未完成");
-  assert.match(await page.locator('[data-review-source="poster"]').textContent(), /6 个附件/);
+  const posterSource = page.locator('[data-review-source="poster-delivery"]');
+  assert.match(await posterSource.textContent(), /最终交付正文/);
+  assert.match(await posterSource.textContent(), /7 个附件/);
+  assert.doesNotMatch(await posterSource.textContent(), /note_action|hide/);
   await snap("group-refused");
   await page.setViewportSize({ width: 760, height: 570 });
   await page.locator('[data-retry-msg-id="last"]').evaluate((el) => el.scrollIntoView({ block: "end" }));
   await snap("group-refused-small");
   assert.ok(await page.locator(".review-sources").evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
-  await page.locator('[data-review-source="poster"]').click();
-  await page.locator('[data-msg-id="poster"].is-search-hit').waitFor();
+  await posterSource.click();
+  await page.locator('[data-msg-id="poster-delivery"].is-search-hit').waitFor();
   assert.deepEqual(await page.evaluate(() => window.actions), beforeReview);
   await page.setViewportSize({ width: 1360, height: 860 });
   const tool = { ...row("tool", 1, "", "reply"), replyToId: "last", stageLabel: "读取笔记" };

@@ -222,7 +222,7 @@ export function Board({
     modal = batch || confirming;
   useEffect(() => {
     queue.changed = () => tick((v) => v + 1);
-    queue.restore = (id, text) => setDrafts((d) => ({ ...d, [id]: originalTask(text) }));
+    queue.restore = (id, text, original) => setDrafts((d) => ({ ...d, [id]: originalTask(text, original) }));
     return () => {
       queue.changed = () => {};
       queue.restore = () => {};
@@ -317,7 +317,7 @@ export function Board({
   }
   function retract(r: Job) {
     const restore = queue.canRestore(idOf(r));
-    if (restore) edit(idOf(r), originalTask(r.prompt));
+    if (restore) edit(idOf(r), originalTask(r.prompt, queue.originalText(idOf(r))));
     queue.remove(idOf(r));
     reset();
     notify(restore ? "已撤回，内容保留在草稿中" : "已撤回团队中心请求");
@@ -336,7 +336,7 @@ export function Board({
       review.some((id) => queue.contextKey(id) !== checked[id])
     )
       return;
-    const ids = queue.enqueue(outgoing);
+    const ids = queue.enqueue(outgoing, true, drafts);
     setDrafts((d) =>
       Object.fromEntries(Object.entries(d).filter(([id]) => !ids.includes(id))),
     );

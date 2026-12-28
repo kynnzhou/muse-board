@@ -423,6 +423,43 @@ try {
   await manual.waitForFunction(()=>window.__museBoardReview.status === 'manual');
   await check(manual,[]);
   assert.equal(await manual.evaluate(()=>window.__museBoardReview.paymentMention), true);
+  const manualOnOtherTab = async disabled => {
+    const tabHtml = disabled
+      ? tabs.replace('aria-label="批准"','aria-label="批准" disabled')
+      : tabs;
+    const page = await start('<aside><header>空闲中</header>'+tabHtml+
+      '<div id="panel">动态</div><div data-testid="hatch-inline-approval-card">'+
+      make('inline-manual',heading,'使用浏览器','不使用','确认支付')+'</div></aside>');
+    await page.evaluate(()=>{
+      for(const btn of document.querySelectorAll('nav button')) btn.onclick=()=>{
+        for(const b of document.querySelectorAll('nav button')) b.setAttribute('aria-pressed',String(b===btn));
+        document.querySelector('#panel').textContent=btn.getAttribute('aria-label');
+      };
+    });
+    await apply(page,{browser:true},1);
+    await page.waitForFunction(()=>window.__museBoardReview.status === 'manual');
+    assert.equal(await page.evaluate(()=>window.__museBoardReview.paymentMention),true);
+    assert.equal(await page.evaluate(()=>window.clicks.length),0);
+    return page;
+  };
+  const manualOpening = await manualOnOtherTab(false);
+  await manualOpening.locator('button[aria-label="动态"]').click();
+  assert.equal(await tick(manualOpening,4000),'manual');
+  assert.equal(await manualOpening.evaluate(()=>window.clicks.length),1);
+  await manualOpening.close();
+  const manualBlockedTab = await manualOnOtherTab(true);
+  await tick(manualBlockedTab,4000);
+  assert.equal(await manualBlockedTab.evaluate(()=>window.__museBoardReview.status),'manual');
+  assert.equal(await manualBlockedTab.evaluate(()=>window.clicks.length),0);
+  await manualBlockedTab.close();
+  const choiceOnOtherTab = await start('<aside><header>空闲中</header>'+tabs+
+    '<div id="panel">动态</div><div data-testid="hatch-inline-approval-card">'+
+    make('inline-choice',use,'使用浏览器','不使用','<input type="checkbox" checked>')+
+    '</div></aside>');
+  await apply(choiceOnOtherTab,{browser:true},1);
+  await choiceOnOtherTab.waitForFunction(()=>window.__museBoardReview.status === 'choices');
+  assert.equal(await choiceOnOtherTab.evaluate(()=>window.clicks.length),0);
+  await choiceOnOtherTab.close();
   const stopList = await start('<aside><h3>需要审核</h3>'+make('stop',heading,'使用浏览器','不使用',details+'仅核对。遇到付款立即停下并报告。')+'</aside>');
   await apply(stopList,{simple:true},1);
   await stopList.waitForFunction(()=>window.__museBoardReview.status === 'manual' && window.__museBoardReview.paymentMention);

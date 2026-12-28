@@ -65,3 +65,31 @@ export function reviewSources(messages: Message[], summary: Message) {
   }
   return Array.from(rows.values());
 }
+
+// Follow completed tool replies attached to one member's submission. Earlier
+// replies remain context, while the last delivered message is the scroll target.
+export function reviewDelivery(messages: Message[], root: Message) {
+  const chain: Message[] = [root];
+  const sender = root.sender;
+  const userMsgId = root.task?.userMsgId;
+  if (!sender || !userMsgId) return root.status === "done" ? chain : [];
+  const seen = new Set([root.id]);
+  for (let index = 0; index < chain.length; index++) {
+    const parent = chain[index];
+    for (const child of messages) {
+      if (
+        child.role !== "assistant" ||
+        child.replyToId !== parent.id ||
+        seen.has(child.id) ||
+        child.sender?.providerId !== sender.providerId ||
+        child.sender?.uuid !== sender.uuid ||
+        child.task?.userMsgId !== userMsgId
+      ) {
+        continue;
+      }
+      seen.add(child.id);
+      chain.push(child);
+    }
+  }
+  return chain.filter((m) => m.status === "done");
+}

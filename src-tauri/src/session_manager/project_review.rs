@@ -47,6 +47,52 @@ fn slot(m: &GroupChatMessage) -> &str {
     .map_or("", |(s, _)| s.as_str())
 }
 
+// A worker can finish its first turn and then continue through tool follow-ups.
+// Keep the chain scoped to this account and project request so one failed tool
+// cannot disappear behind an earlier partial answer.
+fn member_chain<'a>(
+  group: &'a GroupChatRecord,
+  root: &'a GroupChatMessage,
+) -> Vec<&'a GroupChatMessage> {
+  let mut chain = vec![root];
+  let Some(user) = root.task.as_ref().map(|t| t.user_msg_id.as_str()) else {
+    return chain;
+  };
+  let Some(sender) = root.sender.as_ref() else {
+    return chain;
+  };
+  let mut seen = HashSet::from([root.id.as_str()]);
+  let mut next = 0;
+  while let Some(parent) = chain.get(next).copied() {
+    for child in &group.messages {
+      if child.role != "assistant"
+        || child.reply_to_id.as_deref() != Some(parent.id.as_str())
+        || child.sender.as_ref() != Some(sender)
+        || child
+          .task
+          .as_ref()
+          .is_some_and(|t| t.user_msg_id != user)
+        || !seen.insert(child.id.as_str())
+      {
+        continue;
+      }
+      chain.push(child);
+    }
+    next += 1;
+  }
+  chain
+}
+
+fn member_chain_pending(group: &GroupChatRecord, root: &GroupChatMessage) -> bool {
+  member_chain(group, root).into_iter().any(|message| {
+    message.status != GroupReplyStatus::Done
+      || message
+        .task
+        .as_ref()
+        .is_some_and(|task| task.submission_unconfirmed)
+  })
+}
+
 pub(super) fn instruction(
   group: &GroupChatRecord,
   user: &str,
@@ -57,7 +103,7 @@ pub(super) fn instruction(
   let mut entries = Vec::new();
   for m in latest(group, user, round) {
     let text = SessionManager::completed_group_reply_text(group, m).ok_or("成员尚未完成")?;
-    let body = if m.status != GroupReplyStatus::Done {
+    let body = if m.status != GroupReplyStatus::Done || member_chain_pending(group, m) {
       "执行异常，待核验".into()
     } else {
       neutralize_links_for_commander(&text.chars().take(4000).collect::<String>())
@@ -288,6 +334,7 @@ pub(super) fn evaluate(
       pending += 1;
       continue;
     }
+    let chain_pending = member_chain_pending(group, row);
     let kind = brief(row).trim();
     let body = if kind.starts_with("【文字】") {
       // Generated attachment labels are context for the reviewer, never source text.
@@ -303,7 +350,7 @@ pub(super) fn evaluate(
     } else {
       has_media_evidence(group, row, dir, &selected)
     };
-    if row.status != GroupReplyStatus::Done || row.task.as_ref().is_some_and(|t| t.submission_unconfirmed) || !supported
+    if row.status != GroupReplyStatus::Done || chain_pending || !supported
     {
       pending += 1;
       continue;
@@ -783,6 +830,81 @@ B|通过|「巷口的花摊」点题";
     assert!(group.messages[3].stage_label.as_deref().unwrap().ends_with(REFUSED));
     assert!(!group.messages[3].task.as_ref().unwrap().has_dispatch);
     assert!(check_summary_retry(&group, 3).is_ok());
+  }
+
+  #[test]
+  fn failed_tool_chain_blocks_verdicts_and_recovers_without_hiding_other_members() {
+    let (mut group, summary, workers) = example();
+    let mut child = followup("tool-result", &group.messages[0]);
+    child.content = "工具调用失败".into();
+    group.messages.push(child);
+    for status in [
+      GroupReplyStatus::Error,
+      GroupReplyStatus::NeedsAuth,
+      GroupReplyStatus::WaitingApproval,
+    ] {
+      group.messages[2].status = status;
+      let (_, label) = evaluate(
+        &group,
+        &summary,
+        "A|通过|「巷口的花摊」\nB|通过|「巷口的花摊」",
+        &workers,
+        Path::new("."),
+      );
+      assert!(label.ends_with("待核验"), "{status:?}: {label}");
+      let (plan, label) = evaluate(
+        &group,
+        &summary,
+        "A|通过|「巷口的花摊」\nB|返工|第二句改为笑脸特写",
+        &workers,
+        Path::new("."),
+      );
+      let CommanderPlan::Dispatch { tasks, .. } = plan else {
+        panic!("{status:?}: {label}");
+      };
+      assert_eq!(tasks.len(), 1, "{status:?}");
+      assert_eq!(tasks[0].target_member.uuid, "B", "{status:?}");
+      assert!(label.contains("待核验 1 项"), "{status:?}: {label}");
+      if status == GroupReplyStatus::WaitingApproval {
+        assert!(instruction(&group, "goal", 1, 2, "用文字写稿").is_err());
+      } else {
+        let prompt = instruction(&group, "goal", 1, 2, "用文字写稿").unwrap();
+        assert!(
+          prompt.contains("编号 A（") && prompt.contains("执行异常，待核验"),
+          "{status:?}: {prompt}"
+        );
+        assert!(prompt.contains("B 春天"));
+      }
+    }
+    group.messages[2].status = GroupReplyStatus::Done;
+    group.messages[2].content = "工具返回并完成补充。".into();
+    group.messages[2].task.as_mut().unwrap().submission_unconfirmed = true;
+    let (_, label) = evaluate(
+      &group,
+      &summary,
+      "A|通过|「巷口的花摊」\nB|通过|「巷口的花摊」",
+      &workers,
+      Path::new("."),
+    );
+    assert!(label.ends_with("待核验"));
+    group.messages[2].task.as_mut().unwrap().submission_unconfirmed = false;
+    let mut unrelated_sender = followup("other-sender", &group.messages[0]);
+    unrelated_sender.sender = group.messages[1].sender.clone();
+    unrelated_sender.status = GroupReplyStatus::Error;
+    let mut unrelated_request = followup("other-request", &group.messages[0]);
+    unrelated_request.status = GroupReplyStatus::Error;
+    unrelated_request.task.as_mut().unwrap().user_msg_id = "another".into();
+    group.messages.extend([unrelated_sender, unrelated_request]);
+    let (_, label) = evaluate(
+      &group,
+      &summary,
+      "A|通过|「巷口的花摊」\nB|通过|「巷口的花摊」",
+      &workers,
+      Path::new("."),
+    );
+    assert!(label.contains("AI 验收通过"), "{label}");
+    let prompt = instruction(&group, "goal", 1, 2, "用文字写稿").unwrap();
+    assert!(prompt.contains("工具返回并完成补充"));
   }
 
   #[test]

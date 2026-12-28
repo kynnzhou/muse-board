@@ -156,8 +156,9 @@ export function assignmentText(draft: string, choices: Choice[]) {
     end
   );
 }
-// Retry and recall must start from the user's task, never from the appended copy.
-export function originalTask(text: string) {
+// Historical messages have no saved draft, so strip the generated copy.
+export function originalTask(text: string, saved?: string) {
+  if (saved !== undefined) return saved;
   const at = text.indexOf(start);
   return at > 0 && text.endsWith(end) ? text.slice(0, at) : text;
 }
