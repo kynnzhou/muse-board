@@ -201,3 +201,36 @@ test("a changed conversation returns the queued task without sending it", async 
   assert.deepEqual(restored, [["0", "private"]]);
   assert.equal(q.rows()[0].phase, "error");
 });
+
+test("queue keeps original drafts separate and restores them after failures", async () => {
+  const { data } = harness();
+  const original = "保留用户原文\n\n【Muse Board · 本次任务参考资料】\n原文片段\n【参考资料结束】";
+  const outgoing = original + "\n\n【Muse Board · 本次任务参考资料】\n追加资料\n【参考资料结束】";
+  const q = new BoardQueue({
+    send: async () => {
+      throw Error("connection failed");
+    },
+    read: async () => data,
+  });
+  const restored = [];
+  q.restore = (id, text, saved) => restored.push([id, text, saved]);
+  q.update(data);
+  q.enqueue({ 0: outgoing }, true, { 0: original });
+  await flush();
+  assert.equal(q.originalText("0"), undefined);
+  assert.deepEqual(restored, [["0", outgoing, original]]);
+
+  q.pause(true);
+  q.enqueue({ 0: outgoing }, true, { 0: original });
+  assert.equal(q.originalText("0"), original);
+  data.cueDirectChats.push({
+    providerId: "muse",
+    accountUuid: "0",
+    activeTopicId: "changed",
+    messages: [],
+  });
+  q.update(data);
+  q.pause(false);
+  await flush();
+  assert.deepEqual(restored.at(-1), ["0", outgoing, original]);
+});

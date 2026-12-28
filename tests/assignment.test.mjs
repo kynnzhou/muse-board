@@ -50,6 +50,10 @@ test("no memory, review, history or disabled skill body is attached", () => {
   assert.equal(originalTask(text), draft);
   assert.equal(assignmentText(draft, []), draft);
   assert.equal(assignmentText(originalTask(text), plan), text);
+  const colliding = draft + "\n\n【Muse Board · 本次任务参考资料】\n用户自带的参考文字\n【参考资料结束】";
+  const wrapped = assignmentText(colliding, plan);
+  assert.equal(originalTask(wrapped, colliding), colliding);
+  assert.notEqual(originalTask(wrapped), colliding);
 });
 test("per-document settings persist across versions and apply only to this member", () => {
   let lib = add(empty(), "skill", "video-edit");

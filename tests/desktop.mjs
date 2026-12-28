@@ -211,6 +211,48 @@ async function testReview(page, click) {
   // Another pending message in the active topic must not capture a historical click.
   await page.locator("#direct-search-toggle-btn").click();
   await page.locator("#direct-search-input").fill("no-match");
+  const input = page.locator("#cue-direct-input");
+  const blockedByDraft = async () => {
+    await page.evaluate(() => {
+      window.actions = [];
+      window.observed = [];
+    });
+    const dialog = page.waitForEvent("dialog").then((item) => item.dismiss());
+    await Promise.all([
+      dialog,
+      notify("muse-direct-review", "row-1", "earlier-review", "approval-b"),
+    ]);
+    assert.deepEqual(await page.evaluate(() => window.actions), []);
+    assert.deepEqual(await page.evaluate(() => window.observed), []);
+  };
+  await input.waitFor();
+  await input.evaluate((el) => {
+    el.value = "仅输入框中的草稿";
+  });
+  await blockedByDraft();
+  assert.equal(await input.inputValue(), "仅输入框中的草稿");
+  await input.evaluate((el) => {
+    el.value = "";
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await input.fill("已记录但输入框已清的草稿");
+  await input.evaluate((el) => {
+    el.value = "";
+  });
+  await blockedByDraft();
+  await input.evaluate((el) => {
+    el.value = "";
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await page.locator("#direct-file-input").setInputFiles({
+    name: "sticky.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("keep"),
+  });
+  await page.locator(".composer-attach-file-name").filter({ hasText: "sticky.txt" }).waitFor();
+  await blockedByDraft();
+  await page.locator('[data-remove-attach-idx="0"]').click();
+  await page.locator(".composer-attach-tray").waitFor({ state: "detached" });
   await notify("muse-direct-review", "row-1", "earlier-review", "approval-b");
   await page.waitForFunction(() => window.actions.at(-1)?.cmd === "switch_account");
   assert.deepEqual(await page.evaluate(() => window.actions), [

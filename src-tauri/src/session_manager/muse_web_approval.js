@@ -404,6 +404,9 @@
       if (!kind) continue;
       if (state.status === 'waiting' && visible(button) && !button.closest(excluded) && pending(button)) state.status = 'unmatched';
       const card = inspect(button, name, kind);
+      if (!card && (state.status === 'manual' || state.status === 'choices')) {
+        return;
+      }
       if (!card || handledCards.get(card) === id) continue;
       handledCards.set(card, id);
       if (id) {
@@ -419,6 +422,7 @@
       schedule();
       return;
     }
+    if (state.status === 'manual' || state.status === 'choices') return;
     // Opening a summary only reveals the card. A fresh scan must validate the
     // full title, request details and both actions before approving anything.
     if (disclosure) {
@@ -427,6 +431,7 @@
       disclosure.click();
       schedule();
     } else if (!panelOpen && (group || (entry && !mounted))) {
+      if (state.status === 'unmatched') return;
       if (manualTab || modal() || lastScan - lastInteraction < 2500) {
         state.status = 'browsing';
         return;

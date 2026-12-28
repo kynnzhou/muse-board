@@ -56,7 +56,7 @@ if (typeof window !== "undefined") {
 }
 import "./styles.css";
 import "./board/shell.css";
-import { reviewStatus, currentSummary, reviewSources, reviewRoot } from "./board/group-review";
+import { reviewStatus, currentSummary, reviewSources, reviewRoot, reviewDelivery } from "./board/group-review";
 import { refreshReviewRows } from "./board/review";
 import {
   attachLiquidLens,
@@ -17440,13 +17440,31 @@ function renderGroupLiveStatusSlotHtml(state: ManagerSnapshot, group: GroupChatR
 
 function renderReviewSources(state: ManagerSnapshot, group: GroupChatRecord, summary: GroupChatMessage): string {
   const sources = reviewSources(group.messages, summary);
-  const rows = sources.map((m) => {
-    const name = resolveGroupMessageSenderName(state, m);
-    const media = m.media?.length ?? 0;
-    const body = m.noteActions?.length ? stripNoteActionBlocksForDisplay(m.content) : m.content;
-    const preview = m.status !== "done" ? t("提交受阻") : m.task?.submissionUnconfirmed ? t("提交待确认")
-      : body.trim().slice(0, 100).replace(/\s+/g, " ") || (media ? t("附件") : t("无正文"));
-    return `<button type="button" class="review-source" data-review-source="${escapeHtml(m.id)}">
+  const rows = sources.map((root) => {
+    const name = resolveGroupMessageSenderName(state, root);
+    const parts = reviewDelivery(group.messages, root).map((message) => ({
+      message,
+      content: message.noteActions?.length
+        ? stripNoteActionBlocksForDisplay(message.content)
+        : message.content,
+    }));
+    const media = parts.length
+      ? parts.reduce((count, part) => count + (part.message.media?.length ?? 0), 0)
+      : root.media?.length ?? 0;
+    const body = parts
+      .map((part) => part.content.trim())
+      .filter(Boolean)
+      .reverse()
+      .join("\n\n");
+    const target = [...parts]
+      .reverse()
+      .find((part) => part.content.trim() || (part.message.media?.length ?? 0))
+      ?.message ?? root;
+    const unconfirmed = root.task?.submissionUnconfirmed
+      || parts.some((part) => part.message.task?.submissionUnconfirmed);
+    const preview = !parts.length ? t("提交受阻") : unconfirmed ? t("提交待确认")
+      : body.slice(0, 100).replace(/\s+/g, " ") || (media ? t("附件") : t("无正文"));
+    return `<button type="button" class="review-source" data-review-source="${escapeHtml(target.id)}">
       <span>${escapeHtml(name)}</span><span>${escapeHtml(preview)}</span>
       <span>${media ? tHtml("{0} 个附件", media) + " · " : ""}${tHtml("看原文")} ↗</span></button>`;
   });
@@ -19323,9 +19341,28 @@ async function visitMuseReview(target: NotificationClickTarget) {
       window.alert("这条提醒对应的待审批状态已变化，请查看账号当前状态。");
       return;
     }
+    if (document.querySelector(".mb-dialog .mb-assignment")) {
+      window.alert("请先完成或返回当前派单核对，再到「" + account.alias + "」核对授权。");
+      return;
+    }
     if ((modal.kind !== "none" && modal.kind !== "muse-board") || document.querySelector(".team-dialog") || snapshot?.conflicts.length) {
       window.alert("请先保存并关闭当前窗口，再到「" + account.alias + "」核对授权。");
       return;
+    }
+    if (topic) {
+      const draftKey = `muse:${uuid}`;
+      const currentInput = snapshot?.activeAccount?.providerId === "muse"
+        && snapshot.activeAccount.uuid === uuid
+        ? document.querySelector<HTMLTextAreaElement>("#cue-direct-input")?.value ?? ""
+        : "";
+      if (
+        (cueDirectDrafts[draftKey] ?? "").trim()
+        || currentInput.trim()
+        || (directAttachedFiles[draftKey]?.length ?? 0) > 0
+      ) {
+        window.alert("当前账号还有未发送的草稿或附件，请先处理后再查看历史审批。");
+        return;
+      }
     }
     if (topic) {
       acceptSnapshot(await invoke<ManagerSnapshot>("switch_direct_chat_topic", {

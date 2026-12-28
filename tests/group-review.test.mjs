@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { reviewStatus, currentSummary, reviewSources, reviewRoot } from "../src/board/group-review.ts";
+import { reviewStatus, currentSummary, reviewSources, reviewRoot, reviewDelivery } from "../src/board/group-review.ts";
 
 const message = (id, uuid, hopDepth = 1, userMsgId = "goal") => ({
   id, role: "assistant", status: "done", hopDepth,
@@ -48,4 +48,21 @@ test("tool replies preserve the original review state and block concurrent retri
   assert.equal(reviewRoot(messages, foreign), foreign);
   const cycle = { ...child, replyToId: "nested" };
   assert.equal(reviewRoot([cycle, nested], nested), nested);
+});
+
+test("review delivery follows matching tool replies and ignores other accounts or tasks", () => {
+  const root = message("root", "a");
+  const child = {
+    ...message("child", "a"),
+    replyToId: "root",
+    task: { kind: "reply", userMsgId: "goal" },
+  };
+  const nested = { ...child, id: "nested", replyToId: "child" };
+  const otherAccount = { ...child, id: "other-account", sender: { providerId: "muse", uuid: "b" } };
+  const otherTask = { ...child, id: "other-task", task: { kind: "reply", userMsgId: "other" } };
+  const failed = { ...child, id: "failed", status: "error" };
+  assert.deepEqual(
+    reviewDelivery([root, child, nested, otherAccount, otherTask, failed], root).map((m) => m.id),
+    ["root", "child", "nested"],
+  );
 });

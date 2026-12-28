@@ -8,6 +8,9 @@ export async function testAssignments({
   dialog,
   shots,
 }) {
+  await page.waitForFunction(
+    () => window.listeners["notification-open-target"],
+  );
   const create = async (kind, name, text) => {
     await click("新建" + kind);
     await dialog.locator("input").first().fill(name);
@@ -37,6 +40,25 @@ export async function testAssignments({
   await video.locator(".mb-choices").waitFor();
   await article.locator(".mb-choices").waitFor();
   assert.equal(await article.locator("input:checked").count(), 1);
+  assert.equal(await video.locator("input:checked").count(), 4);
+  await page.evaluate(() => {
+    window.actions = [];
+  });
+  const interrupted = page.waitForEvent("dialog").then((dialog) => dialog.dismiss());
+  await Promise.all([
+    interrupted,
+    page.evaluate(() =>
+      window.listeners["notification-open-target"]({
+        payload: {
+          kind: "muse-web-review",
+          providerId: "muse",
+          accountUuid: "row-2",
+        },
+      }),
+    ),
+  ]);
+  assert.deepEqual(await page.evaluate(() => window.actions), []);
+  assert.equal(await page.locator(".mb-dialog .mb-assignment").count(), 2);
   assert.equal(await video.locator("input:checked").count(), 4);
   assert.equal(await page.evaluate(() => window.calls.length), 0);
   await page.waitForTimeout(300);
@@ -71,13 +93,41 @@ export async function testAssignments({
     true,
   );
   await click("返回修改");
-  await task.fill("做一条短视频");
+  const draftWithMarkers =
+    "请保留这段原文：\n\n【Muse Board · 本次任务参考资料】\n用户自带的参考资料\n【参考资料结束】\n做成短视频";
+  await task.fill(draftWithMarkers);
   await click("暂停派发");
   await click("核对当前任务");
   await click("确认派发");
   await click("撤回");
-  assert.equal(await task.inputValue(), "做一条短视频");
+  assert.equal(await task.inputValue(), draftWithMarkers);
   assert.equal(await page.evaluate(() => window.calls.length), 0);
+  await click("继续派发");
+  await page.evaluate(() => {
+    const raw = window.__TAURI_INTERNALS__.invoke;
+    window.__rawInvoke = raw;
+    window.__sendAttempts = 0;
+    window.__TAURI_INTERNALS__.invoke = (cmd, args) => {
+      if (cmd === "send_direct_message") {
+        window.__sendAttempts++;
+        return Promise.reject("模拟发送失败");
+      }
+      return raw(cmd, args);
+    };
+  });
+  await task.fill(draftWithMarkers);
+  await click("核对当前任务");
+  await page.locator(".mb-choices").waitFor();
+  await click("确认派发");
+  await page.waitForFunction(
+    (draft) =>
+      document.querySelector(".mb-composer textarea")?.value === draft,
+    draftWithMarkers,
+  );
+  assert.equal(await page.evaluate(() => window.__sendAttempts), 1);
+  await page.evaluate(() => {
+    window.__TAURI_INTERNALS__.invoke = window.__rawInvoke;
+  });
   await page.evaluate(() => {
     const open = indexedDB.open.bind(indexedDB);
     indexedDB.open = (name, ...args) => {
@@ -92,5 +142,26 @@ export async function testAssignments({
   await click("仅发送任务");
   assert.equal(await confirm.isEnabled(), true);
   assert.equal(await page.evaluate(() => window.calls.length), 0);
+  await click("返回修改");
+  await page.waitForSelector(".mb-dialog", { state: "detached" });
+  await page.evaluate(() => {
+    window.actions = [];
+  });
+  await page.evaluate(() =>
+    window.listeners["notification-open-target"]({
+      payload: {
+        kind: "muse-web-review",
+        providerId: "muse",
+        accountUuid: "row-2",
+      },
+    }),
+  );
+  await page.waitForFunction(
+    () =>
+      window.actions.some(
+        (action) =>
+          action?.cmd === "switch_account" && action.args?.uuid === "row-2",
+      ),
+  );
   console.log("Assignment review, isolation, size limit, recall and storage failure passed");
 }
