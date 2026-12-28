@@ -380,7 +380,7 @@ fn conversation_id(root: &Path, caller: &str, t: &Value) -> Result<String, Strin
 }
 
 // Read movie duration without invoking an external program or loading the video into memory.
-fn duration_ms(path: &Path) -> Option<u64> {
+pub(crate) fn duration_ms(path: &Path) -> Option<u64> {
   use std::io::{Read, Seek, SeekFrom};
   let mut f = fs::File::open(path).ok()?;
   let len = f.metadata().ok()?.len();
@@ -462,6 +462,8 @@ fn job(root: &Path, caller: &str, t: &Value) -> Out {
   };
   let error = match state {
     "failed" => json!({"code":"failed","message":"任务失败，请在工作台核对"}),
+    "needs_review" if t["downloadPending"].as_array().is_some_and(|a| !a.is_empty()) =>
+      json!({"code":"download_pending","message":"原件尚未下载，请在创作台仅重新下载"}),
     "needs_review" => json!({"code":"needs_review","message":"结果待核对，请勿重复发送"}),
     _ => Value::Null,
   };
@@ -499,7 +501,11 @@ async fn poll(
   let until = Instant::now() + Duration::from_secs(wait);
   loop {
     let t = task(root, caller, id)?;
-    let t = workspace::refresh(root, &mgr.get_snapshot().await, t)?;
+    let t = if t["studioProtocol"] == true {
+      studio::refresh(root, t)?
+    } else {
+      workspace::refresh(root, &mgr.get_snapshot().await, t)?
+    };
     let view = job(root, caller, &t)?;
     if !matches!(field(&view, "status"), "queued" | "running")
       || view["needs_human"] == true
@@ -621,7 +627,7 @@ fn refs(root: &Path, caller: &str, args: &Value) -> Result<Vec<String>, String> 
 // Studio owns each individual task. This small index only records the operation that groups
 // them, so an HTTP retry after a changed conversation cannot silently create a new chain.
 const DB_ERROR: &str = "操作媒体请求记录失败";
-fn instance() -> &'static str {
+pub(crate) fn instance() -> &'static str {
   static RUN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
   RUN.get_or_init(|| Uuid::new_v4().to_string())
 }
@@ -836,6 +842,9 @@ async fn start(
     )?;
     let (count, target, text) = steps(args)?;
     let (t, asset_id) = source(root, caller, args)?;
+    if target > 0 && duration_ms(&path(root, &asset_id)?).is_none_or(|ms| ms >= target * 1000) {
+      return Err("请确认原片时长，目标时长须大于原片".into());
+    }
     p["count"] = json!(count);
     p["target"] = json!(target);
     p["source"] = json!(asset_id);
@@ -1070,13 +1079,7 @@ pub async fn handle(
           .and_then(|a| a.last())
           .ok_or(MISSING)?;
         let t = task(root, caller, field(head, "id"))?;
-        let ctx = workspace::context(&snap, field(&t, "accountId"));
-        c["can_extend"] = json!(
-          t["topicId"] == ctx[0]
-            && t["messageId"] == ctx[2]
-            && !ctx[2].is_empty()
-            && crate::protocol_muse::parse_muse_session_id_from_thread_url(&ctx[1]).is_some()
-        );
+        c["can_extend"] = json!(studio::check_source(root, &t, caller).is_ok());
       }
       Ok(c)
     }
@@ -1128,9 +1131,7 @@ pub async fn handle(
         let _guard = SUBMIT.lock().await;
         let current = progress(root, mgr, caller, id, 0).await?;
         if current["chain"]["status"] == "running" {
-          if let Some(t) = group(root, caller, id)?.last() {
-            cancel(app, mgr, caller, t).await?;
-          }
+          // Stop future steps. An accepted turn may still finish and must remain observable.
           stop(root, caller, id, "cancelled")?;
         }
       }

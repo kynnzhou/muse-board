@@ -1,8 +1,13 @@
 use crate::{
   asset_library::{self, ArchiveSource},
+  media_api::{duration_ms, instance},
   protocol_client::DirectUploadAttachment,
+  protocol_muse::{self, MuseStudioMediaItem, MuseStudioOutcome, MuseStudioSendParams},
   session_manager::SessionManager,
-  storage::{now_ms, AccountRecord, AuthState, CueDirectChatRecord, GroupChatMessage, GroupReplyStatus},
+  storage::{
+    now_ms, AccountKey, AccountRecord, AuthState, CueDirectChatRecord, GroupChatMessage,
+    GroupReplyStatus,
+  },
   workspace::{self, field},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -17,6 +22,7 @@ use uuid::Uuid;
 
 type Out = Result<Value, String>;
 const MAX_IMAGE: usize = 20 * 1024 * 1024;
+const MAX_VIDEO: usize = 200 * 1024 * 1024;
 
 fn image_type(bytes: &[u8]) -> Result<(&'static str, &'static str), String> {
   if bytes.len() >= 30
@@ -56,7 +62,10 @@ fn image_type(bytes: &[u8]) -> Result<(&'static str, &'static str), String> {
 
 fn media_name(name: &str, ext: &str) -> String {
   let leaf = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
-  let stem = Path::new(leaf).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+  let stem = Path::new(leaf)
+    .file_stem()
+    .and_then(|s| s.to_str())
+    .unwrap_or("");
   let stem: String = stem
     .chars()
     .filter(|c| !c.is_control() && !"?#:".contains(*c))
@@ -105,8 +114,8 @@ fn reference(root: &Path, args: &Value) -> Out {
 fn attachments(library: &Path, ids: &[String]) -> Result<Vec<DirectUploadAttachment>, String> {
   let mut files = Vec::new();
   for id in ids {
-    let path = asset_library::open_path(library, id)?;
-    let bytes = read_image(&path)?;
+    let path = asset_library::verified_path(library, id)?;
+    let bytes = upload_image(read_image(&path)?)?;
     let (mime, ext) = image_type(&bytes)?;
     files.push(DirectUploadAttachment {
       name: format!("reference-{}.{ext}", files.len() + 1),
@@ -118,6 +127,33 @@ fn attachments(library: &Path, ids: &[String]) -> Result<Vec<DirectUploadAttachm
     });
   }
   Ok(files)
+}
+
+// Only resize the upload copy. The archived reference is also the user's original.
+fn upload_image(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+  #[cfg(not(any(target_os = "android", target_os = "ios")))]
+  if !bytes.starts_with(b"RIFF") {
+    let img = image::load_from_memory(&bytes).map_err(|_| "图片损坏或无法解码")?;
+    if img.width().max(img.height()) > 4096 || bytes.len() > 10 * 1024 * 1024 {
+      let mut out = Vec::new();
+      let scaled = img.thumbnail(3072, 3072);
+      if img.color().has_alpha() {
+        scaled
+          .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+          .map_err(|_| "无法缩小透明图片")?;
+        if out.len() > MAX_IMAGE {
+          return Err("缩小后的透明图片超过 20 MiB".into());
+        }
+        return Ok(out);
+      }
+      let rgb = scaled.to_rgb8();
+      image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90)
+        .encode_image(&rgb)
+        .map_err(|_| "无法缩小上传副本")?;
+      return Ok(out);
+    }
+  }
+  Ok(bytes)
 }
 
 fn read_image(path: &Path) -> Result<Vec<u8>, String> {
@@ -166,7 +202,11 @@ pub fn account(
     if chats.iter().any(|c| {
       c.account_uuid == a.uuid
         && c.provider_id.as_ref().is_some_and(|p| p.is_muse())
-        && c.messages.iter().any(busy)
+        && c
+          .messages
+          .iter()
+          .chain(c.archived_topics.iter().flat_map(|t| &t.messages))
+          .any(busy)
     }) {
       if !requested.is_empty() {
         return Err("指定账号繁忙，请稍后再试".into());
@@ -189,7 +229,11 @@ fn owned(t: &Value, caller: &str) -> bool {
   t["caller"] == caller && t["provider"] == "muse" && matches!(field(t, "kind"), "image" | "video")
 }
 
-fn extension_source<'a>(source: &'a Value, caller: &str, requested: &str) -> Result<&'a str, String> {
+fn extension_source<'a>(
+  source: &'a Value,
+  caller: &str,
+  requested: &str,
+) -> Result<&'a str, String> {
   let uid = field(source, "accountId");
   if !owned(source, caller)
     || source["kind"] != "video"
@@ -201,18 +245,6 @@ fn extension_source<'a>(source: &'a Value, caller: &str, requested: &str) -> Res
     return Err("仅可使用原账号续接本人已归档的视频任务".into());
   }
   Ok(uid)
-}
-
-fn check_topic(source: &Value, context: &[String; 3]) -> Result<(), String> {
-  // The implicit first topic can have an empty topic id. The live thread and last reply must still exist.
-  if source["topicId"] != context[0]
-    || crate::protocol_muse::parse_muse_session_id_from_thread_url(&context[1]).is_none()
-    || context[2].is_empty()
-    || source["messageId"] != context[2]
-  {
-    return Err("续接需要原话题的最新视频，请核对当前会话".into());
-  }
-  Ok(())
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -253,7 +285,11 @@ impl Create {
   }
   fn instruction(&self) -> String {
     let action = match (&self.extend_id, self.kind.as_str()) {
-      (Some(_), _) => "请续接本话题最新的视频，保留原片并返回续接后的视频文件。",
+      (Some(_), _) => {
+        "以本话题最新视频的最后一帧为起点自然续接。保留原片全部内容，将新片段拼接到末尾，只返回一份完整 MP4。"
+      }
+      (_, "image") if !self.reference_ids.is_empty() => "按要求编辑随附参考图，返回新的图片文件。",
+      (_, "video") if !self.reference_ids.is_empty() => "使用随附的图片作为画面参考，生成并返回视频文件。",
       (_, "image") => "请生成图片并返回图片文件。",
       _ => "请生成视频并返回视频文件。",
     };
@@ -271,13 +307,507 @@ fn replay(root: &Path, caller: &str, input: &Value) -> Result<Option<Value>, Str
     return Ok(None);
   };
   if old["requestedAccountId"] != input["accountId"]
-    || ["kind", "prompt", "referenceIds", "extendId", "batchId", "project"]
-      .iter()
-      .any(|k| old[*k] != input[*k])
+    || [
+      "kind",
+      "prompt",
+      "referenceIds",
+      "extendId",
+      "batchId",
+      "project",
+    ]
+    .iter()
+    .any(|k| old[*k] != input[*k])
   {
     return Err("请求编号已用于不同任务".into());
   }
   Ok(Some(old))
+}
+
+// Claims, approval decisions and downloads may race a second window or manual review.
+// Only advance the exact revision that was inspected before the operation.
+fn persist(root: &Path, old: &Value, next: &Value) -> Result<(), String> {
+  let db =
+    rusqlite::Connection::open(root.join("board-work.sqlite3")).map_err(|e| e.to_string())?;
+  let n = db
+    .execute(
+      "UPDATE work SET body=?1 WHERE id=?2 AND body=?3",
+      rusqlite::params![next.to_string(), field(old, "id"), old.to_string()],
+    )
+    .map_err(|e| e.to_string())?;
+  if n != 1 {
+    return Err("任务已变化，请重新核对".into());
+  }
+  Ok(())
+}
+
+fn failed(t: &mut Value, stage: &str, reason: &str) {
+  t["status"] = json!(if stage == "before_submit" {
+    "failed"
+  } else {
+    "needs_review"
+  });
+  t["failureStage"] = json!(stage);
+  t["result"]["error"] = json!(reason);
+}
+
+pub fn refresh(root: &Path, mut t: Value) -> Out {
+  if t["studioProtocol"] == true
+    && matches!(field(&t, "status"), "running" | "submitted")
+    && t["studioRun"] != instance()
+  {
+    let old = t.clone();
+    if t["studioNode"].is_null() {
+      failed(&mut t, "before_submit", "提交前应用关闭，可重试");
+    } else {
+      failed(
+        &mut t,
+        "submitted",
+        "提交后连接中断，请先核对原会话，不会自动重发",
+      );
+    }
+    persist(root, &old, &t)?;
+  }
+  Ok(t)
+}
+
+pub(crate) fn check_source(root: &Path, t: &Value, caller: &str) -> Result<(), String> {
+  extension_source(t, caller, "")?;
+  if t["studioProtocol"] != true
+    || field(t, "topicId").is_empty()
+    || field(t, "studioNode").is_empty()
+    || t["assetIds"].as_array().is_none_or(|a| a.len() != 1)
+  {
+    return Err("缺少唯一视频或原 Studio 会话，无法安全续接".into());
+  }
+  let asset = t["assetIds"][0].as_str().ok_or("缺少源视频")?;
+  let path = asset_library::verified_path(&root.join("asset_library"), asset)?;
+  video_type(&path)?;
+  if duration_ms(&path).is_none() || t["result"]["media"][0]["durationMs"].is_null() {
+    return Err("无法确认原片时长，暂不能续接".into());
+  }
+  if workspace::list(root)?.iter().any(|j| {
+    owned(j, caller)
+      && j["extendId"] == t["id"]
+      && j["failureStage"] != "before_submit"
+      && !(j["status"] == "cancelled" && j["studioNode"].is_null())
+  }) {
+    return Err("原片已有后续任务，请使用最新片段或先核对在途任务".into());
+  }
+  Ok(())
+}
+
+async fn connection(
+  app: &tauri::AppHandle,
+  mgr: &SessionManager,
+  key: &AccountKey,
+) -> Result<(Option<url::Url>, String), String> {
+  let proxy = {
+    let locked = mgr.inner.lock().await;
+    let a = locked
+      .store
+      .accounts
+      .iter()
+      .find(|a| {
+        a.provider_id == key.provider_id
+          && a.uuid == key.uuid
+          && a.auth_state == AuthState::Authenticated
+      })
+      .ok_or("原 Muse 账号未登录")?;
+    SessionManager::resolve_account_effective_proxy(&locked.store, a)?
+  };
+  let cookie = mgr
+    .read_protocol_cookie_header_for_key(app, key)
+    .await
+    .map_err(|_| "无法读取原账号登录状态")?;
+  if cookie.trim().is_empty() {
+    return Err("请重新登录原 Muse 账号".into());
+  }
+  Ok((proxy, cookie))
+}
+
+fn key(t: &Value) -> AccountKey {
+  AccountKey {
+    provider_id: crate::providers::ProviderId::muse(),
+    uuid: field(t, "accountId").into(),
+  }
+}
+
+fn media_limit(t: &Value) -> usize {
+  if t["kind"] == "video" {
+    MAX_VIDEO
+  } else {
+    MAX_IMAGE
+  }
+}
+
+// Keep server locators out of task lists, CSV exports and client-controlled retry arguments.
+fn deliveries(root: &Path) -> Result<rusqlite::Connection, String> {
+  let db =
+    rusqlite::Connection::open(root.join("board-work.sqlite3")).map_err(|e| e.to_string())?;
+  db.execute_batch(
+    "CREATE TABLE IF NOT EXISTS studio_delivery(task TEXT PRIMARY KEY, parts TEXT NOT NULL)",
+  )
+  .map_err(|e| e.to_string())?;
+  Ok(db)
+}
+
+fn store_output(root: &Path, t: &Value, index: usize, name: Option<&str>, bytes: &[u8]) -> Out {
+  if bytes.is_empty() || bytes.len() > media_limit(t) {
+    return Err("原件为空或超过大小限制".into());
+  }
+  let path = root.join(format!("{}.part", Uuid::new_v4().simple()));
+  let mut f = fs::File::create_new(&path).map_err(|e| e.to_string())?;
+  let written = f.write_all(bytes);
+  drop(f);
+  let result = written.map_err(|e| e.to_string()).and_then(|_| {
+    archive_verified(
+      root,
+      t,
+      &path,
+      &format!("output-{}-{}", index + 1, field(t, "id")),
+      name,
+    )
+  });
+  let _ = fs::remove_file(path);
+  result
+}
+
+fn deliver(
+  root: &Path,
+  t: &mut Value,
+  mut parts: Vec<Value>,
+  data: Vec<(usize, Vec<u8>)>,
+) -> Result<(), String> {
+  let mut reason = "未收到目标类型的原件，请核对原会话".to_string();
+  for (index, bytes) in data {
+    let part = parts.get_mut(index).ok_or("原件序号无效")?;
+    match store_output(root, t, index, part["name"].as_str(), &bytes) {
+      Ok(output) => *part = json!({"output":output}),
+      Err(e) => reason = e,
+    }
+  }
+  let pending: Vec<_> = parts
+    .iter()
+    .enumerate()
+    .filter_map(|(i, p)| {
+      (p["output"].is_null() && (p["path"].is_string() || p["url"].is_string())).then_some(i)
+    })
+    .collect();
+  let outputs: Vec<_> = parts
+    .iter()
+    .filter_map(|p| p.get("output").cloned())
+    .collect();
+  t["downloadPending"] = json!(pending);
+  t["assetIds"] = json!([]);
+  if !pending.is_empty() {
+    deliveries(root)?
+      .execute(
+        "INSERT OR REPLACE INTO studio_delivery(task,parts) VALUES(?1,?2)",
+        rusqlite::params![field(t, "id"), json!(parts).to_string()],
+      )
+      .map_err(|e| e.to_string())?;
+    failed(
+      t,
+      "download",
+      "原件下载或校验失败，可仅重新下载，不会再次生成",
+    );
+  } else if outputs.is_empty() || outputs.len() != parts.len() {
+    failed(t, "output", &reason);
+  } else {
+    if let Some(parent) = t["extendId"].as_str() {
+      let source = workspace::get(root, parent)?;
+      let before = source["result"]["media"][0]["durationMs"].as_u64();
+      let after = outputs[0]["durationMs"].as_u64();
+      if outputs.len() != 1
+        || before
+          .zip(after)
+          .is_none_or(|(a, b)| b < a.saturating_add(1000))
+      {
+        failed(
+          t,
+          "duration",
+          "未能确认唯一且至少增长一秒的完整视频，请核对片段",
+        );
+        t["result"]["media"] = json!(outputs);
+        return Ok(());
+      }
+    }
+    for output in &outputs {
+      asset_library::open_path(&root.join("asset_library"), field(output, "assetId"))?;
+    }
+    t["assetIds"] = Value::Array(outputs.iter().map(|o| o["assetId"].clone()).collect());
+    t["messageId"] = t["studioNode"].clone();
+    t["status"] = json!("done");
+    t["failureStage"] = Value::Null;
+    t["result"]["error"] = Value::Null;
+  }
+  t["result"]["media"] = json!(outputs);
+  Ok(())
+}
+
+fn complete(root: &Path, t: &mut Value, media: Vec<MuseStudioMediaItem>) -> Result<(), String> {
+  let mut parts = Vec::new();
+  let mut data = Vec::new();
+  for item in media.into_iter().filter(|m| t["kind"] == m.kind) {
+    if let Some(bytes) = item.bytes {
+      data.push((parts.len(), bytes));
+    }
+    let url = item
+      .remote_url
+      .filter(|u| crate::protocol_client::is_safe_public_url(u, true));
+    parts.push(json!({"name":item.name,"path":item.remote_path,"url":url,"mime":item.mime_type}));
+  }
+  deliver(root, t, parts, data)
+}
+
+async fn redownload(app: &tauri::AppHandle, mgr: &SessionManager, root: &Path, t: Value) -> Out {
+  if t["status"] == "done" {
+    return Ok(t);
+  }
+  if t["status"] != "needs_review" || t["failureStage"] != "download" {
+    return Err("没有待下载的原件".into());
+  }
+  let id = field(&t, "id");
+  let raw: String = deliveries(root)?
+    .query_row(
+      "SELECT parts FROM studio_delivery WHERE task=?1",
+      [id],
+      |r| r.get(0),
+    )
+    .map_err(|_| "缺少原件记录")?;
+  let parts: Vec<Value> = serde_json::from_str(&raw).map_err(|_| "原件记录损坏")?;
+  let (proxy, cookie) = connection(app, mgr, &key(&t)).await?;
+  let mut data = Vec::new();
+  for (i, part) in parts.iter().enumerate() {
+    if !part["output"].is_null() {
+      continue;
+    }
+    if let Ok((bytes, _)) = protocol_muse::download_studio_muse_media(
+      proxy.as_ref(),
+      &cookie,
+      part["path"].as_str(),
+      part["url"].as_str(),
+      part["mime"].as_str(),
+      media_limit(&t),
+    )
+    .await
+    {
+      data.push((i, bytes));
+    }
+  }
+  let mut next = t.clone();
+  deliver(root, &mut next, parts, data)?;
+  persist(root, &t, &next)?;
+  if next["failureStage"] != "download" {
+    deliveries(root)?
+      .execute("DELETE FROM studio_delivery WHERE task=?1", [id])
+      .map_err(|e| e.to_string())?;
+  }
+  Ok(next)
+}
+
+fn account_held(policy: &Value, t: &Value) -> bool {
+  let mode = &policy["modes"][field(t, "accountId")];
+  // A deferred takeover waits for this reservation, including any approval round trip.
+  let finishing = matches!(
+    field(t, "status"),
+    "running" | "submitted" | "waiting_approval"
+  );
+  (!mode.is_null() && !(mode == "afterCurrent" && finishing))
+    || policy["proxyFailures"]
+      .as_array()
+      .is_some_and(|a| a.contains(&t["accountId"]))
+}
+
+fn available(root: &Path, t: &Value) -> Result<(), String> {
+  let uid = field(t, "accountId");
+  crate::employee_remote::available(root, "", uid)?;
+  if account_held(&workspace::schedule_read(root)?, t) {
+    return Err("原账号暂停、人工接管或代理不可用".into());
+  }
+  if t["caller"] != "board" && !crate::agent_access::active(root, field(t, "caller")) {
+    return Err("调用方授权已失效".into());
+  }
+  Ok(())
+}
+
+fn checkpoint(root: &Path, id: &str, sid: &str, node: &str) -> Result<(), String> {
+  let old = workspace::get(root, id)?;
+  if old["status"] != "running"
+    || !old["studioNode"].is_null()
+    || sid.is_empty()
+    || node.is_empty()
+    || old["topicId"].as_str().is_some_and(|s| s != sid)
+  {
+    return Err("提交已取消或原会话不匹配".into());
+  }
+  // Uploads may take minutes. A transfer or takeover may have started since the claim.
+  available(root, &old)?;
+  let mut t = old.clone();
+  t["topicId"] = json!(sid);
+  t["studioNode"] = json!(node);
+  t["status"] = json!("submitted");
+  persist(root, &old, &t)
+}
+
+fn outcome(root: &Path, id: &str, result: MuseStudioOutcome) -> Out {
+  let old = workspace::get(root, id)?;
+  if !matches!(field(&old, "status"), "running" | "submitted") {
+    return Ok(old);
+  }
+  let mut t = old.clone();
+  t["approval"] = Value::Null;
+  match result {
+    MuseStudioOutcome::Completed {
+      session_id,
+      request_node_id,
+      text,
+      media,
+    } if old["topicId"] == session_id
+      && old["studioNode"] == request_node_id
+      && !session_id.is_empty()
+      && !request_node_id.is_empty() =>
+    {
+      t["result"] = json!({"content":text});
+      if complete(root, &mut t, media).is_err() {
+        failed(&mut t, "archive", "原件归档失败，请核对磁盘和素材库");
+      }
+    }
+    MuseStudioOutcome::NeedsApproval {
+      session_id,
+      request_node_id,
+      approval,
+    } if old["topicId"] == session_id
+      && old["studioNode"] == request_node_id
+      && approval.provider == "muse"
+      && !approval.approval_id.is_empty()
+      && approval
+        .conversation_id
+        .as_deref()
+        .is_none_or(|id| id == session_id) =>
+    {
+      t["approval"] = json!(approval);
+      t["status"] = json!("waiting_approval");
+    }
+    MuseStudioOutcome::FailedBeforeSubmit(_) | MuseStudioOutcome::NeedsAuth(_)
+      if old["studioNode"].is_null() =>
+    {
+      failed(
+        &mut t,
+        "before_submit",
+        "提交前失败，请核对登录状态、代理和参考图",
+      )
+    }
+    _ => failed(
+      &mut t,
+      "submitted",
+      "提交结果未知，请先核对原会话，切勿重复生成",
+    ),
+  }
+  persist(root, &old, &t)?;
+  Ok(t)
+}
+
+async fn execute(
+  app: tauri::AppHandle,
+  mgr: Arc<SessionManager>,
+  task: Value,
+  prompt: String,
+  files: Vec<DirectUploadAttachment>,
+  decision: Option<String>,
+) -> Result<(), String> {
+  let root = mgr.app_data_dir().await;
+  let id = field(&task, "id");
+  let owner = key(&task);
+  let _turn = mgr.lock_muse_turn(&owner).await;
+  if workspace::get(&root, id)? != task {
+    return Ok(());
+  }
+  let (proxy, cookie) = match connection(&app, &mgr, &owner)
+    .await
+    .and_then(|c| available(&root, &task).map(|_| c))
+  {
+    Ok(c) => c,
+    Err(reason) => {
+      let mut t = task.clone();
+      if decision.is_some() {
+        t["status"] = json!("waiting_approval");
+        t["result"]["error"] = json!(reason);
+      } else {
+        failed(&mut t, "before_submit", &reason);
+      }
+      return persist(&root, &task, &t);
+    }
+  };
+  let result = if let Some(choice) = decision {
+    let a = &task["approval"];
+    protocol_muse::resolve_studio_muse_approval_and_resume(
+      proxy.as_ref(),
+      &cookie,
+      field(&task, "topicId"),
+      field(&task, "studioNode"),
+      field(a, "approvalId"),
+      &choice,
+      a["messageRevision"].as_i64(),
+      None,
+      900,
+      false,
+      media_limit(&task),
+      task["kind"].as_str(),
+      None,
+    )
+    .await
+  } else {
+    let params = MuseStudioSendParams {
+      account_uuid: owner.uuid,
+      proxy_url: proxy,
+      cookie_header: cookie,
+      session_id: task["topicId"].as_str().map(str::to_owned),
+      session_title: format!("Studio {id}"),
+      request_node_id: Uuid::new_v4().to_string(),
+      prompt,
+      attachments: files,
+      hard_timeout_secs: 900,
+      allow_thumbnail_fallback: false,
+      max_media_bytes: media_limit(&task),
+      auto_approve: false,
+      expected_media_kind: task["kind"].as_str().map(str::to_owned),
+    };
+    let data_root = &root;
+    protocol_muse::send_studio_muse_request(params, None, |sid, node| async move {
+      let _reservation = workspace::GATE.lock().await;
+      checkpoint(data_root, id, &sid, &node)
+    })
+    .await
+  };
+  outcome(&root, id, result)?;
+  Ok(())
+}
+
+fn launch(
+  app: &tauri::AppHandle,
+  mgr: &Arc<SessionManager>,
+  task: &Value,
+  prompt: String,
+  files: Vec<DirectUploadAttachment>,
+  decision: Option<String>,
+) {
+  let (app, mgr, t) = (app.clone(), mgr.clone(), task.clone());
+  tauri::async_runtime::spawn(async move {
+    if execute(app, mgr.clone(), t.clone(), prompt, files, decision)
+      .await
+      .is_err()
+    {
+      let root = mgr.app_data_dir().await;
+      if let Ok(old) = workspace::get(&root, field(&t, "id")) {
+        if matches!(field(&old, "status"), "submitted" | "running") {
+          let mut next = old.clone();
+          failed(&mut next, "interrupted", "处理结果时中断，请先核对任务");
+          let _ = persist(&root, &old, &next);
+        }
+      }
+    }
+  });
 }
 
 async fn create(
@@ -290,51 +820,79 @@ async fn create(
   let input = Create::parse(args)?;
   let mut info = json!(input);
   if let Some(old) = replay(root, caller, &info)? {
-    return Ok(old);
+    return refresh(root, old);
   }
+  let prompt = input.instruction();
   let mut send = info.clone();
-  send["prompt"] = json!(input.instruction());
+  send["prompt"] = json!(prompt);
+  let ids = input.reference_ids;
+  // Queues poll while paused. Avoid repeatedly decoding large reference images.
+  if !ids.is_empty() && workspace::schedule_read(root)?["paused"] == true {
+    return Err("工作台已暂停派发".into());
+  }
+  let library = root.join("asset_library");
+  let files = tauri::async_runtime::spawn_blocking(move || attachments(&library, &ids))
+    .await
+    .map_err(|e| e.to_string())??;
+  // Serialize only the claim, never the media stream or the wait for human approval.
+  let _guard = workspace::GATE.lock().await;
+  if let Some(old) = replay(root, caller, &info)? {
+    return refresh(root, old);
+  }
   let source = input
     .extend_id
     .as_ref()
     .map(|id| workspace::get(root, id))
     .transpose()?;
-  let snap = mgr.get_snapshot().await;
   let requested = match &source {
     Some(t) => extension_source(t, caller, &input.account_id)?,
     None => input.account_id.as_str(),
   };
+  let snap = mgr.get_snapshot().await;
+  let mut accounts = snap.accounts.clone();
+  let policy = workspace::schedule_read(root)?;
+  let reserved = workspace::reservations(root)?;
+  let busy_ids = reserved["accounts"]
+    .as_array()
+    .ok_or("无法读取账号占用状态")?;
+  accounts.retain(|a| {
+    !busy_ids.iter().any(|id| id == &a.uuid)
+      && policy["modes"][&a.uuid].is_null()
+      && !policy["proxyFailures"]
+        .as_array()
+        .is_some_and(|ids| ids.contains(&json!(a.uuid)))
+      && !workspace::depleted(a)
+  });
+  if busy_ids.iter().any(|id| id == requested) {
+    return Err("指定账号繁忙，请等待创作任务结束".into());
+  }
   let uid = account(
-    &snap.accounts,
+    &accounts,
     &snap.cue_direct_chats,
     requested,
     input.kind == "video",
   )?;
-  let ctx = workspace::context(&snap, &uid);
-  drop(snap);
-  let library = root.join("asset_library");
+  workspace::check_dispatch(root, &snap, &uid, &input.kind, "")?;
   if let Some(t) = source {
-    check_topic(&t, &ctx)?;
-    let asset = t["assetIds"]
-      .as_array()
-      .and_then(|ids| ids.last())
-      .and_then(Value::as_str)
-      .ok_or("缺少源视频")?;
-    asset_library::open_path(&library, asset)?;
+    check_source(root, &t, caller)?;
+    info["topicId"] = t["topicId"].clone();
   }
-  let files = if input.reference_ids.is_empty() {
-    None
-  } else {
-    Some(
-      tauri::async_runtime::spawn_blocking(move || attachments(&library, &input.reference_ids))
-        .await
-        .map_err(|e| e.to_string())??,
-    )
-  };
   info["requestedAccountId"] = json!(input.account_id);
   info["accountId"] = json!(uid);
-  let (task, _) = workspace::dispatch(app, mgr, caller, &send, info, Some(ctx), files).await?;
-  Ok(task)
+  info["provider"] = json!("muse");
+  info["studioProtocol"] = json!(true);
+  info["sendPath"] = json!("studio");
+  info["studioRun"] = json!(instance());
+  info["hasUploads"] = json!(!files.is_empty());
+  let (old, fresh) = workspace::claim(root, caller, &send, info)?;
+  if !fresh {
+    return Ok(old);
+  }
+  let mut t = old.clone();
+  t["status"] = json!("running");
+  persist(root, &old, &t)?;
+  launch(app, mgr, &t, prompt, files, None);
+  Ok(t)
 }
 
 async fn cancel(
@@ -349,6 +907,15 @@ async fn cancel(
     return Err("未找到当前调用方的 Studio 任务".into());
   }
   if task["status"] == "cancelled" {
+    return Ok(json!(true));
+  }
+  if task["studioProtocol"] == true {
+    if task["status"] != "running" || !task["studioNode"].is_null() {
+      return Err("已提交至 Muse，无法撤回。可以停止后续步骤，当前任务将继续跟踪。".into());
+    }
+    let mut next = task.clone();
+    next["status"] = json!("cancelled");
+    persist(root, &task, &next)?;
     return Ok(json!(true));
   }
   let uid = field(&task, "accountId");
@@ -397,7 +964,87 @@ pub async fn handle(
     "studio_reference" => tauri::async_runtime::spawn_blocking(move || reference(&root, &args))
       .await
       .map_err(|e| e.to_string())?,
-    "studio_create" => create(app, mgr, caller, &root, args).await,
+    "studio_create" => {
+      let request = field(&args, "requestId").trim().to_owned();
+      match create(app, mgr, caller, &root, args).await {
+        Err(e) if caller == "board" && !request.is_empty() => {
+          if workspace::list(&root)?
+            .iter()
+            .any(|t| t["caller"] == caller && t["requestId"] == request)
+          {
+            Err(e)
+          } else {
+            Err(format!("提交前失败 · {e}"))
+          }
+        }
+        result => result,
+      }
+    }
+    "studio_pending" if caller == "board" => {
+      let mut pending = Vec::new();
+      for row in workspace::list(&root)?
+        .into_iter()
+        .filter(|t| t["studioProtocol"] == true)
+      {
+        let t = refresh(&root, row)?;
+        if t["failureStage"] == "download" || t["status"] == "waiting_approval" {
+          pending.push(json!({"id":t["id"],"accountId":t["accountId"],"prompt":t["prompt"],"kind":t["kind"],"approval":t["approval"],"status":t["status"],"downloadPending":t["downloadPending"]}));
+        }
+      }
+      Ok(Value::Array(pending))
+    }
+    "studio_get" | "studio_source" | "studio_redownload" | "studio_approve" => {
+      let t = refresh(&root, workspace::get(&root, field(&args, "id"))?)?;
+      let owner = field(&t, "caller");
+      if !owned(&t, caller)
+        && !(caller == "board"
+          && owned(&t, owner)
+          && matches!(action, "studio_approve" | "studio_redownload")
+          && crate::agent_access::active(&root, owner))
+      {
+        return Err("找不到当前调用方的 Studio 任务".into());
+      }
+      match action {
+        "studio_source" => {
+          check_source(&root, &t, caller)?;
+          Ok(t)
+        }
+        "studio_redownload" => {
+          let _turn = mgr.lock_muse_turn(&key(&t)).await;
+          available(&root, &t)?;
+          let current = workspace::get(&root, field(&t, "id"))?;
+          if current != t {
+            return Err("任务状态已变化，请刷新核对".into());
+          }
+          redownload(app, mgr, &root, t).await
+        }
+        "studio_approve" if caller == "board" => {
+          let choice = field(&args, "decision");
+          let a = &t["approval"];
+          if t["status"] != "waiting_approval"
+            || t["studioProtocol"] != true
+            || field(a, "approvalId").is_empty()
+            || args["approvalId"] != a["approvalId"]
+            || choice.is_empty()
+            || choice.to_ascii_lowercase().contains("always")
+            || !a["options"]
+              .as_array()
+              .is_some_and(|opts| opts.iter().any(|o| o["decision"] == choice))
+          {
+            return Err("审批已变更或选项无效，请重新核对".into());
+          }
+          let _reservation = workspace::GATE.lock().await;
+          available(&root, &t)?;
+          let mut next = t.clone();
+          next["status"] = json!("running");
+          next["studioRun"] = json!(instance());
+          persist(&root, &t, &next)?;
+          launch(app, mgr, &next, String::new(), vec![], Some(choice.into()));
+          Ok(next)
+        }
+        _ => Ok(t),
+      }
+    }
     "studio_cancel" => cancel(app, mgr, caller, &root, field(&args, "id")).await,
     _ => Err("未知 Studio 操作".into()),
   }
@@ -431,11 +1078,13 @@ fn video_type(path: &Path) -> Result<(&'static str, &'static str), String> {
   let (mut offset, mut metadata, mut frames) = (0u64, false, false);
   while offset + 8 <= len {
     f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
-    f.read_exact(&mut header[..8]).map_err(|_| "视频文件不完整")?;
+    f.read_exact(&mut header[..8])
+      .map_err(|_| "视频文件不完整")?;
     let size = match u32::from_be_bytes(header[..4].try_into().unwrap()) {
       0 => len - offset,
       1 => {
-        f.read_exact(&mut header[8..16]).map_err(|_| "视频文件不完整")?;
+        f.read_exact(&mut header[8..16])
+          .map_err(|_| "视频文件不完整")?;
         u64::from_be_bytes(header[8..16].try_into().unwrap())
       }
       n => n as u64,
@@ -465,7 +1114,11 @@ fn video_type(path: &Path) -> Result<(&'static str, &'static str), String> {
 
 fn archive_output(root: &Path, t: &Value, item: &crate::storage::GroupMediaAttachment) -> Out {
   let file = item.local_path.as_deref().ok_or("媒体尚未下载到本地")?;
-  let stem = file.split('.').next().unwrap_or_default().to_ascii_uppercase();
+  let stem = file
+    .split('.')
+    .next()
+    .unwrap_or_default()
+    .to_ascii_uppercase();
   if stem.is_empty()
     || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
     || (stem.len() == 4
@@ -497,31 +1150,41 @@ fn archive_output(root: &Path, t: &Value, item: &crate::storage::GroupMediaAttac
   }
   let path = cache.join(file);
   let meta = fs::symlink_metadata(&path).map_err(|_| "媒体缓存不可用")?;
-  if !meta.is_file() || meta.len() == 0 || item.size_bytes.is_some_and(|s| s > 0 && s != meta.len()) {
+  if !meta.is_file() || meta.len() == 0 || item.size_bytes.is_some_and(|s| s > 0 && s != meta.len())
+  {
     return Err("媒体文件为空或不完整".into());
   }
-  let (mime, ext) = if item.kind == "video" {
-    video_type(&path)?
+  archive_verified(root, t, &path, file, item.name.as_deref())
+}
+
+fn archive_verified(root: &Path, t: &Value, path: &Path, file: &str, name: Option<&str>) -> Out {
+  let video = t["kind"] == "video";
+  let (mime, ext) = if video {
+    video_type(path)?
   } else {
-    image_type(&fs::read(&path).map_err(|e| e.to_string())?)?
+    image_type(&read_image(path)?)?
   };
   let id = field(t, "id");
   let source = ArchiveSource {
-    original_name: media_name(item.name.as_deref().unwrap_or(file), ext),
+    original_name: media_name(name.unwrap_or(file), ext),
     mime_type: mime.into(),
     provider_id: Some("muse".into()),
     account_uuid: Some(field(t, "accountId").into()),
     source_kind: "studio".into(),
     source_id: id.into(),
-    source_message_id: field(t, "messageId").into(),
+    source_message_id: t["studioNode"]
+      .as_str()
+      .unwrap_or(field(t, "messageId"))
+      .into(),
     cache_file: file.into(),
     task_id: Some(id.into()),
   };
   let library = root.join("asset_library");
-  let asset = asset_library::archive(&library, &path, &source)?;
+  let asset = asset_library::archive(&library, path, &source)?;
   let archived = asset_library::open_path(&library, &asset.id)?;
+  let duration = video.then(|| duration_ms(&archived)).flatten();
   Ok(
-    json!({"assetId":asset.id,"kind":item.kind,"name":asset.name,"local_path":archived,"mime_type":asset.mime_type,"size_bytes":asset.size_bytes}),
+    json!({"assetId":asset.id,"kind":t["kind"],"name":asset.name,"local_path":archived,"mime_type":asset.mime_type,"size_bytes":asset.size_bytes,"durationMs":duration}),
   )
 }
 
@@ -573,6 +1236,204 @@ mod tests {
       .unwrap()
   }
 
+  fn claimed(root: &Path, kind: &str) -> Value {
+    let (mut t, _) = workspace::claim(
+      root,
+      "board",
+      &json!({}),
+      json!({
+        "kind":kind,"accountId":"a","provider":"muse","studioProtocol":true,"studioRun":instance()
+      }),
+    )
+    .unwrap();
+    t["status"] = json!("running");
+    workspace::save(root, &t).unwrap();
+    t
+  }
+
+  fn part(bytes: Option<Vec<u8>>) -> MuseStudioMediaItem {
+    MuseStudioMediaItem {
+      kind: "image".into(),
+      name: Some("same.png".into()),
+      mime_type: Some("image/png".into()),
+      remote_path: Some("/workspace/private.png".into()),
+      remote_url: None,
+      bytes,
+      download_error: None,
+    }
+  }
+
+  #[test]
+  fn partial_delivery_keeps_index_and_original_until_missing_bytes_arrive() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let task = claimed(root, "image");
+    let id = field(&task, "id");
+    checkpoint(root, id, "session", "node").unwrap();
+    let t = outcome(
+      root,
+      id,
+      MuseStudioOutcome::Completed {
+        session_id: "session".into(),
+        request_node_id: "node".into(),
+        text: "answer".into(),
+        media: vec![part(Some(image_bytes())), part(None)],
+      },
+    )
+    .unwrap();
+    assert_eq!(t["status"], "needs_review");
+    assert_eq!(t["downloadPending"], json!([1]));
+    assert!(!t.to_string().contains("private.png"));
+    let raw: String = deliveries(root)
+      .unwrap()
+      .query_row(
+        "SELECT parts FROM studio_delivery WHERE task=?1",
+        [id],
+        |r| r.get(0),
+      )
+      .unwrap();
+    let parts: Vec<Value> = serde_json::from_str(&raw).unwrap();
+    assert!(parts[0]["path"].is_null());
+    assert_eq!(parts[1]["path"], "/workspace/private.png");
+    let mut next = t.clone();
+    deliver(root, &mut next, parts, vec![(1, image_bytes())]).unwrap();
+    persist(root, &t, &next).unwrap();
+    assert_eq!(next["status"], "done");
+    assert_eq!(next["assetIds"][0], t["result"]["media"][0]["assetId"]);
+    assert_ne!(next["assetIds"][0], next["assetIds"][1]);
+    assert_eq!(workspace::list(root).unwrap().len(), 1);
+    assert_eq!(next["messageId"], "node");
+    assert!(persist(root, &t, &task).is_err());
+  }
+
+  #[test]
+  fn deferred_takeover_allows_only_the_current_job_to_finish() {
+    let mut policy = json!({"modes":{"a":"afterCurrent"},"proxyFailures":[]});
+    let mut task = json!({"accountId":"a","status":"waiting_approval"});
+    assert!(!account_held(&policy, &task));
+    task["status"] = json!("running");
+    assert!(!account_held(&policy, &task));
+    policy["proxyFailures"] = json!(["a"]);
+    assert!(account_held(&policy, &task));
+    policy["proxyFailures"] = json!([]);
+    task["status"] = json!("needs_review");
+    assert!(account_held(&policy, &task));
+    task["status"] = json!("waiting_approval");
+    for mode in ["now", "paused"] {
+      policy["modes"]["a"] = json!(mode);
+      assert!(account_held(&policy, &task));
+    }
+  }
+
+  #[test]
+  fn reservations_release_interrupted_studio_jobs_and_keep_pending_approvals() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut live = claimed(root, "image");
+    assert_eq!(
+      workspace::reservations(root).unwrap(),
+      json!({"accounts":["a"],"running":1})
+    );
+    live["status"] = json!("waiting_approval");
+    workspace::save(root, &live).unwrap();
+    for submitted in [false, true] {
+      let mut old = claimed(root, "video");
+      old["studioRun"] = json!("previous");
+      old["accountId"] = json!("b");
+      if submitted {
+        old["status"] = json!("submitted");
+        old["studioNode"] = json!("node");
+      }
+      workspace::save(root, &old).unwrap();
+      assert_eq!(
+        workspace::reservations(root).unwrap(),
+        json!({"accounts":["a"],"running":0})
+      );
+      let current = workspace::get(root, field(&old, "id")).unwrap();
+      assert_eq!(
+        current["status"],
+        if submitted { "needs_review" } else { "failed" }
+      );
+    }
+  }
+
+  #[test]
+  fn restart_distinguishes_checkpoint_and_rejects_stale_or_mismatched_submissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for submitted in [false, true] {
+      let mut t = claimed(root, "video");
+      t["studioRun"] = json!("previous");
+      t["topicId"] = json!("source");
+      workspace::save(root, &t).unwrap();
+      let id = field(&t, "id");
+      assert!(checkpoint(root, id, "wrong", "node").is_err());
+      if submitted {
+        checkpoint(root, id, "source", "node").unwrap();
+      }
+      let current = refresh(root, workspace::get(root, id).unwrap()).unwrap();
+      assert_eq!(
+        current["status"],
+        if submitted { "needs_review" } else { "failed" }
+      );
+      assert!(checkpoint(root, id, "source", "node").is_err());
+    }
+  }
+
+  #[test]
+  fn text_only_and_cross_session_replies_are_never_delivered() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (session, node, media) in [
+      ("s", "n", vec![]),
+      ("s", "other", vec![part(Some(image_bytes()))]),
+      ("bad", "n", vec![part(Some(image_bytes()))]),
+    ] {
+      let t = claimed(root, "image");
+      let id = field(&t, "id");
+      checkpoint(root, id, "s", "n").unwrap();
+      let result = outcome(
+        root,
+        id,
+        MuseStudioOutcome::Completed {
+          session_id: session.into(),
+          request_node_id: node.into(),
+          text: "ok".into(),
+          media,
+        },
+      )
+      .unwrap();
+      assert_eq!(result["status"], "needs_review");
+      assert!(!result["assetIds"].as_array().is_some_and(|v| !v.is_empty()));
+    }
+    assert!(!root.join("asset_library").exists());
+  }
+
+  #[cfg(not(any(target_os = "android", target_os = "ios")))]
+  #[test]
+  fn downscaling_only_changes_the_upload_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut original = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(5000, 16)
+      .write_to(&mut original, image::ImageFormat::Png)
+      .unwrap();
+    let bytes = original.into_inner();
+    let row = reference(
+      dir.path(),
+      &json!({"name":"wide.png","mimeType":"image/png","data":STANDARD.encode(&bytes)}),
+    )
+    .unwrap();
+    let library = dir.path().join("asset_library");
+    let id = field(&row, "id");
+    let files = attachments(&library, &[id.into()]).unwrap();
+    let upload = STANDARD.decode(&files[0].data_base64).unwrap();
+    assert_eq!(image::load_from_memory(&upload).unwrap().width(), 3072);
+    assert_eq!(
+      fs::read(asset_library::open_path(&library, id).unwrap()).unwrap(),
+      bytes
+    );
+  }
+
   fn task() -> Value {
     json!({"id":"t","caller":"local","accountId":"a","provider":"muse","messageId":"m","topicId":"topic","kind":"image","status":"done","result":{"content":"answer"}})
   }
@@ -582,9 +1443,73 @@ mod tests {
   }
 
   #[test]
+  fn two_steps_use_one_session_and_require_longer_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut previous = Value::Null;
+    for (step, duration) in [10000u32, 20000, 30000, 30000].into_iter().enumerate() {
+      let mut t = claimed(root, "video");
+      if step > 0 {
+        assert!(check_source(root, &previous, "board").is_ok());
+        t["extendId"] = previous["id"].clone();
+        t["topicId"] = previous["topicId"].clone();
+        workspace::save(root, &t).unwrap();
+        assert!(check_source(root, &previous, "board").is_err());
+      }
+      let id = field(&t, "id");
+      let node = format!("node-{step}");
+      checkpoint(root, id, "session", &node).unwrap();
+      let mut bytes = b"\0\0\0\x10ftypisom0000\0\0\0@moov\0\0\0\x28mvhd".to_vec();
+      let mut header = [0u8; 32];
+      header[12..16].copy_from_slice(&1000u32.to_be_bytes());
+      header[16..20].copy_from_slice(&duration.to_be_bytes());
+      bytes.extend(header);
+      bytes.extend_from_slice(b"hdlr00000000vide\0\0\0\x18mdat0123456789abcdef");
+      let media = vec![MuseStudioMediaItem {
+        kind: "video".into(),
+        name: Some("clip.mp4".into()),
+        mime_type: Some("video/mp4".into()),
+        bytes: Some(bytes),
+        remote_url: None,
+        remote_path: None,
+        download_error: None,
+      }];
+      let next = outcome(
+        root,
+        id,
+        MuseStudioOutcome::Completed {
+          session_id: "session".into(),
+          request_node_id: node,
+          text: String::new(),
+          media,
+        },
+      )
+      .unwrap();
+      assert_eq!(next["result"]["media"][0]["durationMs"], duration);
+      if step == 3 {
+        assert_eq!(next["failureStage"], "duration");
+        assert_eq!(next["status"], "needs_review");
+      } else {
+        assert_eq!(next["status"], "done");
+        assert_ne!(next["assetIds"][0], previous["assetIds"][0]);
+        previous = next;
+      }
+    }
+    assert_eq!(
+      asset_library::handle(root, "asset_list", json!({}))
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .len(),
+      4
+    );
+  }
+
+  #[test]
   fn reference_is_archived_before_upload_and_accepts_only_image_ids() {
     let dir = tempfile::tempdir().unwrap();
-    let args = json!({"name":"../ref.png","mimeType":"image/png","data":STANDARD.encode(image_bytes())});
+    let args =
+      json!({"name":"../ref.png","mimeType":"image/png","data":STANDARD.encode(image_bytes())});
     let asset = reference(dir.path(), &args).unwrap();
     assert_eq!(asset["name"], "ref.png");
     let library = dir.path().join("asset_library");
@@ -698,7 +1623,8 @@ mod tests {
     let mut t = task();
     t["kind"] = json!("video");
     let mut blob =
-      b"\0\0\0\x10ftypisom0000\0\0\0\x18moovhdlr00000000soun\0\0\0\x18mdat0123456789abcdef".to_vec();
+      b"\0\0\0\x10ftypisom0000\0\0\0\x18moovhdlr00000000soun\0\0\0\x18mdat0123456789abcdef"
+        .to_vec();
     fs::write(&path, &blob).unwrap();
     assert!(video_type(&path).is_err());
     blob[36..40].copy_from_slice(b"vide");
@@ -720,17 +1646,15 @@ mod tests {
     assert_eq!(extension_source(&t, "local", "").unwrap(), "a");
     assert!(extension_source(&t, "local", "b").is_err());
     assert!(extension_source(&t, "other", "a").is_err());
-    for (topic, url, msg, ok) in [
-      ("topic", "muse://session/demo", "m", true),
-      ("other", "muse://session/demo", "m", false),
-      ("topic", "", "m", false),
-      ("topic", "muse://session/demo", "newer", false),
-    ] {
-      assert_eq!(
-        check_topic(&t, &[topic.into(), url.into(), msg.into()]).is_ok(),
-        ok
-      );
-    }
+    let dir = tempfile::tempdir().unwrap();
+    assert!(check_source(dir.path(), &t, "local").is_err());
+    t["studioProtocol"] = json!(true);
+    t["studioNode"] = json!("node");
+    t["topicId"] = Value::Null;
+    assert!(check_source(dir.path(), &t, "local").is_err());
+    t["topicId"] = json!("session");
+    t["assetIds"] = json!(["clip1", "clip2"]);
+    assert!(check_source(dir.path(), &t, "local").is_err());
     t["status"] = json!("needs_review");
     assert!(extension_source(&t, "local", "a").is_err());
   }
@@ -773,7 +1697,10 @@ mod tests {
     info["provider"] = json!("muse");
     let (claimed, _) = workspace::claim(root, "local", &send, info).unwrap();
     assert_eq!(claimed["status"], "needs_review");
-    assert_eq!(replay(root, "local", &json!(input)).unwrap().unwrap(), claimed);
+    assert_eq!(
+      replay(root, "local", &json!(input)).unwrap().unwrap(),
+      claimed
+    );
     assert!(replay(root, "other", &json!(input)).unwrap().is_none());
     let mut changed = json!(input);
     changed["project"] = json!("different");

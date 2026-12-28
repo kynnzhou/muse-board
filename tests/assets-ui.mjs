@@ -86,7 +86,7 @@ test("archive recent and earlier attachments, retry locally and reopen by ID", a
           if (action === "asset_archive") {
             if (window.archiveCalls.length === 1) throw Error("private path");
             const row = { ...args, id: args.sourceMessageId, name: args.originalName, sizeBytes: 12, archivedAtMs: 123 };
-            if (row.id === "old") Object.assign(row, { sourceKind: "studio", project: "Blue Sky", batchId: "batch-1", mimeType: "image/png" });
+            if (row.id === "old") Object.assign(row, { sourceKind: "studio", project: "Blue Sky", batchId: "batch-1", mimeType: "image/png", prompt: "Golden sunrise", employeeId: "employee-1" });
             rows.push(row);
             return row;
           }
@@ -116,6 +116,11 @@ test("archive recent and earlier attachments, retry locally and reopen by ID", a
       const library = page.locator("#archive");
       const click = (name) => library.getByRole("button", { name, exact: true }).click();
       const search = library.getByRole("searchbox");
+      await search.fill("sunrise");
+      assert.equal(await library.locator("li").count(), 1);
+      await search.fill("employee-1");
+      await click("用作参考");
+      assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem("muse-board.studio.references.v1"))), ["old"]);
       await search.fill("blue SKY");
       await library.getByLabel("类型", { exact: true }).selectOption("image");
       await library.getByLabel("批次", { exact: true }).selectOption("batch-1");

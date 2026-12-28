@@ -262,6 +262,19 @@ pub fn open_path(library: &Path, id: &str) -> Result<PathBuf, String> {
   checked_path(library, &asset)
 }
 
+fn verify(library: &Path, asset: &ArchivedAsset) -> Result<PathBuf, String> {
+  let path = checked_path(library, asset)?;
+  let mut file = File::open(&path).map_err(|e| e.to_string())?;
+  let mut digest = Sha256::new();
+  std::io::copy(&mut file, &mut digest).map_err(|e| e.to_string())?;
+  if format!("{:x}", digest.finalize()) != asset.sha256 { return Err("原件校验失败".into()); }
+  Ok(path)
+}
+
+pub(crate) fn verified_path(library: &Path, id: &str) -> Result<PathBuf, String> {
+  verify(library, &active_asset(library, id)?)
+}
+
 pub fn valid_cache_file(file: &str) -> bool {
   // Windows device names still refer to devices when followed by an extension.
   let stem = file.split('.').next().unwrap_or_default().to_ascii_uppercase();
@@ -299,7 +312,10 @@ fn studio_details(root: &Path, rows: &mut [Value]) {
   let Ok(db) = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return; };
   let Ok(mut stmt) = db.prepare(
     "SELECT json_object('batchId',json_extract(body,'$.batchId'),'project',json_extract(body,'$.project'),
-       'extendId',json_extract(body,'$.extendId'),'referenceIds',json_extract(body,'$.referenceIds'))
+       'extendId',json_extract(body,'$.extendId'),'referenceIds',json_extract(body,'$.referenceIds'),
+       'employeeName',json_extract(body,'$.employeeName'),'employeeId',json_extract(body,'$.employeeId'),
+       'versionOf',json_extract(body,'$.parentId'),'studioProtocol',json_extract(body,'$.studioProtocol'),
+       'prompt',CASE WHEN json_extract(body,'$.caller')='board' AND json_extract(body,'$.kind') IN ('image','video') THEN json_extract(body,'$.prompt') END)
      FROM work WHERE id=?1 AND json_extract(body,'$.accountId')=?2 AND json_extract(body,'$.messageId')=?3"
   ) else { return; };
   for row in rows.iter_mut().filter(|r| r["sourceKind"] == "studio") {
@@ -339,7 +355,7 @@ pub fn handle(root: &Path, action: &str, args: Value) -> Result<Value, String> {
       for row in rows {
         let asset = row.map_err(|_| "读取归档记录失败")?;
         let mut entry = serde_json::to_value(&asset).map_err(|_| "读取归档记录失败")?;
-        if action == "asset_rescan" { entry["missing"] = Value::Bool(checked_path(&library, &asset).is_err()); }
+        if action == "asset_rescan" { entry["missing"] = Value::Bool(verify(&library, &asset).is_err()); }
         result.push(entry);
       }
       if args["details"] == true { studio_details(root, &mut result); }
@@ -467,6 +483,25 @@ mod tests {
   }
 
   #[test]
+  fn rescan_detects_same_size_replacement_and_keeps_task_and_favorite() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let library = root.join("asset_library");
+    let path = root.join("sample.png");
+    fs::write(&path, b"original").unwrap();
+    let mut src = source("msg", "image.png");
+    src.task_id = Some("task".into());
+    let a = archive(&library, &path, &src).unwrap();
+    handle(root, "asset_favorite", json!({"id":a.id,"value":true})).unwrap();
+    fs::write(verified_path(&library, &a.id).unwrap(), b"modified").unwrap();
+    assert!(verified_path(&library, &a.id).is_err());
+    let rows = handle(root, "asset_rescan", json!({})).unwrap();
+    assert_eq!(rows[0]["missing"], true);
+    assert_eq!(rows[0]["favorite"], true);
+    assert_eq!(rows[0]["taskId"], "task");
+  }
+
+  #[test]
   fn studio_fields_are_scoped_to_the_source_without_exposing_task_payloads() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -488,6 +523,12 @@ mod tests {
     assert_eq!(rows[0]["referenceIds"], json!(["ref"]));
     assert_eq!(rows[0]["extendId"], "older");
     assert!(!rows.to_string().contains("private"));
+    db.execute("UPDATE work SET body=json_set(body,'$.caller','board','$.kind','image','$.prompt','sky','$.employeeId','employee','$.parentId','v1')", []).unwrap();
+    let related = list();
+    assert_eq!(related[0]["prompt"], "sky");
+    assert_eq!(related[0]["employeeId"], "employee");
+    assert_eq!(related[0]["versionOf"], "v1");
+    assert!(!related.to_string().contains("private"));
     db.execute("UPDATE work SET body=json_set(body,'$.accountId','other')", []).unwrap();
     assert!(list()[0]["project"].is_null());
   }

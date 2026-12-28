@@ -10,6 +10,7 @@ const { outputFiles } = await build({
     import {Studio} from './src/board/Studio';
     const assets = [], tasks = [];
     window.creates = [];
+    window.retries = [];
     window.__TAURI_INTERNALS__ = { invoke: async (cmd, {action,args}) => {
       if(cmd !== 'board_workspace') throw Error(cmd);
       if(action === 'asset_list') return structuredClone(assets);
@@ -25,9 +26,16 @@ const { outputFiles } = await build({
         const image = args.kind === 'image';
         assets.push({sizeBytes:128,id:'file'+id,taskId:id,name:id+(image?'.png':'.mp4'),mimeType:image?'image/png':'video/mp4',accountUuid:'a',archivedAtMs:1});
         const task = {...args,id,accountId:'a',status:'done',assetIds:['file'+id]};
+        if (args.prompt === '下载失败') Object.assign(task, {studioProtocol:true, status:'needs_review', downloadPending:[0], assetIds:[]});
         tasks.push(task);
         return task;
       }
+      if(action === 'studio_redownload') {
+        window.retries.push(args);
+        const task = tasks.find(t => t.id === args.id);
+        return Object.assign(task,{status:'done',downloadPending:[],assetIds:['file'+task.id]});
+      }
+      if(action === 'asset_preview') return 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
       if(action === 'task_get') return tasks.find(t=>t.id===args.id);
       throw Error(action);
     }};
@@ -39,7 +47,7 @@ const browser = await chromium.launch({
   channel: process.env.CHROME_PATH ? undefined : "msedge", executablePath: process.env.CHROME_PATH, headless: true,
 });
 try {
-  const page = await browser.newPage();
+  const page = await browser.newPage({ locale: "zh-CN" });
   page.setDefaultTimeout(7000);
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
@@ -114,6 +122,25 @@ try {
   await page.waitForFunction(() => window.creates.length > 0);
   await click("取消剩余");
   await page.getByRole("button", { name: /已取消/ }).waitFor();
+  await click("创作");
+  await page.getByLabel("提示词", {exact:true}).fill("下载失败");
+  await click("加入队列");
+  await button("仅重新下载").waitFor();
+  const sends = (await requests()).length;
+  assert.equal(await button("重试此项").count(), 0);
+  await click("仅重新下载");
+  await button("已归档 1").waitFor();
+  assert.deepEqual(await page.evaluate(() => window.retries), [{id: "t" + sends}]);
+  assert.equal((await requests()).length, sends);
+  await click("预览");
+  await page.locator("img.st-preview").waitFor();
+  await click("收起预览");
+  await page.locator("img.st-preview").waitFor({ state: "detached" });
+  await page.evaluate(() => sessionStorage.setItem("muse-board.studio.references.v1", JSON.stringify(["ref"])));
+  await load();
+  await button("移除参考图").waitFor();
+  assert.equal((await requests()).length, 0);
+  assert.equal(await page.evaluate(() => sessionStorage.getItem("muse-board.studio.references.v1")), null);
   assert.deepEqual(errors, []);
-  console.log("Studio UI passed: draft, row repair, responsive layout, reference, explicit selection, two-step extension, CSV, restart, resume, cancel");
+  console.log("Studio UI passed: draft, row repair, responsive layout, reference, explicit selection, two-step extension, CSV, restart, resume, cancel, download-only, preview, library handoff");
 } finally { await browser.close(); }

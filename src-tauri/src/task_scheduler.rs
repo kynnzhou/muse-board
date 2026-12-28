@@ -137,7 +137,7 @@ pub(super) fn configure(root: &Path, args: &Value) -> Out {
   Ok(body)
 }
 
-fn depleted(account: &AccountRecord) -> bool {
+pub(crate) fn depleted(account: &AccountRecord) -> bool {
   let Some(q) = &account.quota_detail else {
     return account.quota_percent == Some(0);
   };
@@ -167,7 +167,7 @@ fn depleted(account: &AccountRecord) -> bool {
 }
 
 // Independent tasks have no direct-chat placeholder. Count their reservations separately.
-pub(super) fn reservations(root: &Path) -> Out {
+pub(crate) fn reservations(root: &Path) -> Out {
   let conn = db(root)?;
   let mut stmt = conn.prepare("SELECT body FROM work WHERE json_extract(body,'$.status') IN ('running','submitted','waiting_approval') AND (json_extract(body,'$.isolated')=1 OR json_extract(body,'$.studioProtocol')=1)").map_err(err)?;
   let bodies = stmt
@@ -182,14 +182,14 @@ pub(super) fn reservations(root: &Path) -> Out {
     let t = if task["isolated"] == true {
       recover(root, task)?
     } else {
-      task
+      crate::studio::refresh(root, task)?
     };
     if matches!(
       field(&t, "status"),
       "running" | "submitted" | "waiting_approval"
     ) {
       accounts.insert(field(&t, "accountId").to_string());
-      if t["isolated"] == true && t["status"] != "waiting_approval" {
+      if t["status"] != "waiting_approval" {
         running += 1;
       }
     }
@@ -197,7 +197,7 @@ pub(super) fn reservations(root: &Path) -> Out {
   Ok(serde_json::json!({"accounts":accounts,"running":running}))
 }
 
-pub(super) fn check(
+pub(crate) fn check(
   root: &Path,
   snap: &ManagerSnapshot,
   uid: &str,
@@ -206,8 +206,7 @@ pub(super) fn check(
 ) -> Result<(), String> {
   crate::employee_remote::available(root, employee, uid)?;
   let policy = read(root)?;
-  let studio = matches!(kind, "image" | "video");
-  if !studio && policy.paused {
+  if policy.paused {
     return Err("工作台已暂停派发".into());
   }
   if policy.modes.contains_key(uid) {
@@ -271,7 +270,7 @@ pub(super) fn check(
   if separate && (policy.per_account != 2 || approvals != 1) {
     return Err("需启用双话题且仅有一个待审批任务".into());
   }
-  if !studio && running >= policy.limit {
+  if running >= policy.limit {
     return Err("已达到工作台并发上限".into());
   }
   Ok(())

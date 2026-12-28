@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Archive, Copy, Download, Eye, FolderOpen, RotateCcw, ScanSearch, Star, Trash2 } from "lucide-react";
 import { getLanguage, t } from "../i18n";
 import { Button } from "./Button";
+import { referenceKey } from "./studioQueue";
 import "./assets.css";
 
 type Asset = {
@@ -24,6 +25,10 @@ type Asset = {
   project?: string;
   extendId?: string;
   referenceIds?: string[];
+  prompt?: string;
+  employeeName?: string;
+  employeeId?: string;
+  versionOf?: string;
 };
 
 const text = (zh: string, en: string) => getLanguage() === "en" ? en : zh;
@@ -40,7 +45,8 @@ function sourceLabel(asset: Asset) {
   const account = [providerId, accountUuid?.slice(-8)].filter(Boolean).join(" ");
   if (sourceKind === "studio_reference") return text("Studio 参考图", "Studio reference");
   if (sourceKind === "api_reference") return text("API 参考素材", "API reference");
-  if (sourceKind === "studio") return ["Studio", account, asset.project, asset.batchId?.slice(-8),
+  if (sourceKind === "studio") return ["Studio", account, asset.employeeName || asset.employeeId, asset.project, asset.batchId?.slice(-8),
+    asset.versionOf && text("前一版 ", "Previous ") + asset.versionOf.slice(-8),
     asset.taskId?.slice(-8), asset.extendId && text("续接自 ", "Extended from ") + asset.extendId.slice(-8),
     asset.referenceIds?.length ? text("参考图 ", "References ") + asset.referenceIds.length : ""].filter(Boolean).join(" · ");
   const topic = sourceKind === "group" ? sourceId : sourceId.split(":").slice(2).join(":");
@@ -108,7 +114,13 @@ export function Assets() {
     try {
       if (!asset) return await call<void>(action, {});
       const { id } = asset;
-      if (action === "copy") {
+      if (action === "reference") {
+        const refs: string[] = JSON.parse(sessionStorage.getItem(referenceKey) ?? "[]");
+        if (!refs.includes(id)) refs.push(id);
+        if (refs.length > 6) throw Error("limit");
+        sessionStorage.setItem(referenceKey, JSON.stringify(refs));
+        report(text("已选 " + refs.length + " 张参考图。打开创作台核对草稿后再提交。", refs.length + " references selected. Open Studio to review the draft before submitting."));
+      } else if (action === "copy") {
         await navigator.clipboard.writeText(id);
         report(text("已复制素材 ID，可粘贴到 Studio 批量参考图列。", "Asset ID copied for the Studio reference column."));
       } else if (action === "asset_preview") {
@@ -125,7 +137,8 @@ export function Assets() {
         } else if (action === "asset_export") report(text("已导出独立副本。", "Exported a separate copy."));
       }
     } catch (reason) {
-      setError(reason === "不支持直接打开此文件类型" ? t("不支持直接打开此文件类型")
+      setError(reason instanceof Error && reason.message === "limit" ? text("单次最多 6 张参考图", "Select up to six references.")
+        : reason === "不支持直接打开此文件类型" ? t("不支持直接打开此文件类型")
         : action === "asset_preview" ? text("无法预览，请打开原件查看。", "Preview unavailable. Open the original instead.")
         : action === "asset_open" ? t("无法打开原件，请检查文件或从会话重新归档。")
         : text("操作失败，请检查文件或权限后重试。", "Operation failed. Check the file and permissions, then retry."));
@@ -142,7 +155,7 @@ export function Assets() {
     && (!type || category(a) === type) && (!account || a.accountUuid === account)
     && (!day || localDay(a.archivedAtMs) === day) && (!batch || a.batchId === batch)
     && (!term || [a.name, a.id, a.sourceId, a.sourceMessageId, a.accountUuid, a.mimeType, a.taskId, a.batchId,
-      a.project, a.extendId, a.referenceIds, sourceLabel(a)].join(" ").toLowerCase().includes(term)));
+      a.project, a.prompt, a.employeeId, a.versionOf, a.extendId, a.referenceIds, sourceLabel(a)].join(" ").toLowerCase().includes(term)));
   const groups = videoChains(items, visible);
   const labels = { all: text("全部", "All"), favorites: text("收藏", "Favorites"), trash: text("回收站", "Trash") };
   return (
@@ -163,7 +176,7 @@ export function Assets() {
             {labels[key]}
           </Button>
         ))}
-        <input type="search" aria-label={text("搜索素材", "Search assets")} placeholder={text("文件名、项目、任务或素材 ID", "Name, project, task or asset ID")}
+        <input type="search" aria-label={text("搜索素材", "Search assets")} placeholder={text("提示词、项目、员工、文件名或 ID", "Prompt, project, employee, name or ID")}
           value={query} onChange={(e) => setFilters({ ...filters, query: e.target.value })} />
         <select aria-label={text("类型", "Type")} value={type} onChange={(e) => setFilters({ ...filters, type: e.target.value })}>
           <option value="">{text("全部类型", "All types")}</option>
@@ -204,14 +217,17 @@ export function Assets() {
                     </Button>
                   )}
                   <span title={sourceLabel(asset)}>{sourceLabel(asset)}</span>
+                  {asset.prompt && <span title={asset.prompt}>{asset.prompt}</span>}
                   <span>{asset.sizeBytes.toLocaleString()} B · {new Date(asset.archivedAtMs).toLocaleString()} · {id.slice(-8)}</span>
-                  {missing && <em>{text("原件缺失或大小不符", "Original missing or size mismatch")}</em>}
+                  {missing && <em>{text("原件缺失或校验失败", "Original missing or checksum mismatch")}</em>}
                 </div>
                 <div className="mb-asset-actions">
                   {trash ? <Button disabled={disabled} onClick={() => void run("asset_restore", asset)}><RotateCcw size={15} />{text("恢复", "Restore")}</Button> : <>
                     {action("asset_favorite", favorite ? text("取消收藏", "Unfavorite") : text("收藏素材", "Favorite"), <Star fill={favorite ? "currentColor" : "none"} />)}
                     {!missing && <>
                       {canPreview && action("asset_preview", text("预览", "Preview"), <Eye />)}
+                      {canPreview && /^image\/(png|jpeg|webp)$/.test(asset.mimeType) &&
+                        <Button disabled={disabled} onClick={() => void run("reference", asset)}>{text("用作参考", "Use as reference")}</Button>}
                       {action("copy", text("复制素材 ID", "Copy asset ID"), <Copy />)}
                       {action("asset_reveal", text("定位原件", "Reveal original"), <FolderOpen />)}
                       {action("asset_export", text("导出副本", "Export copy"), <Download />)}

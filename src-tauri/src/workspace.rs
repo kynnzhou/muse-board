@@ -11,7 +11,10 @@ use uuid::Uuid;
 #[path = "task_scheduler.rs"]
 mod scheduler;
 
-pub(crate) use scheduler::GATE;
+pub(crate) use scheduler::{check as check_dispatch, depleted, reservations, GATE};
+pub(crate) fn schedule_read(root: &Path) -> Out {
+  scheduler::configure(root, &json!({}))
+}
 
 type Out = Result<Value, String>;
 fn err(e: rusqlite::Error) -> String {
@@ -291,6 +294,9 @@ async fn follow(app: AppHandle, mgr: Arc<SessionManager>, id: String) -> Result<
 }
 
 pub fn refresh(root: &Path, snap: &ManagerSnapshot, mut t: Value) -> Out {
+  if t["studioProtocol"] == true {
+    return crate::studio::refresh(root, t);
+  }
   if t["isolated"] == true {
     return scheduler::recover(root, t);
   }
