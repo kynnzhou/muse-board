@@ -1,0 +1,217 @@
+.emp-center .mb-heading,
+.emp-row {
+  flex-wrap: wrap;
+}
+.emp-row,
+.emp-search,
+.emp-list button,
+.emp-files button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.emp-grow {
+  flex: 1 1 155px;
+}
+.emp-center,
+.emp-dialog {
+  overflow-wrap: anywhere;
+}
+.emp-center .emp-ok {
+  color: var(--mb-green);
+  font-size: 13px;
+}
+.emp-split {
+  flex: 1;
+  min-height: 370px;
+  display: grid;
+  grid-template-columns: clamp(205px, 25%, 300px) minmax(0, 1fr);
+  border: 1px solid var(--mb-stroke);
+  border-radius: 14px;
+  box-shadow: var(--mb-shadow);
+  overflow: hidden;
+}
+.emp-index {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--mb-pane);
+  padding: 12px;
+  min-height: 0;
+  border-right: 1px solid var(--mb-stroke);
+}
+.emp-search {
+  flex: none;
+  background: var(--mb-bg);
+  border: 1px solid var(--mb-stroke);
+  border-radius: 8px;
+  padding: 7px 10px;
+  color: var(--mb-muted);
+  font-size: 13px;
+}
+.emp-search:focus-within {
+  border-color: var(--mb-blue);
+}
+.emp-search input {
+  width: 100%;
+}
+.emp-list,
+.emp-detail {
+  overflow: auto;
+  scrollbar-gutter: stable;
+}
+.mb-panel .emp-list button,
+.mb-panel .emp-files button {
+  width: 100%;
+  text-align: left;
+  padding: 11px;
+  border-radius: 9px;
+}
+.emp-list :is(b, small),
+.emp-account small {
+  display: block;
+}
+.emp-list :is(b, small) {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.emp-list .mb-art {
+  height: 32px;
+  width: 32px;
+  border-radius: 9px;
+}
+.emp-list button:hover,
+.emp-files button:hover {
+  background: var(--mb-wash);
+}
+.emp-list button[aria-pressed="true"] {
+  background: var(--mb-bg);
+  box-shadow:
+    var(--mb-shadow),
+    inset 0 0 0 1px var(--mb-stroke);
+  color: var(--mb-blue);
+}
+.emp-detail {
+  padding: clamp(14px, 2.5cqw, 30px);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.emp-detail > * {
+  flex: none;
+}
+.emp-detail h2 {
+  font-weight: 600;
+  font-size: 20px;
+}
+.emp-row .mb-art {
+  height: 44px;
+  width: 44px;
+  border-radius: 12px;
+}
+.emp-detail p,
+.emp-files button svg {
+  color: var(--mb-muted);
+}
+.emp-account {
+  border-block: 1px solid var(--mb-stroke);
+  padding: 14px 0;
+}
+.emp-files {
+  font-size: 13px;
+}
+.emp-files button {
+  border-bottom: 1px solid var(--mb-stroke);
+}
+.emp-files small {
+  flex: none;
+}
+.emp-files b {
+  margin-right: 6px;
+}
+.emp-dialog fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-inline-size: 0;
+}
+.emp-dialog fieldset > .mb-btn {
+  align-self: flex-end;
+}
+.emp-dialog .emp-row button[aria-pressed="true"] {
+  border-radius: 12px;
+  outline: 2px solid var(--mb-blue);
+  outline-offset: 2px;
+}
+.mb-panel .emp-dialog .emp-check {
+  flex-direction: row;
+  align-items: center;
+}
+.mb-panel .emp-dialog .emp-check input {
+  appearance: auto;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--mb-accent);
+}
+.mb-panel .emp-dialog textarea[rows="3"] {
+  height: 92px;
+}
+.mb-panel .emp-dialog pre {
+  user-select: text;
+  overflow: auto;
+}
+.emp-dialog input:focus-visible {
+  outline: 2px solid var(--mb-blue);
+}
+.emp-dialog .team-pick small {
+  flex: none;
+}
+.emp-dialog fieldset:disabled {
+  opacity: 0.65;
+}
+@container (max-width:690px) {
+  .emp-split {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto minmax(315px, 1fr);
+    min-height: 460px;
+  }
+  .emp-index {
+    border: 0;
+    border-bottom: 1px solid var(--mb-stroke);
+    padding: 9px;
+  }
+  .emp-list {
+    display: flex;
+    gap: 6px;
+    scrollbar-gutter: auto;
+  }
+  .mb-panel .emp-list button {
+    width: min(180px, 85%);
+    flex: none;
+    padding: 7px;
+  }
+  .emp-row {
+    gap: 7px;
+  }
+  .emp-detail {
+    scrollbar-gutter: auto;
+    gap: 12px;
+  }
+  .emp-detail .emp-row .mb-art {
+    width: 34px;
+    height: 34px;
+  }
+  .emp-detail .emp-row .emp-grow {
+    flex-basis: 130px;
+  }
+  .emp-files .emp-grow {
+    flex-basis: 0;
+  }
+  .mb-panel .emp-files button {
+    padding: 10px 2px;
+  }
+}

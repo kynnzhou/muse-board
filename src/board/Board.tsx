@@ -9,7 +9,9 @@ import * as Tabs from "@radix-ui/react-tabs";
 import { Team } from "./Team";
 import { Archive, ListChecks } from "lucide-react";
 import { Assets } from "./Assets";
-import { Receipts } from "./Receipts";
+import { TaskCenter } from "./TaskCenter";
+import { Employees } from "./Employees";
+import { invoke } from "@tauri-apps/api/core";
 import { readDrafts } from "./queue";
 import { AssignmentReview } from "./AssignmentReview";
 import {
@@ -752,7 +754,7 @@ export function Board({
             <BookOpen /><span>团队中心</span>
           </Button>}
           {!demo && ([
-            ["任务记录", ListChecks], ["素材库", Archive],
+            ["员工", UsersRound], ["任务记录", ListChecks], ["素材库", Archive],
           ] as const).map(([name, Icon]) => (
             <Button key={name} variant="link" aria-label={name} aria-pressed={page === name}
               onClick={() => { setPage(name); setTeam(false); showDrawer(false); }}>
@@ -914,7 +916,10 @@ export function Board({
           </div>
         )}
       </header>
-      {page === "任务记录" ? <Receipts/> : page === "素材库" ? <Assets/> : team ? <Team queue={queue} rows={rows} selected={selected} select={select} query={query} clear={reset} notify={notify} add={add} /> :
+      {page === "员工" ? <Employees accounts={rows.map(r => r.account)} dispatch={async (employeeId, prompt, revision) => {
+        const requestId = crypto.getRandomValues(new Uint32Array(4)).join("-");
+        await invoke("board_workspace", {action: "task_create", args: {employeeId, prompt, revision, requestId}});
+      }}/> : page === "任务记录" ? <TaskCenter/> : page === "素材库" ? <Assets/> : team ? <Team queue={queue} rows={rows} selected={selected} select={select} query={query} clear={reset} notify={notify} add={add} /> :
       <main className="mb-main">
         <div className="mb-heading">
           <h1>{accounts ? "账号管理" : "任务工作台"}</h1>

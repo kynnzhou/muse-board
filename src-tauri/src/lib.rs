@@ -3,6 +3,7 @@
 mod browser_bridge;
 mod desktop_tools;
 mod workspace;
+mod employees;
 mod asset_library;
 mod doc_extract;
 mod extensions;

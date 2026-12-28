@@ -1,0 +1,297 @@
+import { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { ArrowUpRight, Paperclip, RefreshCw, RotateCcw, Search, Send, Trash2 } from "lucide-react";
+import { Button } from "./Button";
+import "./task-center.css";
+
+type Task = {
+  id: string;
+  code: string;
+  prompt: string;
+  status: string;
+  kind: string;
+  accountId?: string;
+  employeeId?: string;
+  employeeName?: string;
+  createdAt: number;
+  topicId?: string;
+  groupId?: string;
+  project?: string;
+  batchId?: string;
+  parentId?: string;
+  choices?: string[];
+  result?: {
+    content?: string;
+    error?: string;
+    media?: { name?: string; kind: string; local_path?: string }[];
+    replies?: { sender_name: string; content: string }[];
+  };
+};
+
+const statuses: Record<string, string> = {
+  submitted: "已提交", running: "进行中", waiting_approval: "待审批",
+  needs_review: "待核对", done: "已完成", failed: "失败", cancelled: "已取消",
+};
+const kinds: Record<string, string> = {
+  direct: "单聊", group: "群聊", employee: "员工任务", image: "图片", video: "视频",
+};
+const active = (t: Task) => ["submitted", "running", "waiting_approval"].includes(t.status);
+const finished = (t: Task) => ["done", "failed", "cancelled"].includes(t.status);
+const owner = (t: Task) => t.employeeName || t.employeeId || t.groupId || t.accountId || kinds[t.kind] || t.kind;
+const date = new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+const newest = (a: Task, b: Task) => b.createdAt - a.createdAt;
+
+type Action = "task_cancel" | "task_reply" | "task_rerun" | "task_remove" | "task_resolve";
+type Run = (action: Action, value?: string) => void;
+function workspace<T>(action: string, args: object) {
+  return invoke<T>("board_workspace", { action, args });
+}
+
+function Status({ task }: { task: Task }) {
+  return <span className="tc-status" data-status={task.status}>{statuses[task.status] ?? task.status}</span>;
+}
+
+function TaskActions({ task, disabled, run }: { task: Task; disabled: boolean; run: Run }) {
+  const [message, setMessage] = useState("");
+  const [removing, setRemoving] = useState(false);
+  if (task.status === "needs_review") return (
+    <div className="tc-review">
+      <p>发送结果未知。请先核对原会话，确认结果后才能重新派发。</p>
+      <div className="tc-line">
+        <Button disabled={disabled} onClick={() => run("task_resolve", "done")}>标记为已完成</Button>
+        <Button disabled={disabled} onClick={() => run("task_resolve", "failed")}>标记为失败</Button>
+      </div>
+    </div>
+  );
+  const direct = task.kind === "direct" || task.kind === "employee";
+  if (active(task)) return (
+    <div className="tc-line">
+      <small>{task.status === "waiting_approval" ? "请在原会话中审批。" : "正在跟踪任务进度…"}</small>
+      {task.kind !== "group" && <Button disabled={disabled} onClick={() => run("task_cancel")}>取消任务</Button>}
+    </div>
+  );
+  if (!finished(task)) return null;
+  if (removing) return (
+    <div className="tc-line">
+      <span>确认移除此任务记录？</span>
+      <Button disabled={disabled} onClick={() => setRemoving(false)}>保留记录</Button>
+      <Button disabled={disabled} onClick={() => run("task_remove")}>确认移除</Button>
+    </div>
+  );
+  return (
+    <>
+      {direct && task.status === "done" && (
+        <>
+          {!!task.choices?.length && <div className="tc-line tc-options" aria-label="回复选项">
+            {task.choices.map((choice, i) => (
+              <Button key={i} disabled={disabled} aria-pressed={message === choice}
+                onClick={() => setMessage(choice)}>{i + 1}. {choice}</Button>
+            ))}
+          </div>}
+          <textarea aria-label="追问内容" placeholder="在原会话中追问…" rows={2} maxLength={60000} readOnly={disabled}
+            value={message} onChange={e => setMessage(e.target.value)} />
+        </>
+      )}
+      <div className="tc-line">
+        <Button variant="icon" aria-label="移除记录" disabled={disabled} onClick={() => setRemoving(true)}><Trash2 /></Button>
+        {direct && <Button disabled={disabled} onClick={() => run("task_rerun")}><RotateCcw />重跑</Button>}
+        {direct && task.status === "done" && <Button variant="primary" disabled={disabled || !message.trim()}
+          onClick={() => run("task_reply", message.trim())}><Send />发送追问</Button>}
+      </div>
+    </>
+  );
+}
+
+function TaskDetail({ task, tasks, disabled, run, open }: {
+  task: Task; tasks: Task[]; disabled: boolean; run: Run; open: (id: string) => void;
+}) {
+  const result = task.result;
+  // Follow explicit links only. An account can have many unrelated conversations.
+  const byId = new Map(tasks.map(t => [t.id, t]));
+  const parents: Task[] = [];
+  let parent = task.parentId && byId.get(task.parentId);
+  const seen = new Set([task.id]);
+  while (parent && !seen.has(parent.id)) {
+    parents.push(parent);
+    seen.add(parent.id);
+    parent = parent.parentId && byId.get(parent.parentId);
+  }
+  const children = tasks.filter(t => t.parentId === task.id).reverse();
+  const unresolved = children.find(t => t.status === "needs_review");
+  const related = (t: Task) => (
+    <li key={t.id}>
+      <button className="tc-related" onClick={() => open(t.id)} disabled={disabled}>
+        <small>{t.parentId === task.id ? "后续" : "来源"} · {date.format(t.createdAt)}</small>
+        <Status task={t} /><span>{t.prompt} · {t.code}</span><ArrowUpRight />
+      </button>
+    </li>
+  );
+  return (
+    <article className="tc-detail" aria-label="任务详情">
+      <header>
+        <div className="tc-line"><h2>{owner(task)}</h2><Status task={task} /></div>
+        <small>{kinds[task.kind] ?? task.kind} · {task.code}</small>
+        <div className="tc-line tc-meta">
+          {task.project && <span>项目 {task.project}</span>}
+          {task.batchId && <span>批次 {task.batchId}</span>}
+          {task.accountId && <span>账号 {task.accountId}</span>}
+          {task.topicId && <span>话题 {task.topicId}</span>}
+          {task.groupId && <span>群聊 {task.groupId}</span>}
+        </div>
+      </header>
+      <ol className="tc-timeline" aria-label="任务时间线">
+        {parents.reverse().map(related)}
+        {task.parentId && !parents.length && <li>来源任务 {task.parentId}</li>}
+        <li><div className="tc-line"><b>任务内容</b><small>{new Date(task.createdAt).toLocaleString("zh-CN")}</small></div>
+          <p>{task.prompt}</p></li>
+        {result?.content && <li><b>任务结果</b><p>{result.content}</p></li>}
+        {result?.replies?.map((reply, i) => <li key={i}><b>{reply.sender_name}</b><p>{reply.content}</p></li>)}
+        {!!result?.media?.length && <li><b>附件 · {result.media.length}</b>
+          {result.media.map((file, i) => <div className="tc-file" key={i}>
+            <Paperclip /><div>{file.name || file.kind}{file.local_path && <p>{file.local_path}</p>}</div>
+          </div>)}
+        </li>}
+        {result?.error && <li className="tc-error"><b>错误信息</b><p>{result.error}</p></li>}
+        {children.map(related)}
+      </ol>
+      <footer>
+        {finished(task) && unresolved ? (
+          <div className="tc-line tc-review">
+            <span>后续任务的发送结果未知，请先核对。</span>
+            <Button disabled={disabled} onClick={() => open(unresolved.id)}>查看待核对任务</Button>
+          </div>
+        ) : <TaskActions task={task} disabled={disabled} run={run} />}
+      </footer>
+    </article>
+  );
+}
+
+export function TaskCenter() {
+  const [tasks, setTasks] = useState<Task[]>([]);
+  const [selected, select] = useState("");
+  const [query, search] = useState("");
+  const [status, setStatus] = useState("");
+  const [kind, setKind] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [writing, setWriting] = useState(false);
+  const [error, setError] = useState("");
+  const [readError, setReadError] = useState("");
+  const pending = useRef(false);
+  const retry = useRef<{ key: string; requestId: string } | null>(null);
+
+  function open(id: string) {
+    search("");
+    setStatus("");
+    setKind("");
+    select(id);
+  }
+
+  async function refresh() {
+    if (pending.current) return;
+    pending.current = true;
+    setLoading(true);
+    try {
+      const next = (await workspace<Task[]>("task_list", {})).sort(newest);
+      setTasks(next);
+      select(id => next.some(t => t.id === id) ? id : next[0]?.id ?? "");
+      setReadError("");
+    } catch (e) {
+      setReadError("读取任务失败，请刷新重试。" + String(e));
+    } finally {
+      pending.current = false;
+      setLoading(false);
+    }
+  }
+  useEffect(() => { void refresh(); }, []);
+  useEffect(() => {
+    if (readError || !tasks.some(active)) return;
+    const timer = window.setInterval(() => void refresh(), 5000);
+    return () => window.clearInterval(timer);
+  }, [tasks, readError]);
+
+  const term = query.trim().toLowerCase();
+  const visible = tasks.filter(t =>
+    (!status || t.status === status) && (!kind || t.kind === kind) &&
+    (!term || [t.code, t.id, t.prompt, t.employeeName, t.employeeId, t.accountId,
+      t.project, t.batchId, t.topicId, t.groupId, t.result?.content, t.result?.error,
+      ...(t.result?.replies?.map(r => r.content) ?? [])]
+      .some(value => value?.toLowerCase().includes(term))),
+  );
+  const current = visible.find(t => t.id === selected) ?? visible[0];
+  const disabled = loading || writing || !!readError;
+  async function run(action: Action, value?: string) {
+    if (!current || disabled || pending.current) return;
+    const { id } = current;
+    pending.current = true;
+    setWriting(true);
+    setError("");
+    try {
+      if (action === "task_reply" || action === "task_rerun") {
+        // A lost response may already have created the child in the task store.
+        const key = JSON.stringify([id, action, value]);
+        if (retry.current?.key !== key)
+          retry.current = { key, requestId: crypto.getRandomValues(new Uint32Array(4)).join("-") };
+        const child = await workspace<Task>(action, {
+          id, requestId: retry.current.requestId,
+          ...(action === "task_reply" ? { message: value } : {}),
+        });
+        retry.current = null;
+        setTasks(prev => [child, ...prev.filter(t => t.id !== child.id)]);
+        open(child.id);
+      } else {
+        await workspace(action, action === "task_resolve" ? { id, status: value } : { id });
+        if (action === "task_remove") setTasks(prev => prev.filter(t => t.id !== id));
+      }
+    } catch (e) {
+      setError(current.code + " 操作失败。" + String(e));
+    } finally {
+      pending.current = false;
+      setWriting(false);
+      await refresh();
+    }
+  }
+
+  return (
+    <main className="mb-main tc-center">
+      <div className="mb-heading">
+        <div className="tc-line"><h1>任务中心</h1><small>{visible.length} / {tasks.length}</small></div>
+        <Button disabled={writing || loading} onClick={() => void refresh()}><RefreshCw />刷新</Button>
+      </div>
+      <div className="tc-line tc-filters">
+        <label><Search /><input type="search" aria-label="搜索任务" placeholder="搜索编号、员工、项目或内容"
+          disabled={writing} value={query} onChange={e => search(e.target.value)} /></label>
+        <select aria-label="任务状态" disabled={writing} value={status} onChange={e => setStatus(e.target.value)}>
+          <option value="">全部状态</option>
+          {Object.entries(statuses).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+        </select>
+        <select aria-label="任务类型" disabled={writing} value={kind} onChange={e => setKind(e.target.value)}>
+          <option value="">全部类型</option>
+          {[...new Set([kind, ...tasks.map(t => t.kind)])].filter(Boolean).map(id => (
+            <option key={id} value={id}>{kinds[id] ?? id}</option>
+          ))}
+        </select>
+      </div>
+      {readError && <p role="alert" className="tc-error">{readError}</p>}
+      {error && <div role="alert" className="tc-line tc-error">{error}<Button variant="link" onClick={() => setError("")}>关闭提示</Button></div>}
+      {current ? (
+        <div className="tc-split">
+          <nav className="tc-list" aria-label="任务列表">
+            {visible.map(t => (
+              <button key={t.id} aria-current={t.id === current.id} disabled={writing} onClick={() => select(t.id)}>
+                <span className="tc-line"><Status task={t} /><small>{date.format(t.createdAt)}</small></span>
+                <b>{t.prompt}</b>
+                <small>{owner(t)} · {t.code}</small>
+              </button>
+            ))}
+          </nav>
+          <TaskDetail key={current.id} task={current} tasks={tasks} disabled={disabled} run={run} open={open} />
+        </div>
+      ) : !readError && (
+        <div className="tc-empty" role="status">
+          {loading ? "正在读取任务…" : tasks.length ? "没有匹配的任务" : "暂无任务记录"}
+          {!loading && (query || kind || status) && <Button onClick={() => open("")}>清除筛选</Button>}
+        </div>
+      )}
+    </main>
+  );
+}

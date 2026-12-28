@@ -66,7 +66,11 @@ pub fn claim(
     if sig != signature {
       return Err("请求编号已用于不同任务".into());
     }
-    return Ok((decode(saved)?, false));
+    let old = decode(saved)?;
+    if old["status"] == "removed" {
+      return Err("任务记录已移除，请使用新的请求编号".into());
+    }
+    return Ok((old, false));
   }
   let id = format!("mb_{}", Uuid::new_v4().simple());
   body["id"] = json!(id);
@@ -106,7 +110,9 @@ pub fn get(root: &Path, id: &str) -> Out {
 pub fn list(root: &Path) -> Result<Vec<Value>, String> {
   let conn = db(root)?;
   let mut q = conn
-    .prepare("SELECT body FROM work ORDER BY rowid DESC")
+    .prepare(
+      "SELECT body FROM work WHERE json_extract(body,'$.status')!='removed' ORDER BY rowid DESC",
+    )
     .map_err(err)?;
   let rows = q.query_map([], |r| r.get(0)).map_err(err)?;
   rows.map(|s| decode(s.map_err(err)?)).collect()
@@ -168,6 +174,7 @@ pub fn refresh(root: &Path, snap: &ManagerSnapshot, mut t: Value) -> Out {
     state
   } else if let Some(m) = find_reply(snap, &t) {
     t["result"] = reply(root, m);
+    t["choices"] = choices(&m.content);
     if m.task.as_ref().is_some_and(|v| v.submission_unconfirmed) {
       "needs_review"
     } else {
@@ -183,7 +190,17 @@ pub fn refresh(root: &Path, snap: &ManagerSnapshot, mut t: Value) -> Out {
   };
   t["status"] = json!(status);
   if before != t {
-    save(root, &t)?
+    // Polling from another window must never overwrite a newer or manually resolved task.
+    if db(root)?
+      .execute(
+        "UPDATE work SET body=?2 WHERE id=?1 AND body=?3",
+        params![field(&t, "id"), t.to_string(), before.to_string()],
+      )
+      .map_err(err)?
+      == 0
+    {
+      return get(root, field(&t, "id"));
+    }
   }
   Ok(t)
 }
@@ -243,6 +260,8 @@ pub async fn dispatch(
   {
     Ok(v) => v,
     Err(e) => {
+      // The checked send returns errors only before the assistant message is queued.
+      t["status"] = json!("failed");
       t["result"] = json!({"error":e});
       save(&root, &t)?;
       return Err(e);
@@ -255,8 +274,220 @@ pub async fn dispatch(
   }
   Ok((t, after))
 }
-pub async fn run(_app: &AppHandle, mgr: &Arc<SessionManager>, action: &str, args: Value) -> Out {
+fn terminal(t: &Value) -> bool {
+  matches!(field(t, "status"), "done" | "failed" | "cancelled")
+}
+fn check_binding(snap: &ManagerSnapshot, uid: &str, target: bool) -> Result<(), String> {
+  use crate::storage::GroupReplyStatus::*;
+  if target
+    && !snap
+      .accounts
+      .iter()
+      .any(|a| a.provider_id.is_muse() && a.uuid == uid)
+  {
+    return Err("请选择有效的 Muse 账号".into());
+  }
+  if snap.cue_direct_chats.iter().any(|c| {
+    c.account_uuid == uid
+      && c.provider_id.as_ref().is_some_and(|p| p.is_muse())
+      && c
+        .messages
+        .iter()
+        .any(|m| matches!(m.status, Queued | Sending | Streaming | WaitingApproval))
+  }) {
+    return Err("账号有未完成任务或待审批消息，请稍后换绑".into());
+  }
+  Ok(())
+}
+// Serialize binding changes with dispatch until the manager has reserved the conversation.
+static STAFF: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub fn employee(root: &Path, key: &str) -> Out {
+  let rows = crate::employees::handle(root, "employee_list", json!({}))?;
+  let rows = rows.as_array().ok_or("无效员工列表")?;
+  if let Some(e) = rows.iter().find(|e| e["id"] == key) {
+    return Ok(e.clone());
+  }
+  let mut found = rows.iter().filter(|e| {
+    e["name"] == key || field(e, "handle").eq_ignore_ascii_case(key.trim_start_matches('@'))
+  });
+  let e = found.next().ok_or("未找到员工")?;
+  if found.next().is_some() {
+    return Err("员工名称有歧义，请使用员工编号".into());
+  }
+  Ok(e.clone())
+}
+fn choices(content: &str) -> Value {
+  let value = serde_json::from_str::<Value>(content.trim()).unwrap_or_default();
+  let mut items = Vec::new();
+  if let Some(options) = value["choices"]
+    .as_array()
+    .or_else(|| value["options"].as_array())
+  {
+    for option in options.iter().take(400) {
+      let label = option
+        .as_str()
+        .unwrap_or_else(|| field(option, "label"))
+        .trim();
+      if label.is_empty() {
+        return Value::Null;
+      }
+      items.push(label);
+    }
+  }
+  json!(items)
+}
+fn original_topic(t: &Value, ctx: &[String; 3]) -> Result<(), String> {
+  if t["topicId"] != ctx[0] || ctx[2].is_empty() || t["messageId"] != ctx[2] {
+    return Err("请切回原话题并核对最新一条回复后再追问".into());
+  }
+  Ok(())
+}
+fn resolve(root: &Path, mut task: Value, status: &str) -> Out {
+  if task["status"] != "needs_review" || !matches!(status, "done" | "failed") {
+    return Err("任务状态已变化，请刷新".into());
+  }
+  if status == "done"
+    && matches!(field(&task, "kind"), "image" | "video")
+    && !task["assetIds"].as_array().is_some_and(|a| !a.is_empty())
+  {
+    return Err("请核对并归档成品后再确认完成".into());
+  }
+  task["status"] = json!(status);
+  task["reviewedAt"] = json!(now_ms());
+  save(root, &task)?;
+  Ok(task)
+}
+pub async fn task_action(
+  app: &AppHandle,
+  mgr: &Arc<SessionManager>,
+  caller: &str,
+  action: &str,
+  args: Value,
+  files: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
+) -> Out {
   let root = mgr.app_data_dir().await;
+  let _guard = STAFF.lock().await;
+  let snap = mgr.get_snapshot().await;
+  let mut input = args.clone();
+  input["action"] = json!(action);
+  let mut info = json!({});
+  if action == "task_create" {
+    let e = employee(&root, field(&args, "employeeId"))?;
+    if args.get("revision").is_some() && e["revision"] != args["revision"] {
+      return Err("员工档案已变更，请刷新核对".into());
+    }
+    info = json!({"employeeId":e["id"],"employeeName":e["name"],"accountId":e["accountId"],"kind":"employee","title":args["title"]});
+  } else {
+    let id = field(&args, "id");
+    let old = get(&root, id)?;
+    if caller != "board" && old["caller"] != caller {
+      return Err("找不到任务".into());
+    }
+    let mut t = refresh(&root, &snap, old)?;
+    match action {
+      "task_resolve" => return resolve(&root, t, field(&args, "status")),
+      "task_remove" if terminal(&t) => {
+        // Keep a tombstone so an old request id cannot dispatch a second time.
+        save(
+          &root,
+          &json!({"id":id,"caller":t["caller"],"status":"removed"}),
+        )?;
+        return Ok(json!(true));
+      }
+      "task_cancel"
+        if t["provider"] == "muse"
+          && matches!(
+            field(&t, "status"),
+            "submitted" | "running" | "waiting_approval"
+          ) =>
+      {
+        let uid = field(&t, "accountId");
+        if context(&snap, uid)[2] != field(&t, "messageId") {
+          return Err("请切回原会话取消任务".into());
+        }
+        let after = mgr
+          .cancel_direct_message(app, "muse", uid, field(&t, "messageId"))
+          .await?;
+        let m = find_reply(&after, &t).ok_or("取消结果待核对")?;
+        if m.error.as_deref() != Some("已手动停止生成")
+          && !matches!(m.status, crate::storage::GroupReplyStatus::Done)
+        {
+          return Err("取消结果待核对".into());
+        }
+        t["status"] = json!("cancelled");
+        t["result"] = reply(&root, m);
+        save(&root, &t)?;
+        return Ok(json!(true));
+      }
+      "task_reply" | "task_rerun"
+        if terminal(&t)
+          && t["provider"] == "muse"
+          && matches!(field(&t, "kind"), "employee" | "direct") =>
+      {
+        if action == "task_reply" {
+          if t["status"] != "done" {
+            return Err("请先完成原任务".into());
+          }
+          input["prompt"] = args["message"].clone();
+        } else {
+          input["prompt"] = t["prompt"].clone()
+        }
+        for k in ["accountId", "employeeId", "employeeName", "kind", "title"] {
+          info[k] = t[k].clone()
+        }
+        info["parentId"] = json!(id);
+        // A successful reply changes the last message. Resolve its retry before checking the topic.
+        if let Some(request) = input["requestId"].as_str().or(input["request_id"].as_str()) {
+          if db(&root)?
+            .query_row(
+              "SELECT EXISTS(SELECT 1 FROM work WHERE caller=?1 AND request=?2)",
+              params![caller, request.trim()],
+              |r| r.get::<_, bool>(0),
+            )
+            .map_err(err)?
+          {
+            return claim(&root, caller, &input, json!({})).map(|(t, _)| t);
+          }
+        }
+        if t["kind"] == "employee"
+          && employee(&root, field(&t, "employeeId"))?["accountId"] != t["accountId"]
+        {
+          return Err("员工已换绑，请在新账号重新派工".into());
+        }
+        if action == "task_reply" {
+          original_topic(&t, &context(&snap, field(&t, "accountId")))?;
+        }
+      }
+      _ => return Err("当前任务不支持此操作，请在原会话或创作台处理".into()),
+    }
+  }
+  let uid = field(&info, "accountId");
+  if !snap.accounts.iter().any(|a| {
+    a.uuid == uid
+      && a.provider_id.is_muse()
+      && a.auth_state == crate::storage::AuthState::Authenticated
+  }) {
+    return Err("请先绑定并登录 Muse 账号".into());
+  }
+  let ctx = context(&snap, uid);
+  info["prompt"] = input["prompt"].clone();
+  let (t, _) = dispatch(app, mgr, caller, &input, info, Some(ctx), files).await?;
+  Ok(t)
+}
+pub async fn run(app: &AppHandle, mgr: &Arc<SessionManager>, action: &str, args: Value) -> Out {
+  let root = mgr.app_data_dir().await;
+  if action.starts_with("employee_") {
+    let _guard = STAFF.lock().await;
+    let snap = mgr.get_snapshot().await;
+    let action = action.to_owned();
+    return tauri::async_runtime::spawn_blocking(move || {
+      crate::employees::checked(&root, &action, args, |id, target| {
+        check_binding(&snap, id, target)
+      })
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+  }
   if action.starts_with("asset_") {
     let action = action.to_owned();
     return tauri::async_runtime::spawn_blocking(move || {
@@ -279,6 +510,8 @@ pub async fn run(_app: &AppHandle, mgr: &Arc<SessionManager>, action: &str, args
       }
       Ok(Value::Array(rows))
     }
+    "task_create" | "task_cancel" | "task_reply" | "task_rerun" | "task_remove"
+    | "task_resolve" => task_action(app, mgr, "board", action, args, None).await,
     _ => Err("未知工作台操作".into()),
   }
 }
@@ -307,6 +540,33 @@ mod tests {
     .is_err());
     assert!(claim(root, "two", &args, json!({})).unwrap().1);
     assert_eq!(list(root).unwrap().len(), 2);
+  }
+  #[test]
+  fn follow_up_requires_original_latest_message() {
+    let task = json!({"topicId":"a","messageId":"1"});
+    for (topic, message, ok) in [("a", "1", true), ("b", "1", false), ("a", "2", false)] {
+      assert_eq!(
+        original_topic(&task, &[topic.into(), String::new(), message.into()]).is_ok(),
+        ok
+      );
+    }
+    assert_eq!(
+      choices(r#"{"options":["A",{"label":"B"}]}"#),
+      json!(["A", "B"])
+    );
+  }
+  #[test]
+  fn review_and_removal_do_not_release_request_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let args = json!({"requestId":"r"});
+    let (t, _) = claim(root, "board", &args, json!({})).unwrap();
+    let mut done = resolve(root, t, "done").unwrap();
+    assert!(resolve(root, done.clone(), "failed").is_err());
+    done["status"] = json!("removed");
+    save(root, &done).unwrap();
+    assert!(list(root).unwrap().is_empty());
+    assert!(claim(root, "board", &args, json!({})).is_err());
   }
   #[test]
   fn concurrent_claim_is_exclusive() {
