@@ -1082,6 +1082,36 @@ pub(crate) async fn auto_resolve_protocol_approvals(
   }
 }
 
+// The startup allowance belongs to the native view. Losing a previously
+// mounted panel or seeing a stale idle page must still be recoverable later.
+#[cfg(desktop)]
+#[derive(Default)]
+struct ReviewRecovery {
+  startup_done: bool,
+  reload_after: u64,
+}
+
+#[cfg(desktop)]
+impl ReviewRecovery {
+  fn request(&mut self, status: &str, background: bool, now: u64) -> Option<bool> {
+    let startup = match status {
+      "stalled" if !self.startup_done => true,
+      "disconnected" | "panelStalled" | "idleStalled" if background => false,
+      "waiting" | "submitted" | "manual" | "choices" | "unmatched" | "idleCheck" => {
+        self.startup_done = true;
+        return None;
+      }
+      _ => return None,
+    };
+    (now >= self.reload_after).then_some(startup)
+  }
+
+  fn finish(&mut self, now: u64, navigated: bool) {
+    self.startup_done |= navigated;
+    self.reload_after = now + if navigated { 600_000 } else { 12_000 };
+  }
+}
+
 // One notification per continuous period of pending web approvals. Ignore
 // brief redraws, missing callbacks and transient mismatches during mounting.
 #[cfg(desktop)]
@@ -1095,7 +1125,7 @@ struct ReviewNotice {
 #[cfg(desktop)]
 impl ReviewNotice {
   fn observe(&mut self, status: &str) -> bool {
-    let settled = matches!(status, "waiting" | "submitted");
+    let settled = matches!(status, "waiting" | "submitted" | "idleCheck" | "idleStalled");
     if settled && self.clear { self.sent = false; }
     self.clear = settled;
     let pending = matches!(status, "manual" | "choices") || (self.unmatched && status == "unmatched");
@@ -3299,7 +3329,7 @@ impl SessionManager {
     tauri::async_runtime::spawn(async move {
       let mut retry_after = HashMap::new();
       #[derive(Default)]
-      struct Probe { missed: bool, reload_after: u64, startup_done: bool, notice: ReviewNotice }
+      struct Probe { missed: bool, recovery: ReviewRecovery, notice: ReviewNotice }
       // Keep a single startup retry per native view across document reloads.
       // Space reloads out when several profiles get stuck together.
       let next_reload = Arc::new(AtomicU64::new(0));
@@ -3338,10 +3368,11 @@ impl SessionManager {
           let next_reload = Arc::clone(&next_reload);
           tauri::async_runtime::spawn(async move {
             let missed = probe.missed;
-            let allow_startup = !probe.startup_done;
+            let allow_startup = !probe.recovery.startup_done;
+            let cooling = now_ms() < probe.recovery.reload_after;
             let js = format!(r#"(() => {{
               const s = window.__museBoardReview;
-              if (!s?.pulse?.({background}, {missed}, {allow_startup})) return JSON.stringify(false);
+              if (!s?.pulse?.({background}, {missed}, {allow_startup}, {cooling})) return JSON.stringify(false);
               return JSON.stringify([s.status, s.revision]);
             }})()"#);
             let response = Self::eval_json_callback(&wv, &js).await;
@@ -3365,19 +3396,13 @@ impl SessionManager {
                   Some("muse".to_string()), Some(key.uuid.clone()), None).await;
               }
             }
-            let startup = match report[0].as_str() {
-              Some("stalled") if allow_startup => true,
-              Some("disconnected") if background => false,
-              Some("waiting" | "submitted" | "manual" | "choices" | "unmatched") => {
-                probe.startup_done = true;
-                return;
-              }
-              _ => return,
+            let Some(startup) = probe.recovery.request(report[0].as_str().unwrap_or_default(), background, now_ms()) else {
+              return;
             };
             let Some(revision) = report[1].as_u64() else { return };
             let locked = mgr.inner.lock().await;
             let now = now_ms();
-            if now < probe.reload_after || !mgr.review_can_reload(&locked, &key, view, now, startup) { return; }
+            if !mgr.review_can_reload(&locked, &key, view, now, startup) { return; }
             if Self::review_in_background(&locked, &key) != background { return; }
             let foreground = !background;
             // All reservations happen under the manager lock. A protected page
@@ -3386,13 +3411,9 @@ impl SessionManager {
             next_reload.store(now + 3500, Ordering::Relaxed);
             let js = format!("JSON.stringify(window.__museBoardReview?.recover?.({revision}, {}, {startup}, {foreground}) === true)", now + 2000);
             drop(locked);
-            if Self::eval_json_callback(&wv, &js).await != Some(serde_json::Value::Bool(false)) {
-              // Navigation may destroy the callback before it responds.
-              probe.startup_done = true;
-              probe.reload_after = now + 600_000;
-            } else {
-              probe.reload_after = now + 12_000;
-            }
+            // Navigation may destroy the callback before it responds.
+            let navigated = Self::eval_json_callback(&wv, &js).await != Some(serde_json::Value::Bool(false));
+            probe.recovery.finish(now, navigated);
           });
         }
         if let Some(account) = cold {
@@ -3432,6 +3453,7 @@ impl SessionManager {
       Some(s @ ("starting" | "off" | "paused" | "waiting" | "expanding" | "unmatched" |
         "opening" | "waking" | "disconnected" | "notReady" | "browsing" |
         "loadingPanel" | "stalled" | "refreshing" | "refreshFailed" |
+        "idleCheck" | "idleStalled" | "panelStalled" | "cooldown" |
         "holdForeground" | "holdRecent" | "holdDialog" | "holdTask" | "holdUpload" |
         "holdDraft" | "holdRequest" | "holdProgress" |
         "choices" | "manual" | "manualPayment" | "submitted" | "missing" | "error")) => s,

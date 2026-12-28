@@ -4,6 +4,29 @@
 
   #[cfg(desktop)]
   #[test]
+  fn web_review_runtime_recovery_survives_startup_and_respects_each_views_cooldown() {
+    let mut a = ReviewRecovery::default();
+    let mut b = ReviewRecovery::default();
+    assert_eq!(a.request("waiting", true, 1), None);
+    assert_eq!(a.request("stalled", true, 2), None);
+    for status in ["idleStalled", "panelStalled", "disconnected"] {
+      assert_eq!(a.request(status, false, 3), None);
+      assert_eq!(a.request(status, true, 4), Some(false));
+    }
+    for status in ["idleCheck", "holdDraft", "manual", "holdTask", "cooldown", "notReady"] {
+      assert_eq!(a.request(status, true, 5), None);
+    }
+    a.finish(100, true);
+    assert_eq!(a.request("idleStalled", true, 600_099), None);
+    assert_eq!(b.request("stalled", false, 200), Some(true));
+    b.finish(200, false);
+    assert_eq!(b.request("stalled", false, 12_199), None);
+    assert_eq!(b.request("stalled", false, 12_200), Some(true));
+    assert_eq!(a.request("panelStalled", true, 600_100), Some(false));
+  }
+
+  #[cfg(desktop)]
+  #[test]
   fn web_review_notice_deduplicates_and_rearms_only_after_stable_clear() {
     let mut a = ReviewNotice::default();
     let mut b = ReviewNotice::default();

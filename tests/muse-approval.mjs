@@ -257,7 +257,7 @@ try {
   assert.equal(await tick(remount,12000),'opening');
   await tick(remount,4000);
   assert.equal(await tick(remount,4000),'waiting');
-  assert.equal(await tick(remount,60000),'waiting');
+  assert.equal(await tick(remount,60000),'holdDraft');
   assert.equal(await requestStartup(remount),false);
   assert.equal(await remount.locator('textarea').inputValue(),'尚未发出');
   await check(remount,[[undefined,''],[undefined,'']]);
@@ -292,6 +292,113 @@ try {
   await check(shellBusy,[]);
   await shellBusy.close();
   console.log('PASS parked panel remount, draft preserved, empty history, passive loaders, distinct hold reasons');
+  // A page can lose its panel long after the one-shot startup check succeeded.
+  const readyPanel = '<aside><header><span>示例</span><span>空闲中</span></header>'+selectedShield+
+    '<div id="content"><h3>批准记录</h3></div></aside><main></main>';
+  const runtimePulse = (p,ms,background=true,cooling=false) => p.evaluate(({ms,background,cooling})=>{
+    window.time += ms;
+    window.__museBoardReview.pulse(background,false,false,cooling);
+    return window.__museBoardReview.status;
+  },{ms,background,cooling});
+  const runtimeReload = (p,foreground=false) => p.evaluate(front=>
+    window.__museBoardReview.recover(1, Date.now()+2000, false, front),foreground);
+  const runtime = await start(readyPanel);
+  await fakeTime(runtime);
+  await apply(runtime,all,1);
+  assert.equal(await runtimePulse(runtime,0),'waiting');
+  await runtime.locator('#content').evaluate(el=>el.innerHTML='<div role="progressbar"></div>');
+  assert.equal(await runtimePulse(runtime,4000),'loadingPanel');
+  assert.equal(await runtimePulse(runtime,12000),'loadingPanel');
+  await check(runtime,[[undefined,'']]);
+  assert.equal(await runtimePulse(runtime,10000),'panelStalled');
+  assert.equal(await requestStartup(runtime),false);
+  assert.equal(await runtimeReload(runtime,true),false);
+  await runtime.locator('#content').evaluate(el=>el.innerHTML='<h3>批准记录</h3>');
+  assert.equal(await runtimeReload(runtime),false);
+  assert.equal(await runtimePulse(runtime,4000),'waiting');
+  await runtime.locator('#content').evaluate(el=>el.replaceChildren());
+  assert.equal(await runtimePulse(runtime,4000),'loadingPanel');
+  assert.equal(await runtimePulse(runtime,24000),'panelStalled');
+  const recovered=runtime.waitForEvent('load');
+  await runtimeReload(runtime);
+  await recovered;
+  await fakeTime(runtime);
+  await apply(runtime,all,2);
+  assert.equal(await runtimePulse(runtime,0),'waiting');
+  await runtime.close();
+  const idle = await start(readyPanel);
+  await fakeTime(idle);
+  await apply(idle,all,1);
+  assert.equal(await runtimePulse(idle,0,false),'waiting');
+  assert.equal(await runtimePulse(idle,120000,false),'waiting');
+  assert.equal(await runtimePulse(idle,4000),'waiting');
+  assert.equal(await runtimePulse(idle,60000),'idleCheck');
+  assert.equal(await runtimeReload(idle),false);
+  await idle.locator('#content').evaluate(el=>el.insertAdjacentHTML('beforeend','<p>有新记录</p>'));
+  assert.equal(await runtimePulse(idle,32000),'waiting');
+  assert.equal(await runtimePulse(idle,60000),'idleCheck');
+  assert.equal(await runtimePulse(idle,32000,true,true),'cooldown');
+  assert.equal(await runtimeReload(idle),false);
+  assert.equal(await runtimePulse(idle,4000),'idleStalled');
+  assert.equal(await runtimeReload(idle,true),false);
+  for (const html of ['<textarea>未发送</textarea>','<div data-uploading="true"></div>',
+    '<button>停止生成</button>', '<dialog open></dialog>', '<div data-request-id="now" data-status="pending">待处理</div>',
+    '<button>允许一次</button>', '<progress></progress>']) {
+    await idle.locator('main').evaluate((el,html)=>el.innerHTML=html,html);
+    assert.equal(await runtimeReload(idle),false,html);
+  }
+  await idle.locator('main').evaluate(el=>el.replaceChildren());
+  await idle.locator('header span').last().evaluate(el=>el.textContent='努力工作中');
+  assert.equal(await runtimeReload(idle),false);
+  assert.equal(await runtimePulse(idle,4000),'waiting');
+  await idle.locator('header span').last().evaluate(el=>el.textContent='空闲中');
+  assert.equal(await runtimePulse(idle,4000),'waiting');
+  assert.equal(await runtimePulse(idle,60000),'idleCheck');
+  assert.equal(await runtimePulse(idle,32000),'idleStalled');
+  assert.equal(await runtimePulse(idle,0,false),'waiting');
+  assert.equal(await runtimeReload(idle),false);
+  await runtimePulse(idle,4000);
+  await runtimePulse(idle,60000);
+  assert.equal(await runtimePulse(idle,32000),'idleStalled');
+  const idleLoaded=idle.waitForEvent('load');
+  await runtimeReload(idle);
+  await idleLoaded;
+  await idle.close();
+  const frozen = await start('<aside><header>空闲中</header>'+tabs+'<div>动态</div></aside>');
+  await fakeTime(frozen);
+  await apply(frozen,all,1);
+  for (const ms of [0,12000,12000,4000,60000,32000]) await runtimePulse(frozen,ms);
+  assert.equal(await runtimePulse(frozen,4000),'idleStalled');
+  assert.equal(await frozen.evaluate(()=>clicks.length),3);
+  const unfreeze = frozen.waitForEvent('load');
+  await runtimeReload(frozen);
+  await unfreeze;
+  await frozen.close();
+  // A line of chat saying '空闲中' must not be used as an avatar status.
+  const healthy = await start(readyPanel.replace('<span>空闲中</span>','<span>已连接</span>')
+    +'<article>空闲中</article>');
+  await fakeTime(healthy);
+  await apply(healthy,all,1);
+  for (const ms of [0,60000,32000,600000]) {
+    assert.equal(await runtimePulse(healthy,ms),'waiting');
+    assert.equal(await runtimeReload(healthy),false);
+  }
+  await check(healthy,[]);
+  await healthy.close();
+  // A fresh document can still be empty after the initial permitted reload.
+  const again = await start(emptyPanel);
+  await fakeTime(again);
+  await apply(again,all,1);
+  assert.equal(await runtimePulse(again,0,true,true),'loadingPanel');
+  assert.equal(await runtimePulse(again,24000,true,true),'refreshFailed');
+  assert.equal(await runtimePulse(again,80000,true,true),'cooldown');
+  assert.equal(await runtimeReload(again),false);
+  assert.equal(await runtimePulse(again,500000),'panelStalled');
+  await again.locator('header').evaluate(el=>el.innerText='正在生成');
+  assert.equal(await runtimeReload(again),false);
+  assert.equal(await runtimePulse(again,4000),'holdTask');
+  await again.close();
+  console.log('PASS runtime panel loss, stale idle history, active/foreground guards, late data, cooldown, reinjection');
   const roleTabs = await start('<aside>'+tabs.replaceAll('aria-pressed','role="tab" aria-selected').replaceAll('aria-label','title')+'</aside>');
   await roleTabs.evaluate(()=>{window.time=Date.now();Date.now=()=>window.time;});
   await apply(roleTabs,all,1);

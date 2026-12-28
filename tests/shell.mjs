@@ -127,6 +127,18 @@ try {
   await page.waitForFunction(() => window.bounds?.width > 200);
   await layoutOK();
   await page.locator("#desktop-search-input").focus();
+  for (const [status, label, hint] of [
+    ["idleCheck", "空闲唤醒中", "30 秒"],
+    ["idleStalled", "空闲等待刷新", "错峰刷新"],
+    ["panelStalled", "批准页等待刷新", "未加载"],
+    ["cooldown", "刷新冷却中", "10 分钟"],
+  ]) {
+    await page.evaluate((value) => { window.report = value; }, status);
+    await page.waitForFunction(([text, help]) => {
+      const row = document.querySelector("[data-muse-watch]");
+      return row?.innerText.includes(text) && row.title.includes(help);
+    }, [label, hint], { timeout: 8000 });
+  }
   await page.evaluate(() => { window.report = "holdDraft"; });
   await page.waitForFunction(() => {
     const row = document.querySelector("[data-muse-watch]");

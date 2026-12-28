@@ -52,8 +52,17 @@ final class StartupDelegate: NSObject, WKNavigationDelegate {
         now += delta;
         window.__museBoardReview.pulse(true,false,true);
       }
-      if (steps !== 2 || window.__museBoardReview.status !== 'waiting' ||
+      if (steps !== 2 || window.__museBoardReview.status !== 'holdDraft' ||
           document.querySelector('textarea').value !== '草稿') throw Error('remount failed');
+      const parked = window.__museBoardReview;
+      const pulse = (dt, cooling = false) => { now += dt; parked.pulse(true,false,false,cooling); return parked.status; };
+      if (pulse(32000) !== 'holdDraft' || parked.recover(1, now+2000)) throw Error('draft lost');
+      document.querySelector('textarea').value = '';
+      if (pulse(4000,true) !== 'cooldown' || parked.recover(1,now+2000)) throw Error('cooldown missed');
+      if (pulse(4000) !== 'idleStalled') throw Error('idle recovery missing');
+      document.querySelector('header').innerText = '努力工作中';
+      if (parked.recover(1,now+2000)) throw Error('task started during recovery');
+      document.querySelector('textarea').value = '草稿';
       document.querySelector('aside').innerHTML = initial;
       install({simple:true}, 2);
       const s = window.__museBoardReview;
