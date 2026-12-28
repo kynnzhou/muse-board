@@ -54,6 +54,14 @@ try {
     await page.waitForSelector('.mb-row');
     await snap((classic?'original':'lake')+'-'+lang);
     if (!classic && lang === 'zh-CN') {
+      await page.getByRole('button',{name:'任务视图'}).click();
+      await page.locator('.lake-task').first().click();
+      await page.locator('.mb-composer textarea').fill('湖面草稿');
+      await nav('会话中心'); await nav('任务工作台');
+      assert.equal(await page.locator('.mb-composer textarea').inputValue(),'湖面草稿');
+      await snap('lake-tasks');
+      await page.locator('.mb-heading').getByRole('button',{name:'任务记录'}).click();
+      await page.locator('.tc-center .mb-heading').getByRole('button',{name:'任务工作台'}).click();
       await top('任务队列');
       await page.locator('.lake-pop select').selectOption({label:'4'});
       await page.keyboard.press('Escape');

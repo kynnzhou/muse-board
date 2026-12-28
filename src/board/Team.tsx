@@ -62,6 +62,7 @@ type Props = {
   selected: string;
   select: (s: string) => void;
   query: string;
+  search?: (value: string) => void;
   clear: () => void;
   notify: (s: BoardNotice) => void;
   add: () => void;
@@ -130,6 +131,7 @@ export function Team(props: Props) {
     <main className="mb-main mb-team">
       <div className="mb-heading">
         <h1>{tr("团队中心")}</h1>
+        {props.search && <label className="lake-local"><input type="search" placeholder={tr("搜索当前资料")} aria-label={tr("搜索当前资料")} value={props.query} onChange={e => props.search?.(e.target.value)}/></label>}
         {row && (
           <label className="team-selector">
             <span className={"mb-art art-" + (rows.indexOf(row) % 6)} />

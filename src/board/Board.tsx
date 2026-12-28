@@ -2,6 +2,7 @@ import { getLanguage, tBackend } from "../i18n";
 import { boardError, tr, type BoardNotice } from "./boardMessages";
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type MouseEvent,
@@ -71,7 +72,8 @@ import {
 import { BoardQueue, busy, executing, type Job, type Phase } from "./queue";
 import logo from "./art/mark.png";
 import "./board.css";
-import { LakeShell, type LakeHost } from "./LakeShell";
+import { text } from "./productionLanguage";
+import { LakeShell, preference, remember, type LakeHost } from "./LakeShell";
 
 const phases = {
   idle: ["空闲", Circle],
@@ -85,6 +87,9 @@ const phases = {
 } as const;
 const filters = ["全部", "进行中", "待处理", "已回复"] as const;
 function matches(r: Job, f: string) {
+  if (f === "待审批") return r.phase === "review";
+  if (f === "异常") return r.phase === "error" || r.phase === "disconnected";
+  if (f === "排队中") return r.phase === "queued";
   if (f === "进行中") return ["sending", "queued", "running"].includes(r.phase);
   if (f === "待处理")
     return ["error", "review", "disconnected"].includes(r.phase);
@@ -187,7 +192,7 @@ export function Board({
 }: BoardProps) {
   const [filter, setFilter] = useState("全部"),
     [query, setQuery] = useState(""),
-    [list, setList] = useState(false),
+    [list, setList] = useState(() => !!lake && (preference("view") ?? (queue.rows().length ? "cards" : "tasks")) === "tasks"),
     [accounts, setAccounts] = useState(false),
     [team, setTeam] = useState(false);
   const [selected, select] = useState(""),
@@ -195,6 +200,9 @@ export function Board({
     [detail, showDetail] = useState(true),
     [drawer, showDrawer] = useState(false);
   const [page, setPage] = useState("");
+  const [sharedText, fill] = useState("");
+  const [teamQuery, findLibrary] = useState("");
+  const scrollTop = useRef(0);
   const [target, setTarget] = useState("");
   const consumed = useRef(entry && !open ? entry : undefined);
   const [drafts, setDrafts] = useState<Record<string, string>>(() => demo ? {} : readDrafts()),
@@ -277,6 +285,7 @@ export function Board({
       }});
       setIsolatedDraft({ messageId: "", text: "" });
       lastTopic.current = null;
+      setTarget("");
       setPage("任务记录");
       showDrawer(false);
       notify("独立话题已登记，请在任务中心查看回复和审批");
@@ -351,8 +360,9 @@ export function Board({
   }
   // An explicit session shortcut selects its destination once, preserving later edits.
   useEffect(() => {
-    if (!open || !entry || (lake && entry === consumed.current)) return;
+    if (!open || !entry || (!!lake && entry === consumed.current)) return;
     consumed.current = entry;
+    setTarget("");
     setPage(entry.history ? "任务记录" : "");
     setTeam(false);
     setAccounts(entry.account !== undefined);
@@ -366,6 +376,9 @@ export function Board({
   }, [open, entry]);
   const search = useRef<HTMLInputElement>(null),
     scroll = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (lake && scroll.current) scroll.current.scrollTop = scrollTop.current;
+  }, [open, page, team, accounts]);
   const platform =
     document.documentElement.dataset.platform ||
     (navigator.platform.startsWith("Win") ? "windows" : "macos");
@@ -449,6 +462,7 @@ export function Board({
         .toLowerCase()
         .includes(query.trim().toLowerCase()),
   );
+  if (lake && list && !accounts) visible.sort((a,b) => (b.message?.createdAtMs || 0) - (a.message?.createdAtMs || 0));
   const current = visible.find((r) => idOf(r) === selected) ?? visible[0];
   const ready = visible.filter((r) => eligible(r) && drafts[idOf(r)]?.trim());
   const running = rows.reduce((n, r) => n + Math.max(Number(executing(r.phase)),
@@ -582,6 +596,14 @@ export function Board({
   function card(r: Job) {
     const { account: a, phase, prompt } = r;
     const draft = drafts[a.uuid]?.trim();
+    if (lake && list && !accounts) return (
+      <button key={a.uuid} className="mb-row lake-task" data-phase={phase} aria-pressed={!!activeDetail && r === current} onClick={() => inspect(r)}>
+        <span className={art(r)} />
+        <span className="lake-task-name"><strong>{draft || prompt || name(r)}</strong>
+          <small>{draft || prompt ? name(r) + " · " : ""}{draft ? tr("草稿") : r.hold ? tr(r.hold) : !prompt ? quota(r) : r.message?.content || quota(r)}</small></span>
+        <Status phase={phase}/>{stamp(r)}
+      </button>
+    );
     return (
       <button
         key={a.uuid}
@@ -602,6 +624,7 @@ export function Board({
         <span className="mb-summary">
           <span className="mb-line">
             <Status phase={phase} />
+            {lake && !!r.topics?.length && <small>{text("活跃话题", "Active topics")} · {r.topics.length}</small>}
             {draft ? (
               <span className="mb-draft">
                 <Pencil />
@@ -878,6 +901,9 @@ export function Board({
       </aside>
     );
   }
+  const historyButton = lake && <Button onClick={() => {
+    setTarget(""); setTeam(false); setAccounts(false); setPage(page === "任务记录" ? "" : "任务记录");
+  }}><ListChecks/>{tr(page === "任务记录" ? "任务工作台" : "任务记录")}</Button>;
   const queueControls = (
       <footer className="mb-footer">
         <Layers3 />
@@ -929,7 +955,7 @@ export function Board({
       controls={queueControls} queueLabel={queue.stopped ? tr("已暂停") : running + " " + tr("运行中")}
       dark={dark} toggleTheme={() => theme?.(!dark)} go={(to, id) => {
         if (to === "会话中心") {
-          if (id) void visit(id, false).catch(e => window.alert(boardError(String(e))));
+          if (id && find(id)) void visit(id, false).catch(e => window.alert(boardError(String(e))));
           else close();
           return;
         }
@@ -1170,10 +1196,17 @@ export function Board({
       {page === "员工" ? <Employees key={target} initialId={target} accounts={rows.map(r => r.account)} dispatch={async (employeeId, prompt, revision, autonomous) => {
         const requestId = crypto.getRandomValues(new Uint32Array(4)).join("-");
         await invoke("board_workspace", {action: "task_create", args: {employeeId, prompt, revision, requestId, autonomous}});
-      }}/> : page === "任务记录" ? <TaskCenter key={target} initialId={target}/> : page === "外部接入" ? <AgentAccess/> : page === "创作台" ? <Studio accounts={rows.map(r => r.account)}/> : page === "素材库" ? <Assets key={target} initialId={target}/> : team ? <Team queue={queue} rows={rows} selected={selected} select={select} query={query} clear={reset} notify={notify} add={add} /> :
+      }}/> : page === "任务记录" ? <TaskCenter key={target} initialId={target} back={historyButton}/> : page === "外部接入" ? <AgentAccess/> : page === "创作台" ? <Studio accounts={rows.map(r => r.account)}/> : page === "素材库" ? <Assets key={target} initialId={target}/> : team ? <Team queue={queue} rows={rows} selected={selected} select={select} query={lake ? teamQuery : query} search={lake ? findLibrary : undefined} clear={lake ? () => findLibrary("") : reset} notify={notify} add={add} /> :
       <main className="mb-main">
         <div className="mb-heading">
           <h1>{accounts ? tr("账号管理") : tr("任务工作台")}</h1>
+          {lake && <div className="lake-tools">
+            {historyButton}
+            <Button variant="icon" aria-label={tr("刷新状态")} disabled={refreshing} onClick={async () => {
+              refresh(true); try { await queue.refresh(); } finally { refresh(false); }
+            }}><RefreshCw className={refreshing ? "mb-spin" : ""}/></Button>
+            <Button variant="icon" aria-label={tr("切换详情")} disabled={!current} aria-pressed={!!activeDetail} onClick={() => compact ? showDrawer(!drawer) : showDetail(!detail)}><PanelRight/></Button>
+          </div>}
           {!!rows.length &&
             (accounts ? (
               <Button variant="primary" onClick={add}>
@@ -1203,7 +1236,7 @@ export function Board({
                 }}
               >
                 <Tabs.List aria-label={tr("任务状态")}>
-                  {filters.map((f) => (
+                  {(lake ? ["全部","进行中","待审批","排队中","异常","已回复"] : filters).map((f) => (
                     <Tabs.Trigger key={f} value={f}>
                       {tr(f)}
                       <b>{rows.filter((r) => matches(r, f)).length}</b>
@@ -1212,27 +1245,28 @@ export function Board({
                 </Tabs.List>
               </Tabs.Root>
             )}
+            {lake && <label className="lake-local"><Search/><input type="search" aria-label={tr("搜索账号或任务")} placeholder={text("筛选","Filter")} value={query} onChange={e => setQuery(e.target.value)}/></label>}
             <div className="mb-switch">
               <Button
                 variant="icon"
-                aria-label={tr("网格视图")}
+                aria-label={lake && !accounts ? text("账号视图","Account view") : tr("网格视图")}
                 aria-pressed={!list}
-                onClick={() => setList(false)}
+                onClick={() => { setList(false); if (lake) remember("view","cards"); }}
               >
                 <LayoutGrid />
               </Button>
               <Button
                 variant="icon"
-                aria-label={tr("列表视图")}
+                aria-label={lake && !accounts ? text("任务视图","Task view") : tr("列表视图")}
                 aria-pressed={list}
-                onClick={() => setList(true)}
+                onClick={() => { setList(true); if (lake) remember("view","tasks"); }}
               >
                 <List />
               </Button>
             </div>
           </div>
         )}
-        <div className="mb-scroll" ref={scroll}>
+        <div className="mb-scroll" ref={scroll} onScroll={e => {scrollTop.current = e.currentTarget.scrollTop;}}>
           {!demo && !accounts && <GettingStarted empty={!rows.length} visit={setPage} />}
           {visible.length ? (
             <div className={list ? "mb-list" : "mb-grid"}>
@@ -1324,6 +1358,17 @@ export function Board({
           </Dialog.Description>
           {confirming && reviewAlert && <p role="alert">{tr(reviewAlert)}</p>}
           <div className="mb-fields" key={confirming ? "confirm" : "edit"}>
+            {lake && !confirming && <section className="lake-fill">
+              <textarea maxLength={60000} placeholder={text("统一填写，已有草稿不会被覆盖", "Shared prompt · existing drafts are kept")} value={sharedText} onChange={e => fill(e.target.value)}/>
+              <Button disabled={!sharedText.trim() || !visible.some(r => eligible(r) && !drafts[idOf(r)])} onClick={() => {
+                for (const r of visible) if (eligible(r) && !drafts[idOf(r)]) edit(idOf(r),sharedText);
+                fill("");
+              }}>{text("填入空白任务", "Fill empty prompts")}</Button>
+            </section>}
+            {lake && confirming && batch && visible.some(r => !review.includes(idOf(r))) && <section>
+              <strong>{text("本次跳过", "Skipped")}</strong>
+              {visible.filter(r => !review.includes(idOf(r))).map(r => <p key={idOf(r)}>{name(r)} · {eligible(r) ? text("未填写任务", "No prompt") : tr(r.hold || phases[r.phase][0])}</p>)}
+            </section>}
             {confirming
               ? review.map((id) => (
                   <section key={id}>
