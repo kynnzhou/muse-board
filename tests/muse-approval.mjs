@@ -17,12 +17,12 @@ async function start(html, url='https://muse.ai/') {
   page.setDefaultTimeout(4000);
   // Fulfil locally before navigation. No real account, storage or network.
   await page.route('**/*', route => route.fulfill({contentType:'text/html; charset=utf-8',body:'<!doctype html><body>'+html+'</body>'}));
-  await page.goto(url);
-  await page.evaluate(() => {
+  await page.addInitScript(() => {
     window.clicks = [];
     document.addEventListener('click',e => window.clicks.push([e.target.closest('section')?.dataset.requestId, e.target.textContent]),true);
     window.__maamAutoApprove = location.origin === 'https://muse.ai';
   });
+  await page.goto(url);
   await page.addScriptTag({content:generic});
   return page;
 }
@@ -319,12 +319,39 @@ try {
   await runtime.locator('#content').evaluate(el=>el.replaceChildren());
   assert.equal(await runtimePulse(runtime,4000),'loadingPanel');
   assert.equal(await runtimePulse(runtime,24000),'panelStalled');
+  const beforeDocument = await runtime.evaluate(()=>window.__museBoardReview.documentStart);
   const recovered=runtime.waitForEvent('load');
   await runtimeReload(runtime);
   await recovered;
   await fakeTime(runtime);
   await apply(runtime,all,2);
   assert.equal(await runtimePulse(runtime,0),'waiting');
+  const afterDocument = await runtime.evaluate(()=>window.__museBoardReview.documentStart);
+  assert.notEqual(afterDocument,beforeDocument);
+  await apply(runtime,all,3);
+  assert.equal(await runtime.evaluate(()=>window.__museBoardReview.documentStart),afterDocument);
+  const sample = (phase,ms=4000,allow=true)=>runtime.evaluate(({phase,ms,allow})=>{
+    window.time+=ms;
+    const s=window.__museBoardReview;
+    s.pulse(true,false,false,Boolean(phase),phase,allow);
+    return [s.displayStatus,s.connected];
+  },{phase,ms,allow});
+  assert.deepEqual(await sample('verifyingReload'),['verifyingReload',false]);
+  await runtime.locator('header').evaluate(el=>el.textContent='示例 已连接');
+  assert.deepEqual(await sample('checkingConnection'),['checkingConnection',true]);
+  await runtime.locator('header').evaluate(el=>el.textContent='示例 空闲中');
+  assert.deepEqual(await sample(''),['waiting',false]);
+  assert.deepEqual(await sample('',60000,false),['idleCheck',false]);
+  await check(runtime,[]);
+  await runtime.locator('main').evaluate(el=>el.innerHTML='<textarea>草稿</textarea><progress></progress>');
+  assert.deepEqual(await sample(''),['holdDraft',false]);
+  await check(runtime,[]);
+  await runtime.locator('main').evaluate(el=>el.innerHTML='<button>停止生成</button>');
+  assert.deepEqual(await sample('checkingConnection'),['holdTask',false]);
+  await check(runtime,[]);
+  await runtime.locator('main').evaluate(el=>el.replaceChildren());
+  assert.deepEqual(await sample(''),['idleCheck',false]);
+  await check(runtime,[[undefined,'']]);
   await runtime.close();
   const idle = await start(readyPanel);
   await fakeTime(idle);
@@ -364,6 +391,54 @@ try {
   await runtimeReload(idle);
   await idleLoaded;
   await idle.close();
+  // An idle account can have a healthy shield, a stale history timestamp and
+  // a real unsent message. Only the side panel may be remounted in that case.
+  const draftPage = await start(readyPanel.replace('<span>示例</span><span>空闲中</span>', '示例 空闲中')
+    .replace('</h3>', '</h3><p id="age">已允许 · 1分钟前</p>') + '<textarea>保留这段草稿</textarea>');
+  await fakeTime(draftPage);
+  await draftPage.evaluate(()=>{
+    for (const btn of document.querySelectorAll('nav button')) btn.onclick=()=>{
+      for(const b of document.querySelectorAll('nav button')) b.setAttribute('aria-pressed',String(b===btn));
+    };
+  });
+  await apply(draftPage,all,1);
+  assert.equal(await runtimePulse(draftPage,0),'waiting');
+  await draftPage.locator('#age').evaluate(el=>el.textContent='已允许 · 2分钟前');
+  assert.equal(await runtimePulse(draftPage,60000),'holdDraft');
+  assert.equal(await runtimeReload(draftPage),false);
+  await runtimePulse(draftPage,32000);
+  await runtimePulse(draftPage,4000);
+  await runtimePulse(draftPage,4000);
+  await check(draftPage,[[undefined,''],[undefined,'']]);
+  assert.equal(await draftPage.locator('button[aria-label="批准"]').getAttribute('aria-pressed'),'true');
+  assert.equal(await draftPage.locator('textarea').inputValue(),'保留这段草稿');
+  assert.equal(await runtimeReload(draftPage),false);
+  for(const ms of [60000,32000,4000]) await runtimePulse(draftPage,ms);
+  await check(draftPage,[[undefined,''],[undefined,'']]);
+  await draftPage.close();
+  const busySidebar = await start(emptyPanel + '<div aria-label="正在加载旁聊" aria-busy="true"><div role="progressbar"></div></div>' +
+    '<div aria-label="正在加载状态详情" aria-busy="true"></div><main></main>');
+  await fakeTime(busySidebar);
+  await apply(busySidebar,all,1);
+  assert.equal(await tick(busySidebar,0),'loadingPanel');
+  assert.equal(await tick(busySidebar,24000),'stalled');
+  for (const [html,expected] of [
+    ['<progress></progress>','holdProgress'],
+    ['<div aria-label="正在加载旁聊"><progress max="100" value="34"></progress></div>','holdProgress'],
+    ['<div aria-label="正在加载旁聊"><div role="progressbar" aria-label="正在上传"></div></div>','holdUpload'],
+    ['<textarea>保留</textarea>','holdDraft'],
+    ['<button>停止生成</button>','holdTask'],
+  ]) {
+    await busySidebar.locator('main').evaluate((el,s)=>el.innerHTML=s,html);
+    assert.equal(await tick(busySidebar,4000),expected);
+    assert.equal(await requestStartup(busySidebar),false);
+  }
+  await busySidebar.locator('main').evaluate(el=>el.replaceChildren());
+  const sidebarLoaded = busySidebar.waitForEvent('load');
+  await requestStartup(busySidebar);
+  await sidebarLoaded;
+  await busySidebar.close();
+  console.log('PASS combined idle label, relative time, draft-safe panel retry, passive sidebar and real busy guards');
   const frozen = await start('<aside><header>空闲中</header>'+tabs+'<div>动态</div></aside>');
   await fakeTime(frozen);
   await apply(frozen,all,1);
