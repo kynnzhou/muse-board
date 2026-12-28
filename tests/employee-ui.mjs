@@ -166,6 +166,8 @@ try {
       buffer: Buffer.from("PK"),
     });
   await click("确认导入");
+  // Reading the file is asynchronous, so the click can finish before the import starts.
+  await page.waitForFunction(() => window.calls.at(-1)?.action === "employee_import");
   assert.deepEqual(await last(), {
     action: "employee_import",
     args: { data: "UEs=" },

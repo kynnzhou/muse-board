@@ -19,6 +19,14 @@ type Task = {
   project?: string;
   batchId?: string;
   parentId?: string;
+  sendPath?: string;
+  failureStage?: string;
+  manualResult?: boolean;
+  hasUploads?: boolean;
+  downloadPending?: unknown[];
+  studioProtocol?: boolean;
+  isolated?: boolean;
+  approval?: {approvalId: string; summary: string; options: { label: string; decision: string }[]};
   choices?: string[];
   turns?: {messageId: string; text: string; followup: string}[];
   result?: {
@@ -35,7 +43,7 @@ const statuses: Record<string, string> = {
   needs_review: "待核对", done: "已完成", failed: "失败", cancelled: "已取消",
 };
 const kinds: Record<string, string> = {
-  direct: "单聊", group: "群聊", employee: "员工任务", image: "图片", video: "视频",
+  direct: "单聊", group: "群聊", employee: "员工任务", image: "图片", video: "视频", isolated: "独立话题",
 };
 const active = (t: Task) => ["submitted", "running", "waiting_approval"].includes(t.status);
 const finished = (t: Task) => ["done", "failed", "cancelled"].includes(t.status);
@@ -43,7 +51,7 @@ const owner = (t: Task) => t.employeeName || t.employeeId || t.groupId || t.acco
 const date = new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 const newest = (a: Task, b: Task) => b.createdAt - a.createdAt;
 
-type Action = "task_cancel" | "task_reply" | "task_rerun" | "task_remove" | "task_resolve";
+type Action = "task_cancel" | "task_reply" | "task_rerun" | "task_remove" | "task_resolve" | "record" | "resend" | "studio_redownload" | "studio_cancel" | "task_isolated_approve";
 type Run = (action: Action, value?: string) => void;
 function workspace<T>(action: string, args: object) {
   return invoke<T>("board_workspace", { action, args });
@@ -56,20 +64,45 @@ function Status({ task }: { task: Task }) {
 function TaskActions({ task, disabled, run }: { task: Task; disabled: boolean; run: Run }) {
   const [message, setMessage] = useState("");
   const [removing, setRemoving] = useState(false);
+  const [resending, setResending] = useState(false);
+  const direct = task.kind === "direct" || task.kind === "employee";
+  if (task.status === "needs_review" && task.downloadPending?.length) return (
+    <div className="tc-review"><p>原件尚未下载。仅补下载缺失文件，不会重新生成。</p>
+      <Button disabled={disabled} onClick={() => run("studio_redownload")}>仅重试下载</Button></div>
+  );
   if (task.status === "needs_review") return (
     <div className="tc-review">
       <p>发送结果未知。请先核对原会话，确认结果后才能重新派发。</p>
+      {(direct || task.kind === "chat" || task.isolated) && <textarea aria-label="补录任务结果" placeholder="粘贴原会话中的文字结果…"
+        rows={3} maxLength={60000} readOnly={disabled} value={message} onChange={e => setMessage(e.target.value)} />}
       <div className="tc-line">
-        <Button disabled={disabled} onClick={() => run("task_resolve", "done")}>标记为已完成</Button>
-        <Button disabled={disabled} onClick={() => run("task_resolve", "failed")}>标记为失败</Button>
+        {message.trim() ? <Button disabled={disabled} onClick={() => run("record", message.trim())}>补录并完成</Button> : <>
+          <Button disabled={disabled} onClick={() => run("task_resolve", "done")}>标记为已完成</Button>
+          <Button disabled={disabled} onClick={() => run("task_resolve", "failed")}>标记为失败</Button>
+          {direct && !task.hasUploads && !resending && <Button disabled={disabled} onClick={() => setResending(true)}>核对后重发</Button>}
+          {resending && <>
+            <small>原任务将标记失败。若已收到任务，重发会重复执行并可能消耗额度。</small>
+            <Button disabled={disabled} onClick={() => setResending(false)}>返回</Button>
+            <Button disabled={disabled} onClick={() => run("resend")}>已核对，确认重发</Button>
+          </>}
+        </>}
       </div>
     </div>
   );
-  const direct = task.kind === "direct" || task.kind === "employee";
+  if (task.isolated && active(task)) return (
+    <div className="tc-line tc-options">
+      {task.status === "waiting_approval" && task.approval ? <>
+        <p>{task.approval.summary}</p>
+        {task.approval.options.filter(o => !/always/i.test(o.decision)).map(o => (
+          <Button key={o.decision} disabled={disabled} onClick={() => run("task_isolated_approve", o.decision)}>{o.label}</Button>
+        ))}
+      </> : <small>正在跟踪独立话题…</small>}
+    </div>
+  );
   if (active(task)) return (
     <div className="tc-line">
-      <small>{task.status === "waiting_approval" ? "请在原会话中审批。" : "正在跟踪任务进度…"}</small>
-      {task.kind !== "group" && <Button disabled={disabled} onClick={() => run("task_cancel")}>取消任务</Button>}
+      <small>{task.status === "waiting_approval" ? (task.studioProtocol ? "请在创作台审批。" : "请在原会话中审批。") : "正在跟踪任务进度…"}</small>
+      {task.kind !== "group" && <Button disabled={disabled} onClick={() => run(task.studioProtocol ? "studio_cancel" : "task_cancel")}>取消任务</Button>}
     </div>
   );
   if (!finished(task)) return null;
@@ -96,7 +129,8 @@ function TaskActions({ task, disabled, run }: { task: Task; disabled: boolean; r
       )}
       <div className="tc-line">
         <Button variant="icon" aria-label="移除记录" disabled={disabled} onClick={() => setRemoving(true)}><Trash2 /></Button>
-        {direct && <Button disabled={disabled} onClick={() => run("task_rerun")}><RotateCcw />重跑</Button>}
+        {direct && (task.hasUploads ? <small>重发前请在原会话重新核对附件。</small> :
+          <Button disabled={disabled} onClick={() => run("task_rerun")}><RotateCcw />{task.failureStage === "before_submit" ? "重试未提交任务" : "重跑"}</Button>)}
         {direct && task.status === "done" && <Button variant="primary" disabled={disabled || !message.trim()}
           onClick={() => run("task_reply", message.trim())}><Send />发送追问</Button>}
       </div>
@@ -138,6 +172,9 @@ function TaskDetail({ task, tasks, disabled, run, open }: {
           {task.batchId && <span>批次 {task.batchId}</span>}
           {task.accountId && <span>账号 {task.accountId}</span>}
           {task.topicId && <span>话题 {task.topicId}</span>}
+          {task.sendPath === "protocol" && <span>协议发送 · 不自动切换网页</span>}
+          {task.failureStage === "before_submit" && <span>提交前失败</span>}
+          {task.manualResult && <span>人工补录</span>}
           {task.groupId && <span>群聊 {task.groupId}</span>}
         </div>
       </header>
@@ -164,7 +201,7 @@ function TaskDetail({ task, tasks, disabled, run, open }: {
             <span>后续任务的发送结果未知，请先核对。</span>
             <Button disabled={disabled} onClick={() => open(unresolved.id)}>查看待核对任务</Button>
           </div>
-        ) : <TaskActions task={task} disabled={disabled} run={run} />}
+        ) : <TaskActions key={task.status} task={task} disabled={disabled} run={run} />}
       </footer>
     </article>
   );
@@ -230,7 +267,16 @@ export function TaskCenter() {
     setWriting(true);
     setError("");
     try {
-      if (action === "task_reply" || action === "task_rerun") {
+      if (action === "task_isolated_approve") {
+        await workspace(action, { id, approvalId: current.approval?.approvalId, decision: value });
+      } else if (action === "record") {
+        await workspace("task_resolve", { id, status: "done", content: value });
+        open(id);
+      } else if (action === "task_reply" || action === "task_rerun" || action === "resend") {
+        if (action === "resend") {
+          await workspace("task_resolve", { id, status: "failed" });
+          action = "task_rerun";
+        }
         // A lost response may already have created the child in the task store.
         const key = JSON.stringify([id, action, value]);
         if (retry.current?.key !== key)

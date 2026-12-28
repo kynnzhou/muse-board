@@ -349,6 +349,7 @@ async fn execute(
     }
     {
       let _guard = workspace::STAFF.lock().await;
+      let _reservation = workspace::GATE.lock().await;
       let snap = mgr.get_snapshot().await;
       verify(root, &snap, e, field(&j, "target"))?;
       if undo {
@@ -384,6 +385,7 @@ async fn execute(
   }
   if op == "pull" {
     let _guard = workspace::STAFF.lock().await;
+    let _reservation = workspace::GATE.lock().await;
     verify(root, &mgr.get_snapshot().await, e, target)?;
     let local = unpack(e)?;
     if action == "employee_remote_sync" && !local.is_empty() && local != remote {
@@ -424,6 +426,7 @@ async fn execute(
   let j = json!({"target":target,"source":e["accountId"],"revision":e["revision"],"before":packed(&remote),"after":packed(&next),"local":packed(&unpack(e)?),"automatic":automatic,"reason":args["reason"],"started":now_ms()});
   {
     let _guard = workspace::STAFF.lock().await;
+    let _reservation = workspace::GATE.lock().await;
     let current = mgr.get_snapshot().await;
     verify(root, &current, e, target)?;
     if automatic {

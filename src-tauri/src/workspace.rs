@@ -8,6 +8,11 @@ use std::{path::Path, sync::Arc};
 use tauri::AppHandle;
 use uuid::Uuid;
 
+#[path = "task_scheduler.rs"]
+mod scheduler;
+
+pub(crate) use scheduler::GATE;
+
 type Out = Result<Value, String>;
 fn err(e: rusqlite::Error) -> String {
   format!("任务库操作失败: {e}")
@@ -139,11 +144,7 @@ fn find_reply<'a>(snap: &'a ManagerSnapshot, t: &Value) -> Option<&'a GroupChatM
     c.account_uuid == field(t, "accountId")
       && c.provider_id.as_ref().map(|p| p.as_str()).unwrap_or("cue") == field(t, "provider")
   })?;
-  chat
-    .messages
-    .iter()
-    .chain(chat.archived_topics.iter().flat_map(|a| a.messages.iter()))
-    .find(|m| m.id == field(t, "messageId") && m.role != "user")
+  scheduler::owned_reply(chat, t)
 }
 fn reply(root: &Path, m: &GroupChatMessage) -> Value {
   let media:Vec<_>=m.media.iter().map(|a|{
@@ -245,6 +246,8 @@ async fn follow(app: AppHandle, mgr: Arc<SessionManager>, id: String) -> Result<
     }
     let ctx = context(&snap, &uid);
     original_topic(&task, &ctx)?;
+    let _dispatch = scheduler::GATE.lock().await;
+    scheduler::check(&root, &mgr.get_snapshot().await, &uid, "employee", field(&task, "employeeId"))?;
     let old = task.to_string();
     let mut turns = task["turns"].as_array().cloned().unwrap_or_default();
     turns.push(
@@ -288,6 +291,9 @@ async fn follow(app: AppHandle, mgr: Arc<SessionManager>, id: String) -> Result<
 }
 
 pub fn refresh(root: &Path, snap: &ManagerSnapshot, mut t: Value) -> Out {
+  if t["isolated"] == true {
+    return scheduler::recover(root, t);
+  }
   if matches!(field(&t, "status"), "done" | "failed" | "cancelled") || t["messageId"].is_null() {
     return Ok(t);
   }
@@ -333,6 +339,8 @@ pub fn refresh(root: &Path, snap: &ManagerSnapshot, mut t: Value) -> Out {
       match field(&t["result"], "status") {
         "done" => "done",
         "waiting_approval" => "waiting_approval",
+        "error" if t["sendPath"] == "protocol" && !matches!(field(&t, "kind"), "image" | "video")
+          && m.error.as_deref() != Some("已手动停止生成") => "needs_review",
         "error" | "needs_auth" => "failed",
         _ => "running",
       }
@@ -413,9 +421,15 @@ pub async fn dispatch(
   if content.trim().is_empty() || content.chars().count() > 60000 {
     return Err("请填写 1 至 60000 字的任务".into());
   }
+  let _dispatch = scheduler::GATE.lock().await;
   let snap = mgr.get_snapshot().await;
-  crate::employee_remote::available(&root, field(&info, "employeeId"), &uid)?;
+  if let Some(existing) = replay(&root, caller, args)? {
+    return Ok((existing, snap));
+  }
+  scheduler::check(&root, &snap, &uid, field(&info, "kind"), field(&info, "employeeId"))?;
   let ctx = expected.unwrap_or_else(|| context(&snap, &uid));
+  info["sendPath"] = json!("protocol");
+  info["hasUploads"] = json!(files.as_ref().is_some_and(|v| !v.is_empty()));
   info["provider"] = json!("muse");
   info["topicId"] = json!(ctx[0]);
   let (mut t, fresh) = claim(&root, caller, args, info)?;
@@ -440,6 +454,7 @@ pub async fn dispatch(
     Err(e) => {
       // The checked send returns errors only before the assistant message is queued.
       t["status"] = json!("failed");
+      t["failureStage"] = json!("before_submit");
       t["result"] = json!({"error":e});
       save(&root, &t)?;
       return Err(e);
@@ -520,7 +535,7 @@ pub fn original_topic(t: &Value, ctx: &[String; 3]) -> Result<(), String> {
   }
   Ok(())
 }
-fn resolve(root: &Path, mut task: Value, status: &str) -> Out {
+fn resolve(root: &Path, mut task: Value, status: &str, content: Option<&str>) -> Out {
   if task["status"] != "needs_review" || !matches!(status, "done" | "failed") {
     return Err("任务状态已变化，请刷新".into());
   }
@@ -530,9 +545,22 @@ fn resolve(root: &Path, mut task: Value, status: &str) -> Out {
   {
     return Err("请核对并归档成品后再确认完成".into());
   }
+  let previous = task.to_string();
+  if let Some(text) = content.map(str::trim) {
+    if status != "done" || text.is_empty() || text.chars().count() > 60000
+      || !matches!(field(&task, "kind"), "direct" | "employee" | "chat" | "isolated") {
+      return Err("只能为待核对的文字任务补录 1 至 60000 字的结果".into());
+    }
+    task["result"]["content"] = json!(text);
+    task["manualResult"] = json!(true);
+    task["choices"] = Value::Null;
+  }
   task["status"] = json!(status);
   task["reviewedAt"] = json!(now_ms());
-  save(root, &task)?;
+  if db(root)?.execute("UPDATE work SET body=?2 WHERE id=?1 AND body=?3",
+    params![field(&task, "id"), task.to_string(), previous]).map_err(err)? != 1 {
+    return Err("任务状态已变化，请刷新".into());
+  }
   Ok(task)
 }
 pub async fn task_action(
@@ -566,7 +594,10 @@ pub async fn task_action(
     }
     let mut t = refresh(&root, &snap, old)?;
     match action {
-      "task_resolve" => return resolve(&root, t, field(&args, "status")),
+      "task_resolve" => {
+        let _dispatch = scheduler::GATE.lock().await;
+        return resolve(&root, t, field(&args, "status"), args["content"].as_str());
+      }
       "task_remove" if terminal(&t) => {
         // Keep a tombstone so an old request id cannot dispatch a second time.
         save(
@@ -695,6 +726,12 @@ pub async fn run(app: &AppHandle, mgr: &Arc<SessionManager>, action: &str, args:
     .map_err(|e| e.to_string())?;
   }
   match action {
+    "task_isolated" | "task_isolated_approve" => scheduler::action(app, mgr, &root, action, args).await,
+    "task_reservations" => scheduler::reservations(&root),
+    "task_schedule" => {
+      let _dispatch = scheduler::GATE.lock().await;
+      scheduler::configure(&root, &args)
+    }
     "task_get" => refresh(
       &root,
       &mgr.get_snapshot().await,
@@ -784,8 +821,8 @@ mod tests {
     let root = dir.path();
     let args = json!({"requestId":"r"});
     let (t, _) = claim(root, "board", &args, json!({})).unwrap();
-    let mut done = resolve(root, t, "done").unwrap();
-    assert!(resolve(root, done.clone(), "failed").is_err());
+    let mut done = resolve(root, t, "done", None).unwrap();
+    assert!(resolve(root, done.clone(), "failed", None).is_err());
     done["status"] = json!("removed");
     save(root, &done).unwrap();
     assert!(list(root).unwrap().is_empty());

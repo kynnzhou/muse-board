@@ -15,6 +15,8 @@ import { TaskCenter } from "./TaskCenter";
 import { Employees } from "./Employees";
 import { invoke } from "@tauri-apps/api/core";
 import { readDrafts } from "./queue";
+import { quotaLabel, type Policy } from "./taskScheduler";
+import type { ManagerSnapshot, ProxyTestResult } from "../types";
 import { AssignmentReview } from "./AssignmentReview";
 import {
   assignmentCurrent,
@@ -98,15 +100,10 @@ function elapsed(time: number) {
   return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
 }
 function quota({ account: a }: Job) {
-  return (
-    a.quotaText ||
-    (typeof a.quotaPercent === "number"
-      ? "剩余 " + a.quotaPercent + "%"
-      : "暂无额度数据")
-  );
+  return quotaLabel(a);
 }
 function eligible(r: Job) {
-  return r.account.authState === "authenticated" && !busy(r.phase);
+  return r.account.authState === "authenticated" && !busy(r.phase) && !r.hold;
 }
 const idOf = (r: Job) => r.account.uuid;
 const name = (r: Job) => r.account.alias || "Muse";
@@ -250,6 +247,94 @@ export function Board({
   const [notice, notify] = useState(""),
     [revision, tick] = useState(0),
     [refreshing, refresh] = useState(false);
+  const [scheduling, setScheduling] = useState(false);
+  const [checkingProxy, setCheckingProxy] = useState("");
+  const [isolatedDraft, setIsolatedDraft] = useState({ messageId: "", text: "" });
+  const [creatingTopic, setCreatingTopic] = useState(false);
+  const lastTopic = useRef<{ key: string; requestId: string } | null>(null);
+  async function sendIsolated(accountId: string, sourceMessageId: string) {
+    if (creatingTopic || sourceMessageId !== isolatedDraft.messageId || !isolatedDraft.text.trim()) return;
+    const prompt = isolatedDraft.text.trim();
+    const key = JSON.stringify([accountId, sourceMessageId, prompt]);
+    if (lastTopic.current?.key !== key) lastTopic.current = { key, requestId: crypto.randomUUID() };
+    setCreatingTopic(true);
+    try {
+      await invoke("board_workspace", { action: "task_isolated", args: {
+        accountId, sourceMessageId, prompt, requestId: lastTopic.current.requestId,
+      }});
+      setIsolatedDraft({ messageId: "", text: "" });
+      lastTopic.current = null;
+      setPage("任务记录");
+      showDrawer(false);
+      notify("独立话题已登记，请在任务中心查看回复和审批");
+    } catch (e) { notify(String(e)); }
+    finally { setCreatingTopic(false); }
+  }
+  const waitingVisit = useRef(new Set<string>());
+  async function schedule(setting = "", value?: string | number | boolean, accountId?: string) {
+    setScheduling(true);
+    try {
+      await queue.configure(async policy => {
+        if (!demo) return invoke<Policy>("board_workspace", { action: "task_schedule", args: { setting, value, accountId } });
+        if (setting === "limit") policy.limit = Number(value);
+        if (setting === "paused") policy.paused = Boolean(value);
+        return policy;
+      });
+      if (setting === "mode" && accountId) {
+        waitingVisit.current.delete(accountId);
+        if (value === "now") await visit(accountId, true);
+        if (value === "afterCurrent") {
+          waitingVisit.current.add(accountId);
+          tick(v => v + 1);
+        }
+      }
+    } catch (e) { notify(String(e)); }
+    finally { setScheduling(false); }
+  }
+  useEffect(() => { if (!demo) void schedule(); }, [queue]);
+  useEffect(() => {
+    if (demo || (!open && !queue.count)) return;
+    let stopped = false;
+    let timer: number;
+    async function sync() {
+      try {
+        const next = await invoke<typeof queue.reservations>("board_workspace", { action: "task_reservations", args: {} });
+        if (!stopped) queue.updateReservations(next);
+      } catch { if (!stopped) notify("无法核对独立任务占用，请刷新后重试"); }
+      if (!stopped) timer = window.setTimeout(sync, 5000);
+    }
+    void sync();
+    return () => { stopped = true; window.clearTimeout(timer); };
+  }, [queue, demo, open, creatingTopic, queue.count]);
+  useEffect(() => {
+    if (!open || scheduling) return;
+    for (const row of queue.rows()) {
+      const id = idOf(row);
+      if (!waitingVisit.current.has(id) || row.phase === "sending" || row.topics?.length || queue.reservations.accounts.includes(id)) continue;
+      waitingVisit.current.delete(id);
+      if (queue.policy.modes[id] === "afterCurrent") {
+        void visit(id, true).catch(e => notify(String(e)));
+        break;
+      }
+    }
+  }, [queue, revision, scheduling, visit, open]);
+  async function checkProxy({ account: a }: Job) {
+    setCheckingProxy(a.uuid);
+    const expected = !!(a.proxyPoolId || a.proxyUrl || a.proxyViaRelay);
+    try {
+      const result = await invoke<ProxyTestResult>("test_account_proxy", {
+        providerId: "muse", accountUuid: a.uuid, proxyUrl: a.proxyUrl ?? "", proxyPoolId: a.proxyPoolId,
+        proxyPoolNodeId: a.proxyPoolNodeId, proxyViaRelay: a.proxyViaRelay, proxyRelayUrl: a.proxyRelayUrl,
+        proxySkipSystemProxy: a.proxySkipSystemProxy,
+      });
+      const ok = result.ok && (!expected || result.usedProxy);
+      notify(ok ? ["出口可用", result.exitIp, result.exitLocation].filter(Boolean).join(" · ") : "出口检查失败，已停止派发");
+      await schedule("proxy", ok, a.uuid);
+    } catch {
+      notify("出口检查失败，请检查代理设置");
+      await schedule("proxy", false, a.uuid);
+    } finally { setCheckingProxy(""); }
+  }
   // An explicit session shortcut selects its destination once, preserving later edits.
   useEffect(() => {
     if (!open || !entry) return;
@@ -351,7 +436,8 @@ export function Board({
   );
   const current = visible.find((r) => idOf(r) === selected) ?? visible[0];
   const ready = visible.filter((r) => eligible(r) && drafts[idOf(r)]?.trim());
-  const running = rows.filter((r) => executing(r.phase)).length;
+  const running = rows.reduce((n, r) => n + Math.max(Number(executing(r.phase)),
+    r.topics?.filter(t => t.message.status !== "waiting_approval").length ?? 0), queue.reservations.running);
   const approvals = rows.filter((r) => r.phase === "review");
   const outgoing = Object.fromEntries(review.map(id => [id, assignmentText(drafts[id] ?? "", plans[id] ?? [])]));
   const prepared = review.every(id => plans[id] && outgoing[id].length <= 60000);
@@ -511,7 +597,7 @@ export function Board({
             )}
           </span>
           <span className="mb-task">
-            {accounts
+            {r.hold || (accounts
               ? a.authState === "authenticated"
                 ? "已登录 · " + quota(r)
                 : "需要登录 Muse"
@@ -520,7 +606,7 @@ export function Board({
                 r.error ||
                 (phase === "disconnected"
                   ? "登录后即可分配任务"
-                  : "等待分配任务")}
+                  : "等待分配任务"))}
           </span>
         </span>
         <ChevronRight className="mb-next" />
@@ -561,6 +647,48 @@ export function Board({
               />
             </div>
           )}
+          {a.quotaDetail?.planSubtext && <small>{a.quotaDetail.planSubtext}</small>}
+          {!!a.videoQuotaCooldownUntilMs && a.videoQuotaCooldownUntilMs > Date.now() &&
+            <small>视频冷却至 {new Date(a.videoQuotaCooldownUntilMs).toLocaleString()}</small>}
+          {r.hold && <strong role="status">{r.hold}</strong>}
+          {!demo && phase === "review" && m && queue.policy.perAccount === 2 && !r.hold && (
+            <section className="tc-schedule">
+              <div className="mb-caption">独立话题</div>
+              {m.pendingApproval?.provider === "muse" && m.pendingApproval.approvalId ? <>
+                <small>原审批保持不变。新话题仅发送下方文字，回复与审批在任务中心查看。</small>
+                <textarea aria-label="独立话题任务" rows={3} maxLength={60000} value={m.id === isolatedDraft.messageId ? isolatedDraft.text : ""} disabled={creatingTopic}
+                  onChange={e => setIsolatedDraft({ messageId: m.id, text: e.target.value })} />
+                <Button disabled={creatingTopic || queue.stopped || !!queue.warning || m.id !== isolatedDraft.messageId || !isolatedDraft.text.trim()}
+                  onClick={() => sendIsolated(id, m.id)}>派发独立话题</Button>
+              </> : <small>无法核对原审批，请先完成当前任务。</small>}
+            </section>
+          )}
+          {r.topics?.filter(t => t.archived).map(t => <Button key={t.message.id} disabled={!!demo}
+            onClick={async () => {
+              try {
+                const next = await invoke<ManagerSnapshot>("switch_direct_chat_topic", { providerId: "muse", uuid: id, topicId: t.topicId });
+                queue.update(next);
+                await visit(id, false);
+              } catch (e) { notify(String(e)); }
+            }}>{t.message.status === "waiting_approval" ? "切回待审批话题" : "切回进行中话题"} · {t.topicId.slice(-8)}</Button>)}
+          {accounts && !demo && <section className="tc-schedule">
+            <div className="mb-caption">工作台派发 · 协议发送</div>
+            <label>每账号话题上限 <select aria-label="每账号话题上限" disabled={scheduling}
+              value={queue.policy.perAccount} onChange={e => schedule("perAccount", Number(e.target.value))}>
+              <option value={1}>1 · 串行</option><option value={2}>2 · 待审批时另开话题</option>
+            </select></label>
+            <small>网页仅供人工操作。接管会停止新派发，已发送的任务继续执行。</small>
+            {queue.policy.modes[id] ? <Button disabled={scheduling} onClick={() => schedule("mode", "resume", id)}>
+              {queue.policy.modes[id] === "paused" ? "恢复账号派发" : "退出接管并恢复派发"}</Button> : <>
+              <Button disabled={scheduling} onClick={() => schedule("mode", "now", id)}>立即接管</Button>
+              <Button disabled={scheduling} onClick={() => schedule("mode", "afterCurrent", id)}>当前任务结束后接管</Button>
+              <Button disabled={scheduling} onClick={() => schedule("mode", "paused", id)}>暂停账号派发</Button>
+            </>}
+            <small>{a.proxyPoolId ? "代理池" : a.proxyViaRelay ? "中转代理" : a.proxyUrl ? "独立代理" : a.proxySkipSystemProxy ? "直连" : "系统网络"}</small>
+            <Button disabled={scheduling || !!checkingProxy} onClick={() => checkProxy(r)}>
+              {checkingProxy === id ? "检查中…" : "检查出口"}</Button>
+            <Button onClick={() => void invoke<ManagerSnapshot>("trigger_quota_sync").then(s => queue.update(s)).catch(e => notify(String(e)))}>刷新额度</Button>
+          </section>}
           {accounts && (
             <>
               <div className="mb-meta">
@@ -699,7 +827,24 @@ export function Board({
             </div>
           )}
           {phase === "queued" ? (
-            <Button onClick={() => retract(r)}>撤回</Button>
+            <div className="tc-schedule">
+              <div className="tc-line">
+                <small>队列第 {queue.order.indexOf(id) + 1} 位</small>
+                <Button disabled={queue.order[0] === id} onClick={() => queue.prioritize(id)}>优先派发</Button>
+                <Button onClick={() => retract(r)}>撤回</Button>
+              </div>
+              {queue.canRestore(id) && queue.originalText(id) != null && <select aria-label="改派到其他账号草稿" value=""
+                onChange={e => {
+                  const target = find(e.target.value);
+                  if (!target || drafts[idOf(target)] || !queue.reassign(id, idOf(target))) return;
+                  navigate(false);
+                  inspect(target);
+                  notify("已将原文转到目标草稿，请重新核对资料后派发");
+                }}>
+                <option value="" disabled>改派到其他账号草稿…</option>
+                {rows.filter(t => eligible(t) && !drafts[idOf(t)]).map(t => <option key={idOf(t)} value={idOf(t)}>{name(t)}</option>)}
+              </select>}
+            </div>
           ) : (
             <Button
               variant={
@@ -1050,12 +1195,12 @@ export function Board({
         <span>{queue.count} 排队</span>
         <Button
           variant="icon"
-          disabled={!!queue.warning}
+          disabled={!!queue.warning || scheduling}
           aria-label={queue.stopped ? "继续派发" : "暂停派发"}
           title={
             queue.stopped ? "继续派发" : "暂停后续派发，已发送任务继续执行"
           }
-          onClick={() => queue.pause(!queue.stopped)}
+          onClick={() => schedule("paused", !queue.stopped)}
         >
           {queue.stopped ? <Play /> : <Pause />}
         </Button>
@@ -1064,7 +1209,8 @@ export function Board({
           <select
             aria-label="并发上限"
             value={queue.max}
-            onChange={(ev) => queue.setLimit(Number(ev.target.value))}
+            disabled={scheduling}
+            onChange={(ev) => schedule("limit", Number(ev.target.value))}
           >
             {Array.from({ length: 10 }, (_, i) => (
               <option key={i}>{i + 1}</option>
