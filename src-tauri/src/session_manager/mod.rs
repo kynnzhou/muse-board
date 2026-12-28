@@ -1083,6 +1083,80 @@ pub(crate) async fn auto_resolve_protocol_approvals(
   }
 }
 
+// The startup allowance belongs to the native view. Losing a previously
+// mounted panel or seeing a stale idle page must still be recoverable later.
+#[cfg(desktop)]
+#[derive(Default)]
+struct ReviewRecovery {
+  startup_done: bool,
+  reload_after: u64,
+  attempts: u8,
+  requested_document: Option<u64>,
+  connected_since: Option<u64>,
+  last_sample: u64,
+}
+
+#[cfg(desktop)]
+impl ReviewRecovery {
+  fn request(&mut self, status: &str, background: bool, now: u64) -> Option<bool> {
+    let startup = match status {
+      "stalled" if !self.startup_done => true,
+      "disconnected" | "panelStalled" | "idleStalled" if background => false,
+      "waiting" | "submitted" | "manual" | "choices" | "unmatched" | "idleCheck" => {
+        self.startup_done = true;
+        return None;
+      }
+      _ => return None,
+    };
+    (now >= self.reload_after).then_some(startup)
+  }
+
+  // Even a true callback only means reload() was called. It can be cancelled,
+  // or the callback itself can disappear during a successful navigation.
+  fn attempted(&mut self, now: u64, document: u64, refused: bool) {
+    if refused {
+      self.reload_after = now + 12_000;
+      return;
+    }
+    self.requested_document = Some(document);
+    self.connected_since = None;
+    self.attempts = self.attempts.saturating_add(1).min(3);
+    self.reload_after = now + match self.attempts {
+      1 => 30_000,
+      2 => 120_000,
+      _ => 600_000,
+    };
+  }
+
+  fn observe(&mut self, now: u64, document: u64, connected: bool) {
+    // A policy reinjection changes the revision but not performance.timeOrigin.
+    if self.requested_document.is_some_and(|old| old != document) {
+      self.requested_document = None;
+      self.startup_done = true;
+    }
+    if now.saturating_sub(self.last_sample) > 15_000 {
+      self.connected_since = None;
+    }
+    self.last_sample = now;
+    if !connected {
+      self.connected_since = None;
+    } else if self.attempts > 0 && now.saturating_sub(*self.connected_since.get_or_insert(now)) >= 60_000 {
+      // A fleeting connected label followed by idle must not reset backoff.
+      self.attempts = 0;
+      self.requested_document = None;
+      self.reload_after = 0;
+      self.connected_since = None;
+    }
+  }
+
+  fn phase(&self, now: u64) -> &'static str {
+    if self.attempts == 0 { return ""; }
+    if self.attempts >= 3 && now < self.reload_after { return "cooldown"; }
+    if self.requested_document.is_some() && now < self.reload_after { return "verifyingReload"; }
+    "checkingConnection"
+  }
+}
+
 // One notification per continuous period of pending web approvals. Ignore
 // brief redraws, missing callbacks and transient mismatches during mounting.
 #[cfg(desktop)]
@@ -1096,7 +1170,7 @@ struct ReviewNotice {
 #[cfg(desktop)]
 impl ReviewNotice {
   fn observe(&mut self, status: &str) -> bool {
-    let settled = matches!(status, "waiting" | "submitted");
+    let settled = matches!(status, "waiting" | "submitted" | "idleCheck" | "idleStalled");
     if settled && self.clear { self.sent = false; }
     self.clear = settled;
     let pending = matches!(status, "manual" | "choices") || (self.unmatched && status == "unmatched");
@@ -3316,7 +3390,7 @@ impl SessionManager {
     tauri::async_runtime::spawn(async move {
       let mut retry_after = HashMap::new();
       #[derive(Default)]
-      struct Probe { missed: bool, reload_after: u64, startup_done: bool, notice: ReviewNotice }
+      struct Probe { missed: bool, recovery: ReviewRecovery, notice: ReviewNotice }
       // Keep a single startup retry per native view across document reloads.
       // Space reloads out when several profiles get stuck together.
       let next_reload = Arc::new(AtomicU64::new(0));
@@ -3329,8 +3403,9 @@ impl SessionManager {
           for (key, entry) in &locked.warm_pool {
             if entry.paint_ready && Self::has_muse_web_approval(&locked, key) {
               Self::resume_warm_entry_if_needed(&app, entry, locked.store.settings.auto_approve);
-              ready.push((key.clone(), entry.webview_label.clone(), entry.view_instance_id,
-                Self::review_in_background(&locked, key)));
+              let background = Self::review_in_background(&locked, key);
+              let allow_idle_panel = background && manager.review_can_reload(&locked, key, entry.view_instance_id, now, false);
+              ready.push((key.clone(), entry.webview_label.clone(), entry.view_instance_id, background, allow_idle_panel));
             }
           }
           let failed = locked.prewarm_failed.iter()
@@ -3345,8 +3420,8 @@ impl SessionManager {
           (Self::next_cold_review(&locked), ready)
         };
         // Run independent checks so a stalled WebView cannot delay another account.
-        probes.retain(|id, _| ready.iter().any(|(_, _, view, _)| view == id));
-        for (key, label, view, background) in ready {
+        probes.retain(|id, _| ready.iter().any(|(_, _, view, ..)| view == id));
+        for (key, label, view, background, allow_idle_panel) in ready {
           let Some(wv) = app.get_webview(&label) else { continue };
           // A WebView callback can take longer than one loop iteration.
           let Ok(mut probe) = probes.entry(view).or_default().clone().try_lock_owned() else { continue };
@@ -3355,19 +3430,27 @@ impl SessionManager {
           let next_reload = Arc::clone(&next_reload);
           tauri::async_runtime::spawn(async move {
             let missed = probe.missed;
-            let allow_startup = !probe.startup_done;
+            let allow_startup = !probe.recovery.startup_done;
+            let now = now_ms();
+            let cooling = now < probe.recovery.reload_after;
+            let phase = probe.recovery.phase(now);
             let js = format!(r#"(() => {{
               const s = window.__museBoardReview;
-              if (!s?.pulse?.({background}, {missed}, {allow_startup})) return JSON.stringify(false);
-              return JSON.stringify([s.status, s.revision]);
+              if (!s?.pulse?.({background}, {missed}, {allow_startup}, {cooling}, '{phase}', {allow_idle_panel})) return JSON.stringify(false);
+              return JSON.stringify([s.status, s.revision, s.documentStart, s.connected === true]);
             }})()"#);
             let response = Self::eval_json_callback(&wv, &js).await;
             probe.missed = response.is_none();
+            if response.as_ref().is_none_or(|r| !r.is_array()) {
+              probe.recovery.connected_since = None;
+            }
             if response == Some(serde_json::Value::Bool(false)) {
               let _ = mgr.sync_muse_web_approval(&handle, &key.uuid).await;
               return;
             }
             let Some(report) = response else { return };
+            let Some(document) = report[2].as_u64() else { return };
+            probe.recovery.observe(now_ms(), document, report[3].as_bool() == Some(true));
             if probe.notice.observe(report[0].as_str().unwrap_or_default()) {
               let alias = {
                 let locked = mgr.inner.lock().await;
@@ -3382,19 +3465,13 @@ impl SessionManager {
                   Some("muse".to_string()), Some(key.uuid.clone()), None).await;
               }
             }
-            let startup = match report[0].as_str() {
-              Some("stalled") if allow_startup => true,
-              Some("disconnected") if background => false,
-              Some("waiting" | "submitted" | "manual" | "choices" | "unmatched") => {
-                probe.startup_done = true;
-                return;
-              }
-              _ => return,
+            let Some(startup) = probe.recovery.request(report[0].as_str().unwrap_or_default(), background, now_ms()) else {
+              return;
             };
             let Some(revision) = report[1].as_u64() else { return };
             let locked = mgr.inner.lock().await;
             let now = now_ms();
-            if now < probe.reload_after || !mgr.review_can_reload(&locked, &key, view, now, startup) { return; }
+            if !mgr.review_can_reload(&locked, &key, view, now, startup) { return; }
             if Self::review_in_background(&locked, &key) != background { return; }
             let foreground = !background;
             // All reservations happen under the manager lock. A protected page
@@ -3403,13 +3480,8 @@ impl SessionManager {
             next_reload.store(now + 3500, Ordering::Relaxed);
             let js = format!("JSON.stringify(window.__museBoardReview?.recover?.({revision}, {}, {startup}, {foreground}) === true)", now + 2000);
             drop(locked);
-            if Self::eval_json_callback(&wv, &js).await != Some(serde_json::Value::Bool(false)) {
-              // Navigation may destroy the callback before it responds.
-              probe.startup_done = true;
-              probe.reload_after = now + 600_000;
-            } else {
-              probe.reload_after = now + 12_000;
-            }
+            let refused = Self::eval_json_callback(&wv, &js).await == Some(serde_json::Value::Bool(false));
+            probe.recovery.attempted(now, document, refused);
           });
         }
         if let Some(account) = cold {
@@ -3439,7 +3511,7 @@ impl SessionManager {
     let Some(wv) = app.get_webview(&label) else { return ("absent".into(), 0) };
     let js = r#"(() => {
       const s = window.__museBoardReview;
-      const status = s?.status === 'manual' && s.paymentMention === true ? 'manualPayment' : s?.status;
+      const status = s?.status === 'manual' && s.paymentMention === true ? 'manualPayment' : s?.displayStatus ?? s?.status;
       return JSON.stringify([String(status || 'missing').slice(0, 20), Number(s?.clicks || 0)]);
     })()"#;
     let Some(result) = Self::eval_json_callback(&wv, js).await else {
@@ -3449,6 +3521,7 @@ impl SessionManager {
       Some(s @ ("starting" | "off" | "paused" | "waiting" | "expanding" | "unmatched" |
         "opening" | "waking" | "disconnected" | "notReady" | "browsing" |
         "loadingPanel" | "stalled" | "refreshing" | "refreshFailed" |
+        "idleCheck" | "idleStalled" | "panelStalled" | "cooldown" | "verifyingReload" | "checkingConnection" |
         "holdForeground" | "holdRecent" | "holdDialog" | "holdTask" | "holdUpload" |
         "holdDraft" | "holdRequest" | "holdProgress" |
         "choices" | "manual" | "manualPayment" | "submitted" | "missing" | "error")) => s,

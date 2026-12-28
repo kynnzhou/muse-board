@@ -10,6 +10,15 @@
   const ids = previous?.ids || new Set();
   const expanded = previous?.expanded || new WeakSet();
   const state = window.__museBoardReview = {
+    // Keep the document marker when a policy change reinstalls this watcher.
+    documentStart: previous?.documentStart ?? Math.trunc(performance.timeOrigin || Date.now()),
+    get displayStatus() {
+      if (!state.phase || !inBackground) return state.status;
+      if (state.status === 'waiting' && state.connected) return 'checkingConnection';
+      if (state.status === 'disconnected' && !cooling) return state.status;
+      if (['waiting', 'cooldown', 'disconnected', 'refreshFailed'].includes(state.status)) return state.phase;
+      return state.status;
+    },
     revision, handled, handledCards, ids, expanded, status: 'off', clicks: previous?.clicks || 0,
     stop() {
       clearTimeout(timer);
@@ -215,19 +224,27 @@
     return result;
   }
   // Inspect the status above the switcher, never the activity feed or chat.
-  function disconnected(group) {
-    if (!group) return false;
+  function avatarStatus(group) {
+    if (!group) return '';
     for (let row = group.box, d = 0; row && d < 4; row = row.parentElement, d++) {
       if (row.matches('body,main,#root,#app,[role="main"],'+side)) break;
       const header = row.previousElementSibling;
       if (!header || !visible(header) || header.closest(invalidTab) ||
           header.querySelector('main,article,form,textarea,[role="log"],[role="feed"],'+boundary)) continue;
       if (header.textContent.length > 160) break;
-      const lines = header.innerText.split('\n').map(compact).filter(Boolean);
-      return /^(?:已断开(?:连接)?|连接已断开|连接失败|已离线|离线|已休眠|休眠中)$/.test(lines.at(-1));
+      const line = header.innerText.trim().split('\n').at(-1);
+      // Compact layouts can put the name and the status on one line.
+      const leaf = [...header.querySelectorAll('span,div,[role="status"]')].reverse()
+        .find(el => !el.childElementCount && compact(el.innerText) && visible(el));
+      const text = (leaf && compact(line).endsWith(compact(leaf.innerText)) ? leaf.innerText : line).trim();
+      // Accept a separate status after the name, never an arbitrary suffix.
+      const status = text.match(/(?:^|\s)(空闲中|Idle|已连接|Connected|已断开(?:连接)?|连接已断开|连接失败|已离线|离线|已休眠|休眠中|努力工作中|工作中|思考中|生成中|处理中|执行中|发送中|上传中|正在\S+|Working|Thinking|Generating)$/i);
+      return compact(status?.[1] || text);
     }
-    return false;
+    return '';
   }
+  const disconnected = status => /^(?:已断开(?:连接)?|连接已断开|连接失败|已离线|离线|已休眠|休眠中)$/.test(status);
+  const idle = status => /^(?:空闲中|Idle)$/i.test(status);
   const paused = () => navigator.onLine === false ||
     /\/(login|auth|signin|sign-in|oauth|verify|sso|checkpoint|2fa)\b/i.test(location.pathname) ||
     [...document.querySelectorAll('input[type="password"]')].some(visible);
@@ -237,7 +254,40 @@
   let lastOpen = 0, openAttempts = 0;
   let loadingSince = 0, firstPanelReady = false, startupRetry = true, nudged = false, inBackground = false;
   const panelTimeout = 20000;
-  let triedReopen = false;
+  let triedReopen = false, idleReopened = false, cooling = false;
+  let idleSince = 0, idleCheck = 0, idleSnapshot;
+  const idleTimeout = 60000, idleGrace = 30000;
+  function resetIdle() {
+    idleSince = idleCheck = 0;
+    idleSnapshot = undefined;
+    idleReopened = false;
+  }
+  // This comparison stays in the page. Never persist or transmit panel text.
+  function panelSnapshot(group) {
+    const root = panelRoot(group);
+    if (!root) return null;
+    // Relative ages in completed receipts change even on a frozen connection.
+    const text = root.innerText.replace(/((?:已允许|已批准|已拒绝|已接受|已过期|已撤销)\s*[·•]\s*)(?:刚刚|\d+\s*(?:秒|分钟|小时|天)前)/g, '$1');
+    return tabName(group.active) + '\n' + text;
+  }
+  function checkIdle(group, now) {
+    const snapshot = panelSnapshot(group);
+    if (snapshot === null || idleSnapshot !== snapshot || !idleSince) {
+      const justReopened = idleReopened && !idleSince;
+      resetIdle();
+      idleReopened = justReopened;
+      idleSince = now;
+      idleSnapshot = snapshot;
+      return;
+    }
+    if (now - idleSince < idleTimeout) return;
+    if (!idleCheck) {
+      idleCheck = now;
+      if (now - lastWake >= 10000) wake();
+    }
+    state.status = refreshBlock(group, false) || (now - idleCheck < idleGrace ? 'idleCheck' :
+      cooling ? 'cooldown' : 'idleStalled');
+  }
   const panelScope = side + ',[data-hatch-status-panel-card]';
   function panelRoot(group) {
     if (!group) return null;
@@ -274,6 +324,7 @@
   function interaction(e) {
     if (!e.isTrusted) return;
     lastInteraction = Date.now();
+    resetIdle();
     if (e.type !== 'click') return;
     const tab = e.target.closest?.(toggles);
     if (tab && reviewTabs()?.tabs.includes(tab)) {
@@ -308,7 +359,8 @@
         /已允许|已批准|已拒绝|已过期|已撤销/.test(compact(card.innerText))) return false;
     return card.matches(inline + ',[data-approval-id]') || pending(card);
   }
-  function refreshBlock(group, foreground) {
+  function refreshBlock(group, foreground, panelOnly = false) {
+    if (/^(正在|努力|工作中|思考中|生成中|处理中|执行中|发送中|上传中|Working|Thinking|Generating)/i.test(avatarStatus(group))) return 'holdTask';
     if (foreground && (lastInteraction || lastAction)) return 'holdForeground';
     if (Date.now() - Math.max(lastInteraction, lastAction) < 60000) return 'holdRecent';
     if (modal()) return 'holdDialog';
@@ -318,6 +370,8 @@
     for (const el of document.querySelectorAll(controls)) {
       if (!visible(el)) continue;
       const name = tabName(el);
+      if (/^(允许|允许一次|接受|拒绝|使用浏览器|不使用|同意)$/.test(name) && !el.closest(past) &&
+          !el.matches(':disabled,[aria-disabled="true"]')) return 'holdRequest';
       if (/^(取消上传|移除附件|删除附件|移除文件|Cancelupload|Removeattachment)$/i.test(name)) return 'holdUpload';
       if (/^(停止|停止生成|停止回复|停止录音|结束通话|停止回答|Stop|Stopgenerating)$/i.test(name)) return 'holdTask';
     }
@@ -325,6 +379,7 @@
       if (el.tagName === 'INPUT' && !['text','email','url','tel','number'].includes(el.type)) continue;
       if (el.matches('[readonly],[aria-readonly="true"]') || el.closest('[role="search"],'+past)) continue;
       if (!visible(el) && !el.closest(editorArea) && !el.matches('textarea,[contenteditable]')) continue;
+      if (panelOnly && !panelRoot(group)?.contains(el)) continue;
       if (compact(el.value ?? el.textContent) || el.querySelector('img,video,audio')) return 'holdDraft';
     }
     if ([...document.querySelectorAll(boundary)].some(pendingRequest)) return 'holdRequest';
@@ -332,6 +387,8 @@
       if (!visible(el)) continue;
       if (el.closest(editorArea + ',' + editor) || /上传|upload/i.test(el.getAttribute('aria-label') || '')) return 'holdUpload';
       if (el.matches('progress[value],[aria-valuenow]') && !el.closest('audio,video,' + passive)) return 'holdProgress';
+      if (el.closest('[aria-label="正在加载旁聊"],[aria-label="正在加载状态详情"]') &&
+          !el.closest(boundary + ',article,[role="log"],[data-testid*="message" i]')) continue;
       if (inReviewPanel(el, group) || el.closest(passive + ',' + past + ',audio,video')) continue;
       if (el.closest('[data-testid*="message" i],[role="log"],article') &&
           el.parentElement?.querySelector('img,video,audio') && !el.closest(boundary)) continue;
@@ -343,13 +400,23 @@
   state.recover = (expected, deadline, startup = false, foreground = false) => {
     if (state !== window.__museBoardReview || revision !== expected || !(Date.now() <= deadline) || paused()) return false;
     const group = reviewTabs();
+    if (!group || cooling || manualTab || refreshBlock(group, foreground)) return false;
+    const status = avatarStatus(group);
+    const open = group.active === group.button;
+    const stalled = loadingSince && Date.now() - loadingSince >= panelTimeout && open &&
+      !panelMounted(group, true) && !disconnected(status);
     if (startup) {
-      if (!startupRetry || firstPanelReady || !loadingSince || Date.now() - loadingSince < panelTimeout ||
-          !group || group.active !== group.button || panelMounted(group, true) || disconnected(group) ||
-          refreshBlock(group, foreground)) return false;
+      if (!startupRetry || firstPanelReady || !stalled) return false;
       startupRetry = false;
-    } else if (foreground || !disconnectedSince || Date.now() - disconnectedSince < 30000 ||
-               !disconnected(group) || refreshBlock(group, false)) return false;
+    } else {
+      if (foreground || !inBackground) return false;
+      const lost = disconnectedSince && Date.now() - disconnectedSince >= 30000 && disconnected(status);
+      const missing = state.status === 'panelStalled' && stalled;
+      const stale = state.status === 'idleStalled' && idleCheck && Date.now() - idleCheck >= idleGrace &&
+        idle(status) && (open ? panelMounted(group, true) : group.active === group.tabs[0] && openAttempts >= 3) &&
+        idleSnapshot === panelSnapshot(group);
+      if (!lost && !missing && !stale) return false;
+    }
     state.status = 'refreshing';
     location.reload();
     return true;
@@ -360,14 +427,18 @@
     lastScan = Date.now();
     timer = undefined;
     if (state !== window.__museBoardReview) return;
+    state.connected = false;
     state.status = 'paused';
     if (paused()) {
       resetLoading();
+      resetIdle();
       disconnectedSince = 0;
       return;
     }
     const group = reviewTabs();
-    if (disconnected(group)) {
+    const status = avatarStatus(group);
+    if (disconnected(status)) {
+      resetIdle();
       resetLoading();
       disconnectedSince ||= lastScan;
       state.status = lastScan - disconnectedSince < 30000 ? 'waking' : 'disconnected';
@@ -379,8 +450,16 @@
       [...document.querySelectorAll('button[aria-pressed="true"],button[aria-expanded="true"],[role="button"][aria-pressed="true"],[role="button"][aria-expanded="true"]')]
         .some(el => tabName(el) === '批准' && visible(el) && !el.closest(invalidTab));
     const mounted = panelMounted(group, panelOpen);
-    if (mounted) firstPanelReady = true;
-    if (!group || !panelOpen || firstPanelReady) resetLoading();
+    state.connected = Boolean(mounted && panelOpen && /^(已连接|Connected)$/i.test(status));
+    if (mounted) {
+      firstPanelReady = true;
+      triedReopen = false;
+    }
+    if (!group || !panelOpen || mounted) resetLoading();
+    const watchIdle = inBackground && group && idle(status) && !manualTab &&
+      (mounted && panelOpen || group.active === group.tabs[0]);
+    // Preserve the grace period across our own brief Activity → Approval trip.
+    if (!watchIdle && !(idleReopened && inBackground && group && idle(status) && !manualTab)) resetIdle();
     if (panelOpen) openAttempts = 0;
     state.status = 'waiting';
     state.paymentMention = false;
@@ -415,6 +494,7 @@
       }
       handled.set(button, id);
       state.status = 'submitted';
+      resetIdle();
       lastAction = lastScan;
       button.click();
       state.clicks++;
@@ -425,6 +505,7 @@
     if (state.status === 'manual' || state.status === 'choices') return;
     // Opening a summary only reveals the card. A fresh scan must validate the
     // full title, request details and both actions before approving anything.
+    if (disclosure || state.status !== 'waiting') resetIdle();
     if (disclosure) {
       expanded.add(disclosure);
       state.status = 'expanding';
@@ -437,6 +518,11 @@
         return;
       }
       const target = group?.button || entry;
+      // A frozen Activity tab can ignore clicks even though its controls look enabled.
+      if (watchIdle && state.status === 'waiting' && openAttempts >= 3) {
+        checkIdle(group, lastScan);
+        if (state.status !== 'waiting') return;
+      }
       if (target.closest(':disabled,[disabled],[aria-disabled="true"],[aria-busy="true"]') ||
           getComputedStyle(target).pointerEvents === 'none') {
         state.status = 'notReady';
@@ -449,7 +535,7 @@
       target.click();
       schedule();
     } else if (state.status === 'waiting' && !mounted) {
-      if (!group || !panelOpen || firstPanelReady) {
+      if (!group || !panelOpen) {
         state.status = 'notReady';
         return;
       }
@@ -462,8 +548,12 @@
         wake();
       }
       if (elapsed < panelTimeout) state.status = 'loadingPanel';
-      else if (!startupRetry) state.status = 'refreshFailed';
-      else state.status = refreshBlock(group, !inBackground) || 'stalled';
+      else if (!firstPanelReady && startupRetry) state.status = refreshBlock(group, !inBackground) || 'stalled';
+      else if (!firstPanelReady && elapsed < idleTimeout + idleGrace) state.status = 'refreshFailed';
+      else if (!inBackground) state.status = 'holdForeground';
+      else state.status = refreshBlock(group, false) || (cooling ? 'cooldown' : 'panelStalled');
+    } else if (state.status === 'waiting' && watchIdle) {
+      checkIdle(group, lastScan);
     }
   }
   function schedule() {
@@ -473,26 +563,29 @@
   }
   // Remount only the switcher in a parked view. The normal scan rechecks the
   // new DOM and restores the shield. No page reload and no focus transfer.
-  function retryPanel(now) {
-    if (!inBackground || triedReopen || !startupRetry || firstPanelReady || !loadingSince ||
-        now - loadingSince < 10000 || manualTab || paused() || modal() ||
+  function retryPanel(now, idlePanel = false) {
+    if (!inBackground || triedReopen || (idlePanel && idleReopened) || manualTab || paused() || modal() ||
+        (!idlePanel && (!loadingSince || now - loadingSince < 10000)) ||
         now - Math.max(lastInteraction, lastAction) < 60000) return;
     const group = reviewTabs();
-    if (!group || group.active !== group.button || panelMounted(group, true) || disconnected(group) ||
-        [...document.querySelectorAll(boundary)].some(pendingRequest)) return;
-    const reason = refreshBlock(group, false);
-    if (reason && !['holdDraft','holdProgress'].includes(reason)) return;
+    if (!group || group.active !== group.button || panelMounted(group, true) !== idlePanel ||
+        disconnected(avatarStatus(group)) || refreshBlock(group, false, true)) return;
+    if (idlePanel && (!idle(avatarStatus(group)) || idleSnapshot !== panelSnapshot(group))) return;
     const activity = group.tabs[0];
     if ([activity, group.button].some(t => t.closest(':disabled,[disabled],[aria-disabled="true"],[aria-busy="true"]') ||
         getComputedStyle(t).pointerEvents === 'none')) return;
     triedReopen = true;
+    idleReopened = true;
     lastOpen = 0;
     activity.click();
-    if (selected(activity) === 'true' || !activity.isConnected) state.status = 'opening';
+    if (!idlePanel && (selected(activity) === 'true' || !activity.isConnected)) state.status = 'opening';
     schedule();
   }
   // The desktop host can drive a scan even if a hidden page throttles timers.
-  state.pulse = (background = false, missed = false, allowStartupRetry = true) => {
+  state.pulse = (background = false, missed = false, allowStartupRetry = true, cooldown = false, phase = '', allowIdlePanel = true) => {
+    state.phase = phase;
+    const changed = background !== inBackground || cooling !== cooldown;
+    cooling = cooldown;
     inBackground = background;
     startupRetry = startupRetry && allowStartupRetry;
     const now = Date.now();
@@ -503,8 +596,12 @@
     try {
       if (!paused() && now - lastWake >= 10000 && (resumed || wakeRequested ||
           (background && now - lastWake >= 60000 && now - lastInteraction >= 10000))) wake();
-      if (release || resumed || now - lastScan >= 1500) scan();
-      if (state.status === 'loadingPanel' || state.status === 'holdProgress') retryPanel(now);
+      if (changed || release || resumed || now - lastScan >= 1500) scan();
+      // Only switch a mounted panel on a fresh native background check, never
+      // from a delayed mutation observer that may still see the previous slot.
+      if (allowIdlePanel && idleCheck && !cooling && ['idleCheck', 'holdDraft'].includes(state.status)) {
+        retryPanel(now, true);
+      } else if (state.status === 'loadingPanel' || state.status === 'holdProgress') retryPanel(now);
     } catch (_) { state.status = 'error'; }
     return true;
   };
