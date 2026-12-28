@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Archive, Copy, Download, Eye, FolderOpen, RotateCcw, ScanSearch, Star, Trash2 } from "lucide-react";
 import { getLanguage, t } from "../i18n";
+import { productionMessage, text } from "./productionLanguage";
 import { Button } from "./Button";
 import { referenceKey } from "./studioQueue";
 import "./assets.css";
@@ -31,7 +32,6 @@ type Asset = {
   versionOf?: string;
 };
 
-const text = (zh: string, en: string) => getLanguage() === "en" ? en : zh;
 const call = <T,>(action: string, args: Record<string, unknown>) =>
   invoke<T>("board_workspace", { action, args });
 
@@ -101,7 +101,7 @@ export function Assets() {
     setPreview(undefined);
     call<Asset[]>(revision ? "asset_rescan" : "asset_list", { trashed: trash, details: true })
       .then((rows) => { if (active) setItems(rows); })
-      .catch(() => { if (active) { setItems([]); setError(t("读取归档列表失败，请刷新重试。")); } })
+      .catch(() => { if (active) { setItems([]); setError("读取归档列表失败，请刷新重试。"); } })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [revision, trash]);
@@ -119,10 +119,10 @@ export function Assets() {
         if (!refs.includes(id)) refs.push(id);
         if (refs.length > 6) throw Error("limit");
         sessionStorage.setItem(referenceKey, JSON.stringify(refs));
-        report(text("已选 " + refs.length + " 张参考图。打开创作台核对草稿后再提交。", refs.length + " references selected. Open Studio to review the draft before submitting."));
+        report(`已选 ${refs.length} 张参考图。打开创作台核对草稿后再提交。`);
       } else if (action === "copy") {
         await navigator.clipboard.writeText(id);
-        report(text("已复制素材 ID，可粘贴到 Studio 批量参考图列。", "Asset ID copied for the Studio reference column."));
+        report("已复制素材 ID，可粘贴到 Studio 批量参考图列。");
       } else if (action === "asset_preview") {
         setPreview(preview?.id === id ? undefined : { id, url: await call<string>(action, { id }) });
       } else if (action === "asset_favorite") {
@@ -133,15 +133,23 @@ export function Assets() {
         if (action === "asset_trash" || action === "asset_restore") {
           setItems((rows) => rows.filter((a) => a.id !== id));
           setPreview(undefined);
-          report(trash ? text("已恢复素材。", "Asset restored.") : text("已移入回收站，可随时恢复。", "Moved to trash. You can restore it at any time."));
-        } else if (action === "asset_export") report(text("已导出独立副本。", "Exported a separate copy."));
+          if (action === "asset_trash") {
+            const refs: string[] = JSON.parse(sessionStorage.getItem(referenceKey) ?? "[]");
+            if (refs.includes(id)) {
+              const remaining = refs.filter(ref => ref !== id);
+              if (remaining.length) sessionStorage.setItem(referenceKey, JSON.stringify(remaining));
+              else sessionStorage.removeItem(referenceKey);
+            }
+          }
+          report(trash ? "已恢复素材。" : "已移入回收站，可随时恢复。");
+        } else if (action === "asset_export") report("已导出独立副本。");
       }
     } catch (reason) {
-      setError(reason instanceof Error && reason.message === "limit" ? text("单次最多 6 张参考图", "Select up to six references.")
-        : reason === "不支持直接打开此文件类型" ? t("不支持直接打开此文件类型")
-        : action === "asset_preview" ? text("无法预览，请打开原件查看。", "Preview unavailable. Open the original instead.")
-        : action === "asset_open" ? t("无法打开原件，请检查文件或从会话重新归档。")
-        : text("操作失败，请检查文件或权限后重试。", "Operation failed. Check the file and permissions, then retry."));
+      setError(reason instanceof Error && reason.message === "limit" ? "单次最多 6 张参考图"
+        : (reason instanceof Error ? reason.message : reason) === "不支持直接打开此文件类型" ? "不支持直接打开此文件类型"
+        : action === "asset_preview" ? "无法预览，请打开原件查看。"
+        : action === "asset_open" ? "无法打开原件，请检查文件或从会话重新归档。"
+        : "操作失败，请检查文件或权限后重试。");
     } finally {
       setBusy(false);
     }
@@ -172,7 +180,7 @@ export function Assets() {
       <div className="mb-asset-filters">
         {(Object.keys(labels) as (keyof typeof labels)[]).map((key) => (
           <Button key={key} variant={key === view ? "primary" : "outline"} aria-pressed={key === view} disabled={disabled}
-            onClick={() => { setView(key); setFilters(empty); report(""); setError(""); setPreview(undefined); }}>
+            onClick={() => { if ((key === "trash") !== trash) refresh(0); setView(key); setFilters(empty); report(""); setError(""); setPreview(undefined); }}>
             {labels[key]}
           </Button>
         ))}
@@ -194,9 +202,9 @@ export function Assets() {
         <input type="date" aria-label={text("归档日期", "Archive date")} value={day} onChange={(e) => setFilters({ ...filters, day: e.target.value })} />
         <Button variant="link" onClick={() => setFilters(empty)}>{text("清空筛选", "Clear filters")}</Button>
       </div>
-      <p role="status">{loading ? t("加载中…") : notice || text(visible.length + " 件素材", visible.length + " assets") + " · " +
+      <p role="status">{loading ? t("加载中…") : productionMessage(notice) || text(visible.length + " 件素材", visible.length === 1 ? "1 asset" : visible.length + " assets") + " · " +
         (trash ? text("回收期间不能作为参考图使用。", "Restore before using as a reference.") : t("原件保存在本机，清理会话缓存后仍可打开。"))}</p>
-      {error && <p role="alert">{error}</p>}
+      {error && <p role="alert">{productionMessage(error)}</p>}
       {!loading && (visible.length ? (
         <ul aria-label={t("附件归档")}>
           {[...groups].map(([key, clips]) => (expanded === key ? clips : clips.slice(0, 1)).map((asset, index) => {
@@ -218,7 +226,7 @@ export function Assets() {
                   )}
                   <span title={sourceLabel(asset)}>{sourceLabel(asset)}</span>
                   {asset.prompt && <span title={asset.prompt}>{asset.prompt}</span>}
-                  <span>{asset.sizeBytes.toLocaleString()} B · {new Date(asset.archivedAtMs).toLocaleString()} · {id.slice(-8)}</span>
+                  <span>{asset.sizeBytes.toLocaleString(getLanguage())} B · {new Date(asset.archivedAtMs).toLocaleString(getLanguage())} · {id.slice(-8)}</span>
                   {missing && <em>{text("原件缺失或校验失败", "Original missing or checksum mismatch")}</em>}
                 </div>
                 <div className="mb-asset-actions">

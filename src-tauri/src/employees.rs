@@ -333,6 +333,13 @@ fn execute(
         .map(|_| required(&args, "snapshotId"))
         .transpose()?;
       let e = load(&db, required(&args, "id")?, sid)?;
+      if sid.is_none()
+        && args
+          .get("revision")
+          .is_some_and(|r| r.as_i64() != Some(e.revision))
+      {
+        return Err("员工档案版本冲突，请刷新后重试".into());
+      }
       let at: String = db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
         r.get(0)
       })?;
@@ -997,6 +1004,9 @@ mod tests {
       "employee_update",
       json!({"id":id,"revision":1,"autoSwap":true,"files":{}}),
     );
+    let stale = handle(root, "employee_export", json!({"id":id,"revision":1})).unwrap_err();
+    assert!(stale.contains("版本冲突"));
+    assert!(handle(root, "employee_export", json!({"id":id,"revision":2})).is_ok());
     let sid = &history(root, id)[0]["snapshotId"];
     let backup = call(root, "employee_export", json!({"id":id,"snapshotId":sid}));
     let copy = call(root, "employee_import", backup);

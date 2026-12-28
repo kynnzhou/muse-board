@@ -1,3 +1,4 @@
+import { boardError, tr } from "./boardMessages";
 import { useEffect, useRef, useState } from "react";
 import { FileText, Download, Check } from "lucide-react";
 import { Button } from "./Button";
@@ -12,6 +13,7 @@ type Batch = {
   saved: number;
   same: number;
 };
+type Summary = { saved: number; same?: number; stopped?: boolean; file?: string; error?: string };
 export function TeamDirectory({
   names,
   row,
@@ -36,8 +38,7 @@ export function TeamDirectory({
   const uuid = row.account.uuid;
   const [selected, select] = useState<string[]>([]);
   const [batch, setBatch] = useState<Batch>();
-  const [message, report] = useState("");
-  const [error, fail] = useState("");
+  const [summary, report] = useState<Summary | "stopping">();
   const mounted = useRef(true);
   const processing = useRef("");
   const approved = useRef(context);
@@ -53,10 +54,9 @@ export function TeamDirectory({
     queue.stopped ||
     !!queue.warning ||
     row.account.authState !== "authenticated";
-  function finish(text: string, problem = "") {
+  function finish(result: Summary) {
     setBatch(undefined);
-    report(text);
-    fail(problem);
+    report(result);
   }
   function send(next: Batch) {
     if (
@@ -65,10 +65,7 @@ export function TeamDirectory({
       queue.warning ||
       !queue.enqueue({ [uuid]: next.current.prompt }, false).length
     ) {
-      finish(
-        "已保存 " + next.saved + " 份",
-        "队列或会话已变化，请重新读取目录。",
-      );
+      finish({ saved: next.saved, error: "队列或会话已变化，请重新读取目录。" });
       return;
     }
     setBatch(next);
@@ -77,8 +74,7 @@ export function TeamDirectory({
     if (!selected.length || batch || loading) return;
     const [first, ...remaining] = selected;
     stopped.current = false;
-    fail("");
-    report("");
+    report(undefined);
     send({
       current: request("read", kind, first),
       remaining,
@@ -110,13 +106,7 @@ export function TeamDirectory({
         select(remaining);
         approved.current = contextNow;
         if (!remaining.length || stopped.current) {
-          finish(
-            "已保存 " +
-              saved +
-              " 份到本机" +
-              (same ? "，" + same + " 份与本机一致" : "") +
-              (remaining.length ? "，已停止后续读取" : ""),
-          );
+          finish({ saved, same, stopped: !!remaining.length });
           return;
         }
         send({
@@ -129,20 +119,14 @@ export function TeamDirectory({
       } catch (e) {
         if (!mounted.current) return;
         if (row.prompt === current.prompt) approved.current = contextNow;
-        finish(
-          "已保存 " + saved + " 份到本机",
-          current.name +
-            " 未保存，后续已停止。" +
-            (e instanceof SyntaxError
-              ? "回复格式有误，请单独预览。"
-              : String(e)),
-        );
+        finish({ saved, file: current.name,
+          error: e instanceof SyntaxError ? "回复格式有误，请单独预览。" : String(e) });
       }
     }
     void consume();
   });
   const all = selected.length === names.length;
-  if (!names.length) return <p>没有找到相关文件。</p>;
+  if (!names.length) return <p>{tr("没有找到相关文件。")}</p>;
   return (
     <>
       <div className="team-pick-bar">
@@ -150,20 +134,20 @@ export function TeamDirectory({
           disabled={!!batch || loading}
           onClick={() => select(all ? [] : names)}
         >
-          {all ? "取消全选" : "全选"}
+          {all ? tr("取消全选") : tr("全选")}
         </Button>
         <small>
-          已选 {selected.length} / {names.length}
+          {tr("已选")} {selected.length} / {names.length}
         </small>
         {batch ? (
           <Button
             disabled={stopped.current}
             onClick={() => {
               stopped.current = true;
-              report("当前一份处理完后停止");
+              report("stopping");
             }}
           >
-            停止后续读取
+            {tr("停止后续读取")}
           </Button>
         ) : (
           <Button
@@ -174,31 +158,37 @@ export function TeamDirectory({
             onClick={start}
           >
             <Download />
-            读取并保存到本机
+            {tr("读取并保存到本机")}
           </Button>
         )}
       </div>
       <p>
-        勾选后按顺序发送只读请求。正文会留在单聊中，同名变更保留旧版本。点文件名可单独预览。
+        {tr("勾选后按顺序发送只读请求。正文会留在单聊中，同名变更保留旧版本。点文件名可单独预览。")}
       </p>
       {batch && (
         <p role="status">
           {row.phase === "review"
-            ? "等待审批"
+            ? tr("等待审批")
             : loading
-              ? "正在保存"
-              : "正在读取"}{" "}
+              ? tr("正在保存")
+              : tr("正在读取")}{" "}
           {batch.total - batch.remaining.length} / {batch.total} ·{" "}
-          {batch.current.name}。请保持此窗口打开。
+          {batch.current.name}{tr("。请保持此窗口打开。")}
         </p>
       )}
-      {message && (
+      {summary && (
         <p className="team-good" role="status">
-          {message}
+          {summary === "stopping" ? tr("当前一份处理完后停止") : <>
+            {tr(summary.error && !summary.file ? "已保存 {0} 份" : "已保存 {0} 份到本机", summary.saved)}
+            {!!summary.same && tr("，{0} 份与本机一致", summary.same)}
+            {summary.stopped && tr("，已停止后续读取")}
+          </>}
         </p>
       )}
-      {error && <p role="alert">{error}</p>}
-      {unavailable && <p role="alert">请检查账号登录和队列暂停状态。</p>}
+      {summary && summary !== "stopping" && summary.error && <p role="alert">
+        {summary.file && summary.file + " " + tr("未保存，后续已停止。")}{boardError(summary.error)}
+      </p>}
+      {unavailable && <p role="alert">{tr("请检查账号登录和队列暂停状态。")}</p>}
       <div className="team-picks">
         {names.map((name) => {
           const doc = findEntry(lib, kind, name);
@@ -206,7 +196,7 @@ export function TeamDirectory({
             <div key={name} className="team-pick">
               <input
                 type="checkbox"
-                aria-label={"选择 " + name}
+                aria-label={tr("选择") + " " + name}
                 disabled={!!batch || loading}
                 checked={selected.includes(name)}
                 onChange={(e) =>
@@ -229,7 +219,7 @@ export function TeamDirectory({
               {doc && (
                 <small>
                   <Check />
-                  本机 v{doc.versions.length}
+                  {tr("本机 v")}{doc.versions.length}
                 </small>
               )}
             </div>

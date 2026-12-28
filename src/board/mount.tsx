@@ -2,6 +2,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import type { ManagerSnapshot } from "../types";
 import { BoardQueue, busy } from "./queue";
+import { pendingUpdateWork } from "./updateWork";
+import { queueKey } from "./studioQueue";
 import { Board, type BoardProps } from "./Board";
 
 let root: Root | undefined;
@@ -17,8 +19,11 @@ const queue = new BoardQueue({
     }),
   read: () => invoke<ManagerSnapshot>("get_manager_state"),
 });
-export function boardHasPendingWork() {
-  return queue.count > 0 || queue.active > 0 || queue.rows().some(row => busy(row.phase));
+export async function boardHasPendingWork() {
+  // Board polling stops when the update dialog replaces the board.
+  const reservations = await invoke<typeof queue.reservations>("board_workspace", { action: "task_reservations", args: {} });
+  return queue.count > 0 || queue.active > 0 || queue.rows().some(row => busy(row.phase) || row.topics?.length) ||
+    pendingUpdateWork(reservations, localStorage.getItem(queueKey));
 }
 export function updateBoard(state: ManagerSnapshot) {
   if (root) queue.update(state);

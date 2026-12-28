@@ -197,6 +197,7 @@ pub fn archive(root: &Path, source_path: &Path, source: &ArchiveSource) -> Resul
   let key = source_key(source)?;
   if let Some(asset) = existing(&tx, &key, &files)? {
     tx.commit().map_err(|e| format!("确认素材归档记录失败: {e}"))?;
+    verify(root, &asset)?;
     return Ok(asset);
   }
 
@@ -256,10 +257,15 @@ fn active_asset(library: &Path, id: &str) -> Result<ArchivedAsset, String> {
     |row| asset_row(row, &library.join("files"))).map_err(|_| "未找到可用的归档记录".into())
 }
 
+// Polling job metadata must not hash the full video on every refresh.
+pub(crate) fn metadata_path(library: &Path, id: &str) -> Result<PathBuf, String> {
+  checked_path(library, &active_asset(library, id)?)
+}
+
 pub fn open_path(library: &Path, id: &str) -> Result<PathBuf, String> {
   let asset = active_asset(library, id)?;
   if !safe_extension(&asset.path).is_some_and(|ext| can_open(&ext)) { return Err("不支持直接打开此文件类型".into()); }
-  checked_path(library, &asset)
+  verify(library, &asset)
 }
 
 fn verify(library: &Path, asset: &ArchivedAsset) -> Result<PathBuf, String> {
@@ -495,6 +501,9 @@ mod tests {
     handle(root, "asset_favorite", json!({"id":a.id,"value":true})).unwrap();
     fs::write(verified_path(&library, &a.id).unwrap(), b"modified").unwrap();
     assert!(verified_path(&library, &a.id).is_err());
+    assert!(open_path(&library, &a.id).is_err());
+    assert!(handle(root, "asset_preview", json!({"id":a.id})).is_err());
+    assert!(archive(&library, &path, &src).is_err());
     let rows = handle(root, "asset_rescan", json!({})).unwrap();
     assert_eq!(rows[0]["missing"], true);
     assert_eq!(rows[0]["favorite"], true);

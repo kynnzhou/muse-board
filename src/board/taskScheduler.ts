@@ -20,10 +20,10 @@ export function quotaBlocked(a: AccountRecord) {
   return plan && (extra || !(q?.extraLabel || q?.extraValue || q?.extraUsedPercent != null));
 }
 
-export function quotaLabel(a: AccountRecord) {
+export function quotaLabel(a: AccountRecord, label = (value: string) => value) {
   const q = a.quotaDetail;
   const main = q?.planValue || a.quotaText || (a.quotaPercent != null ? "剩余 " + a.quotaPercent + "%" : "额度未知");
-  return [main, q?.extraValue && (q.extraLabel || "额外额度") + " " + q.extraValue].filter(Boolean).join(" · ");
+  return [label(main), q?.extraValue && label(q.extraLabel || "额外额度") + " " + label(q.extraValue)].filter(Boolean).join(" · ");
 }
 
 export function holdReason(a: AccountRecord, policy: Policy, occupied: boolean) {

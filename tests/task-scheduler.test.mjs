@@ -20,6 +20,16 @@ const chat = () => ({ providerId: "muse", accountUuid: "a", activeTopicId: "B", 
   messages: [message("b", "done")], archivedTopics: [{ id: "A", threadUrl: "muse://session/A",
     messages: [{ ...message("a", "waiting_approval"), pendingApproval: { approvalId: "only-A" } }] }] });
 
+test("a missing workspace reply preserves reservations and pauses dispatch", async () => {
+  const { q } = harness();
+  q.updateReservations({ accounts: ["b"], running: 1 });
+  assert.throws(() => q.updateReservations(null));
+  assert.deepEqual(q.reservations.accounts, ["b"]);
+  await assert.rejects(q.configure(async () => null));
+  assert.equal(q.stopped, true);
+  assert.equal(q.rows().length, 3);
+});
+
 test("active replies, files and archived approvals keep their topic, even after a switch", () => {
   const { q, state } = harness();
   const c = chat();
@@ -128,6 +138,27 @@ test("independent reservations survive direct snapshot updates and release slots
   q.updateReservations({ accounts: ["a"], running: 0 });
   assert.deepEqual(calls.map(c => c[0]), ["b"]);
   assert.deepEqual(q.enqueue({ a: "blocked" }), []);
+});
+
+test("a missing account cannot release an in-flight dispatch slot", () => {
+  const { q, state, calls } = harness();
+  q.setLimit(1);
+  q.enqueue({ a: "in flight", b: "waiting" });
+  q.update({ ...state, accounts: state.accounts.slice(1) });
+  assert.deepEqual(calls.map(c => c[0]), ["a"]);
+  assert.deepEqual(q.order, ["b"]);
+});
+
+test("a removed account's queued draft stays with its original owner", () => {
+  const { q, state, calls, restored } = harness();
+  q.pause(true);
+  q.enqueue({ a: "one + private" }, true, { a: "one" });
+  q.enqueue({ b: "team" }, false);
+  q.update({ ...state, accounts: state.accounts.slice(2) });
+  q.update(state);
+  q.pause(false);
+  assert.deepEqual(restored, [["a", "one + private", "one"]]);
+  assert.deepEqual(calls, []);
 });
 
 test("restart restores only unsent original drafts and never starts work", () => {

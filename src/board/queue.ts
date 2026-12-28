@@ -95,6 +95,8 @@ export class BoardQueue {
   policy = defaultPolicy();
   reservations = { accounts: [] as string[], running: 0 };
   updateReservations(next: typeof this.reservations) {
+    if (!Array.isArray(next?.accounts) || !Number.isInteger(next.running) || next.running < 0)
+      throw Error("无法核对独立任务占用，请刷新后重试");
     this.reservations = next;
     this.advance();
   }
@@ -144,7 +146,10 @@ export class BoardQueue {
     if (this.syncing) throw Error("请等待调度设置保存完成");
     this.syncing = true;
     try {
-      this.policy = await write(structuredClone(this.policy));
+      const next = await write(structuredClone(this.policy));
+      if (!next?.modes || !Array.isArray(next.proxyFailures) || !Number.isInteger(next.limit))
+        throw Error("无法读取调度设置");
+      this.policy = next;
     } catch (error) {
       // A lost response may already have paused this account on disk.
       this.policy.paused = true;
@@ -187,8 +192,11 @@ export class BoardQueue {
     const ids = new Set(
       state.accounts.filter((a) => a.providerId === "muse").map((a) => a.uuid),
     );
-    for (const id of this.waiting.keys())
-      if (!ids.has(id)) this.waiting.delete(id);
+    for (const [id, job] of this.waiting) {
+      if (ids.has(id)) continue;
+      this.waiting.delete(id);
+      if (job.restoreDraft) this.restore(id, job.text, job.original);
+    }
     for (const id of this.errors.keys())
       if (!ids.has(id)) this.errors.delete(id);
     this.advance();
@@ -283,10 +291,12 @@ export class BoardQueue {
   private advance() {
     if (!this.syncing && !this.stopped && !this.warning && this.waiting.size) {
       const rows = this.base();
-      let occupied = rows.reduce((count, row) => count + Math.max(
-        row.topics?.filter(t => t.message.status !== "waiting_approval").length ?? 0,
-        Number(this.sending.has(row.account.uuid)),
-      ), this.reservations.running);
+      // A refresh can drop an account before its send settles. Count it until then.
+      let occupied = this.reservations.running + this.sending.size;
+      for (const row of rows) {
+        const active = row.topics?.filter(t => t.message.status !== "waiting_approval").length ?? 0;
+        occupied += Math.max(0, active - Number(this.sending.has(row.account.uuid)));
+      }
       for (const [id, { text, original, context, restoreDraft }] of this.waiting) {
         const current = contextOf(this.state, id);
         const row = rows.find((r) => r.account.uuid === id);

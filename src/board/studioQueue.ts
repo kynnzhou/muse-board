@@ -59,7 +59,8 @@ export function makeBatch(inputs: Input[], project: string, accounts: string[], 
 export function restoreQueue(raw: string | null): Batch[] {
   const batches: Batch[] = JSON.parse(raw ?? "[]");
   return batches.map(b => ({ ...b, paused: b.jobs.some(j => j.status === "queued"),
-    jobs: b.jobs.map(j => active(j) && !j.taskId ? { ...j, status: "needs_review", error: "提交中断，请核对任务记录" } : j) }));
+    jobs: b.jobs.map(j => j.status === "failed" && j.submitted ? { ...j, status: "needs_review" } :
+      active(j) && !j.taskId ? { ...j, status: "needs_review", error: "提交中断，请核对任务记录" } : j) }));
 }
 
 export function matchesJob(j: Job, t: Task, batch: Batch) {
@@ -76,13 +77,15 @@ function received(j: Job, t: Task): Job {
       (t.requestId && t.requestId !== j.requestId) || (t.kind && t.kind !== j.kind))
     return { ...j, status: "needs_review", error: "返回的任务或账号不匹配" };
   const assetIds = t.assetIds?.filter(Boolean) ?? [];
-  const status = t.downloadPending?.length && t.status !== "done" ? "download_pending" :
+  const submitted = !!(j.submitted || t.studioNode);
+  const status = t.downloadPending?.length ? "download_pending" :
+    t.status === "failed" && (submitted || (t.failureStage && t.failureStage !== "before_submit")) ? "needs_review" :
     Object.hasOwn(labels, t.status) && t.status !== "queued" ? t.status as Status : "needs_review";
   const media = t.result?.media ?? [];
   const missing = status === "done" && (!assetIds.length || (media.length > 0 && !media.some(m => m.kind === j.kind)) ||
     (j.extendId && assetIds.length !== 1));
   return { ...j, taskId: t.id, status: missing ? "needs_review" : status, accountId: t.accountId,
-    studioProtocol: t.studioProtocol, submitted: !!t.studioNode, approval: status === "waiting_approval" ? t.approval : undefined,
+    studioProtocol: t.studioProtocol, submitted, approval: status === "waiting_approval" ? t.approval : undefined,
     durationMs: media.at(-1)?.durationMs,
     assetIds, error: missing ? "未找到对应类型的已归档产物" : t.result?.error || undefined };
 }
@@ -128,7 +131,7 @@ export class StudioQueue {
     });
   }
   retry(id: string, requestId?: string) {
-    this.update(id, b => ({ ...b, jobs: b.jobs.map(j => (!requestId || j.requestId === requestId) && j.status === "failed" ? {
+    this.update(id, b => ({ ...b, jobs: b.jobs.map(j => (!requestId || j.requestId === requestId) && j.status === "failed" && !j.submitted ? {
       ...j, requestId: crypto.randomUUID(), status: "queued", taskId: undefined, error: undefined, assetIds: [],
       attempts: [...(j.attempts ?? []), { requestId: j.requestId, taskId: j.taskId, error: j.error }],
     } : j) }));

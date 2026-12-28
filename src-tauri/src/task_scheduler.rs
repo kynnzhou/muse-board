@@ -25,6 +25,12 @@ pub(super) fn owned_reply<'a>(
 ) -> Option<&'a GroupChatMessage> {
   // Older direct chats acquired their first topic ID only when archived.
   let topic = field(task, "topicId");
+  if chat.account_uuid != field(task, "accountId")
+    || chat.provider_id.as_ref().map(|p| p.as_str()).unwrap_or("cue") != field(task, "provider")
+    || field(task, "messageId").is_empty()
+  {
+    return None;
+  }
   let mut found = chat
     .messages
     .iter()
@@ -197,6 +203,24 @@ pub(crate) fn reservations(root: &Path) -> Out {
   Ok(serde_json::json!({"accounts":accounts,"running":running}))
 }
 
+pub(super) fn busy_chat(chat: &CueDirectChatRecord) -> bool {
+  chat
+    .messages
+    .iter()
+    .chain(chat.archived_topics.iter().flat_map(|t| &t.messages))
+    .any(|m| matches!(m.status, Queued | Sending | Streaming | WaitingApproval))
+}
+
+pub(super) fn check_reservation(reserved: &Value, uid: &str) -> Result<(), String> {
+  if reserved["accounts"]
+    .as_array()
+    .is_some_and(|ids| ids.iter().any(|id| id == uid))
+  {
+    return Err("此账号有独立话题或创作任务未结束".into());
+  }
+  Ok(())
+}
+
 pub(crate) fn check(
   root: &Path,
   snap: &ManagerSnapshot,
@@ -231,12 +255,7 @@ pub(crate) fn check(
     return Err("视频额度冷却中".into());
   }
   let reserved = reservations(root)?;
-  if reserved["accounts"]
-    .as_array()
-    .is_some_and(|ids| ids.iter().any(|id| id == uid))
-  {
-    return Err("此账号有独立话题或创作任务未结束".into());
-  }
+  check_reservation(&reserved, uid)?;
   let mut running = reserved["running"].as_u64().unwrap_or_default() as usize;
   let separate = kind == "isolated";
   let mut approvals = 0;
@@ -328,7 +347,7 @@ mod tests {
   fn active_and_archived_files_replies_and_approvals_are_disjoint() {
     let mut chat: CueDirectChatRecord = serde_json::from_value(json!({
       "providerId":"muse","accountUuid":"account","activeTopicId":"b",
-      "messages":[{"id":"mb","role":"assistant","content":"B","media":[{"kind":"image","url":"b"}]}],
+      "messages":[{"id":"mb","role":"assistant","status":"done","content":"B","media":[{"kind":"image","url":"b"}]}],
       "archivedTopics":[{"id":"a","title":"A","messages":[{"id":"ma","role":"assistant","status":"waiting_approval",
        "pendingApproval":{"provider":"muse","approvalId":"approve-a","summary":"A"}}]}]
     })).unwrap();
@@ -343,6 +362,16 @@ mod tests {
       "approve-a"
     );
     assert!(a.media.is_empty());
+    assert!(busy_chat(&chat));
+    chat.archived_topics[0].messages[0].status = Done;
+    assert!(!busy_chat(&chat));
+    let mut other = task("b", "mb");
+    other["accountId"] = json!("other");
+    assert!(owned_reply(&chat, &other).is_none());
+    chat.messages[0].sender = Some(serde_json::from_value(
+      json!({"providerId":"muse","uuid":"other"}),
+    ).unwrap());
+    assert!(owned_reply(&chat, &task("b", "mb")).is_none());
     assert!(owned_reply(&chat, &task("b", "ma")).is_none());
     chat.messages[0].id = "ma".into();
     assert!(owned_reply(&chat, &task("a", "ma")).is_none());

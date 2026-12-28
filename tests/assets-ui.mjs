@@ -134,6 +134,8 @@ test("archive recent and earlier attachments, retry locally and reopen by ID", a
       await click("导出副本");
       await click("定位原件");
       await click("移入回收站");
+      await library.getByText("已移入回收站，可随时恢复。").waitFor();
+      assert.equal(await page.evaluate(() => sessionStorage.getItem("muse-board.studio.references.v1")), null);
       await click("回收站");
       await library.getByRole("button", { name: "恢复" }).waitFor();
       assert.equal(await library.getByRole("button", { name: "打开原件" }).count(), 0);
@@ -152,6 +154,9 @@ test("archive recent and earlier attachments, retry locally and reopen by ID", a
       await library.locator("li").filter({ hasText: "first.mp4" }).getByRole("button", { name: "移入回收站" }).click();
       await library.getByText("first.mp4").waitFor({ state: "detached" });
       assert.equal(await library.getByText("second.mp4").count(), 1);
+      await click("回收站");
+      await library.getByRole("button", { name: "恢复" }).waitFor();
+      assert.equal(await page.evaluate(() => window.archiveCalls.at(-1).action), "asset_list");
       assert.deepEqual(await page.evaluate(() => [...window.calls, ...window.actions]), []);
       assert.deepEqual(errors, []);
       await page.close();

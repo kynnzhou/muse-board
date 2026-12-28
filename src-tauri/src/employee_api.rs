@@ -308,7 +308,7 @@ async fn dispatch<F: Future<Output = Out>>(
       Ok(json!({"deleted":deleted,"id":e["id"]}))
     }
     "employee_export" => {
-      let mut export = json!({"id":e["id"]});
+      let mut export = version(&e);
       if args.get("snapshot_id").is_some() {
         export["snapshotId"] = json!(required(&args, "snapshot_id")?);
       }
@@ -357,7 +357,7 @@ async fn dispatch<F: Future<Output = Out>>(
       let mut files = crate::employee_remote::unpack(&e)?;
       files.insert(path.to_owned(), bytes);
       crate::employees::check_profile(&files)?;
-      let mut edit = crate::employee_remote::packed(&files);
+      let mut edit = crate::employee_remote::packed_like(&files, &e);
       edit["id"] = e["id"].clone();
       edit["revision"] = e["revision"].clone();
       let result = run("employee_update", edit).await?;

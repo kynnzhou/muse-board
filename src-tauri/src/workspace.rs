@@ -31,15 +31,29 @@ pub fn field<'a>(v: &'a Value, k: &str) -> &'a str {
 fn decode(s: String) -> Out {
   serde_json::from_str(&s).map_err(|e| e.to_string())
 }
+fn request_id(args: &Value) -> Result<Option<&str>, String> {
+  // Replay and claim must agree on the key even when clients send both spellings.
+  let mut request = None;
+  for key in ["requestId", "request_id"] {
+    if let Some(value) = args.get(key) {
+      let id = value.as_str().unwrap_or_default().trim();
+      if id.is_empty() || id.len() > 160 || request.is_some_and(|old| old != id) {
+        return Err("无效的请求编号".into());
+      }
+      request = Some(id);
+    }
+  }
+  Ok(request)
+}
 pub fn replay(root: &Path, caller: &str, args: &Value) -> Result<Option<Value>, String> {
-  let Some(request) = args["requestId"].as_str().or(args["request_id"].as_str()) else {
+  let Some(request) = request_id(args)? else {
     return Ok(None);
   };
   // Existing claims are never deleted, including after manual removal.
   if db(root)?
     .query_row(
       "SELECT EXISTS(SELECT 1 FROM work WHERE caller=?1 AND request=?2)",
-      params![caller, request.trim()],
+      params![caller, request],
       |r| r.get::<_, bool>(0),
     )
     .map_err(err)?
@@ -56,13 +70,7 @@ pub fn claim(
   mut body: Value,
 ) -> Result<(Value, bool), String> {
   use sha2::{Digest, Sha256};
-  let request = args
-    .get("request_id")
-    .or_else(|| args.get("requestId"))
-    .map(|v| v.as_str().unwrap_or("").trim());
-  if request.is_some_and(|r| r.is_empty() || r.len() > 160) {
-    return Err("无效的请求编号".into());
-  }
+  let request = request_id(args)?;
   let mut input = args.clone();
   if let Some(map) = input.as_object_mut() {
     for k in [
@@ -143,11 +151,7 @@ pub fn list(root: &Path) -> Result<Vec<Value>, String> {
   rows.map(|s| decode(s.map_err(err)?)).collect()
 }
 fn find_reply<'a>(snap: &'a ManagerSnapshot, t: &Value) -> Option<&'a GroupChatMessage> {
-  let chat = snap.cue_direct_chats.iter().find(|c| {
-    c.account_uuid == field(t, "accountId")
-      && c.provider_id.as_ref().map(|p| p.as_str()).unwrap_or("cue") == field(t, "provider")
-  })?;
-  scheduler::owned_reply(chat, t)
+  snap.cue_direct_chats.iter().find_map(|chat| scheduler::owned_reply(chat, t))
 }
 fn reply(root: &Path, m: &GroupChatMessage) -> Value {
   let media:Vec<_>=m.media.iter().map(|a|{
@@ -381,9 +385,23 @@ pub fn refresh(root: &Path, snap: &ManagerSnapshot, mut t: Value) -> Out {
   Ok(t)
 }
 pub fn linked(root: &Path, t: &mut Value, message: &str) -> Result<(), String> {
-  t["messageId"] = json!(message);
-  t["status"] = json!("submitted");
-  save(root, t)
+  // A late MCP send can finish after manual review or removal. Only link an open claim.
+  let mut next = t.clone();
+  next["messageId"] = json!(message);
+  next["status"] = json!("submitted");
+  if db(root)?
+    .execute(
+      "UPDATE work SET body=?1 WHERE id=?2 AND caller=?3
+       AND json_extract(body,'$.status')='needs_review' AND json_extract(body,'$.messageId') IS NULL",
+      params![next.to_string(), field(t, "id"), field(t, "caller")],
+    )
+    .map_err(err)?
+    != 1
+  {
+    return Err("消息已提交，任务状态已变化，请核对原会话".into());
+  }
+  *t = next;
+  Ok(())
 }
 pub fn context(snap: &ManagerSnapshot, uid: &str) -> [String; 3] {
   let chat = snap
@@ -477,7 +495,6 @@ fn terminal(t: &Value) -> bool {
   matches!(field(t, "status"), "done" | "failed" | "cancelled")
 }
 pub(crate) fn check_binding(snap: &ManagerSnapshot, uid: &str, target: bool) -> Result<(), String> {
-  use crate::storage::GroupReplyStatus::*;
   if target
     && !snap
       .accounts
@@ -489,10 +506,7 @@ pub(crate) fn check_binding(snap: &ManagerSnapshot, uid: &str, target: bool) -> 
   if snap.cue_direct_chats.iter().any(|c| {
     c.account_uuid == uid
       && c.provider_id.as_ref().is_some_and(|p| p.is_muse())
-      && c
-        .messages
-        .iter()
-        .any(|m| matches!(m.status, Queued | Sending | Streaming | WaitingApproval))
+      && scheduler::busy_chat(c)
   }) {
     return Err("账号有未完成任务或待审批消息，请稍后换绑".into());
   }
@@ -709,6 +723,15 @@ pub async fn run(app: &AppHandle, mgr: &Arc<SessionManager>, action: &str, args:
   if action == "employee_commit_remote" { return Err("仅允许内部提交远端档案".into()); }
   if action.starts_with("employee_") {
     let _guard = STAFF.lock().await;
+    // Reserve both sides of a binding change against direct and independent dispatch.
+    let _dispatch = if matches!(
+      action,
+      "employee_create" | "employee_swap" | "employee_restore" | "employee_undo" | "employee_delete"
+    ) {
+      Some(scheduler::GATE.lock().await)
+    } else {
+      None
+    };
     let snap = mgr.get_snapshot().await;
     if !matches!(action, "employee_list" | "employee_snapshots" | "employee_export") {
       crate::employee_remote::available(&root, field(&args,"id"), field(&args,"accountId"))?;
@@ -717,6 +740,7 @@ pub async fn run(app: &AppHandle, mgr: &Arc<SessionManager>, action: &str, args:
     return tauri::async_runtime::spawn_blocking(move || {
       crate::employees::checked(&root, &action, args, |id, target| {
         crate::employee_remote::available(&root, "", id)?;
+        scheduler::check_reservation(&scheduler::reservations(&root)?, id)?;
         check_binding(&snap, id, target)
       })
     })
@@ -766,6 +790,20 @@ mod tests {
     assert!(summary.contains("原稿"));
     assert_eq!(summary.matches('中').count(),800);
     assert!(!summary.contains("private"));
+  }
+  #[test]
+  fn conflicting_request_aliases_never_claim_a_second_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let args = json!({"requestId":"one","prompt":"hello"});
+    let (old, _) = claim(root, "board", &args, json!({})).unwrap();
+    let mut retry = args.clone();
+    retry["request_id"] = json!("two");
+    assert!(replay(root, "board", &retry).is_err());
+    assert!(claim(root, "board", &retry, json!({})).is_err());
+    retry["request_id"] = json!(" one ");
+    assert_eq!(replay(root, "board", &retry).unwrap(), Some(old));
+    assert_eq!(list(root).unwrap().len(), 1);
   }
   #[test]
   fn repeated_requests_use_one_row_and_survive_restart() {
@@ -827,10 +865,14 @@ mod tests {
     let root = dir.path();
     let args = json!({"requestId":"r"});
     let (t, _) = claim(root, "board", &args, json!({})).unwrap();
+    let mut late = t.clone();
     let mut done = resolve(root, t, "done", None).unwrap();
+    assert!(linked(root, &mut late, "late").is_err());
+    assert_eq!(get(root, field(&late, "id")).unwrap(), done);
     assert!(resolve(root, done.clone(), "failed", None).is_err());
     done["status"] = json!("removed");
     save(root, &done).unwrap();
+    assert!(linked(root, &mut late, "late").is_err());
     assert!(list(root).unwrap().is_empty());
     assert!(claim(root, "board", &args, json!({})).is_err());
   }

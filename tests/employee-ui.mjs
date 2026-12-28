@@ -157,6 +157,7 @@ try {
     click("下载 ZIP"),
   ]);
   assert.equal(download.suggestedFilename(), "example.zip");
+  assert.deepEqual(await last(), { action: "employee_export", args: { id: "demo", revision: 13 } });
   await click("导入 ZIP");
   await page
     .locator("input[type=file]")

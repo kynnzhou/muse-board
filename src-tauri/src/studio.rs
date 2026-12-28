@@ -533,7 +533,12 @@ fn deliver(
       }
     }
     for output in &outputs {
-      asset_library::open_path(&root.join("asset_library"), field(output, "assetId"))?;
+      // A previously downloaded part may have changed while the rest were pending.
+      if t["failureStage"] == "download" {
+        asset_library::open_path(&root.join("asset_library"), field(output, "assetId"))?;
+      } else {
+        asset_library::metadata_path(&root.join("asset_library"), field(output, "assetId"))?;
+      }
     }
     t["assetIds"] = Value::Array(outputs.iter().map(|o| o["assetId"].clone()).collect());
     t["messageId"] = t["studioNode"].clone();
@@ -794,7 +799,7 @@ fn launch(
 ) {
   let (app, mgr, t) = (app.clone(), mgr.clone(), task.clone());
   tauri::async_runtime::spawn(async move {
-    if execute(app, mgr.clone(), t.clone(), prompt, files, decision)
+    if execute(app.clone(), mgr.clone(), t.clone(), prompt, files, decision)
       .await
       .is_err()
     {
@@ -807,6 +812,7 @@ fn launch(
         }
       }
     }
+    mgr.notify_workspace_result(&app, field(&t, "id")).await;
   });
 }
 
@@ -1193,6 +1199,7 @@ pub fn finish(root: &Path, t: &mut Value, m: &GroupChatMessage) -> Result<(), St
     return Ok(());
   }
   let mut output = Vec::new();
+  let mut incomplete = false;
   let mut reason = "未收到目标类型的本地媒体文件，请核对原会话".to_owned();
   if m.status == GroupReplyStatus::Done
     && m.role == "assistant"
@@ -1210,12 +1217,15 @@ pub fn finish(root: &Path, t: &mut Value, m: &GroupChatMessage) -> Result<(), St
             output.push(value)
           }
         }
-        Err(error) => reason = error,
+        Err(error) => {
+          incomplete = true;
+          reason = error;
+        }
       }
     }
   }
   // An archive failure can be retried on refresh, but must never dispatch a second generation.
-  if output.is_empty() {
+  if incomplete || output.is_empty() {
     t["assetIds"] = json!([]);
     t["status"] = json!("needs_review");
     t["result"]["error"] = json!(reason);
@@ -1585,6 +1595,26 @@ mod tests {
       assert_eq!(t["status"], status);
     }
     assert!(!root.join("asset_library").exists());
+  }
+
+  #[test]
+  fn partial_cache_delivery_waits_for_every_matching_attachment() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("media_cache");
+    fs::create_dir(&cache).unwrap();
+    fs::write(cache.join("a.png"), image_bytes()).unwrap();
+    let mut m = message("image", "a.png");
+    m.media.extend(message("image", "b.png").media);
+    let mut t = task();
+    finish(root, &mut t, &m).unwrap();
+    assert_eq!(t["status"], "needs_review");
+    assert_eq!(t["assetIds"], json!([]));
+    fs::write(cache.join("b.png"), image_bytes()).unwrap();
+    let mut retry = task();
+    finish(root, &mut retry, &m).unwrap();
+    assert_eq!(retry["status"], "done");
+    assert_eq!(retry["assetIds"].as_array().unwrap().len(), 2);
   }
 
   #[test]

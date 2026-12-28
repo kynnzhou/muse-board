@@ -2312,6 +2312,21 @@ impl SessionManager {
     }
   }
 
+  // Studio and isolated topics do not pass through the direct-chat reply watcher.
+  // Read the committed result so cancellations and in-flight retries stay silent.
+  pub(crate) async fn notify_workspace_result(&self, app: &AppHandle, id: &str) {
+    let Ok(task) = crate::workspace::get(&self.app_data_dir().await, id) else { return };
+    let body = match crate::workspace::field(&task, "status") {
+      "done" => self.notification_text("任务已完成", "Task completed"),
+      "failed" => self.notification_text("任务失败，请查看任务记录", "Task failed. Check Task history."),
+      "waiting_approval" => self.notification_text("任务等待审批", "Task needs approval"),
+      "needs_review" => self.notification_text("请核对任务结果", "Check the task result"),
+      _ => return,
+    };
+    let title = format!("Muse Board · {}", &id[id.len().saturating_sub(8)..]);
+    self.notify_ai_reply(app, "workspace", title, body.into(), None, None, None).await;
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub(crate) async fn notify_ai_reply(
     &self,
@@ -2335,6 +2350,7 @@ impl SessionManager {
       let locked = self.inner.lock().await;
       let settings = &locked.store.settings;
       let same_chat = match kind {
+        "workspace" => locked.modal_active,
         "muse-web-review" | "muse-direct-review" => {
           !locked.modal_active && locked.active_group_id.is_none()
             && message_id.as_ref().is_none_or(|id| locked.store.cue_direct_chats.iter().any(|chat| {

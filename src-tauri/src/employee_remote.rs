@@ -81,11 +81,24 @@ pub(crate) fn unpack(v: &Value) -> Result<Files> {
   employees::check_profile(&files)?;
   Ok(files)
 }
-pub(crate) fn packed(files: &Files) -> Value {
+fn packed(files: &Files) -> Value {
+  packed_like(files, &Value::Null)
+}
+// A skill asset may contain valid UTF-8 or be empty. Keep explicit binary metadata
+// when its bytes have not changed, even if another file was edited or migrated.
+pub(crate) fn packed_like(files: &Files, profile: &Value) -> Value {
   let mut data = json!({"files":{},"binaryFiles":{}});
   for (path, body) in files {
     match std::str::from_utf8(body) {
-      Ok(s) if !body.contains(&0) => data["files"][path] = json!(s),
+      Ok(s) if !body.contains(&0) => {
+        if let Some(encoded) = profile["binaryFiles"][path].as_str() {
+          if STANDARD.encode(body) == encoded {
+            data["binaryFiles"][path] = json!(encoded);
+            continue;
+          }
+        }
+        data["files"][path] = json!(s);
+      }
       _ => data["binaryFiles"][path] = json!(STANDARD.encode(body)),
     }
   }
@@ -189,6 +202,25 @@ fn status(root: &Path, e: &Value) -> Result<Value> {
   }
   Ok(v)
 }
+fn sync_base(root: &Path, id: &str) -> Result<Option<String>> {
+  db(root)?
+    .query_row(
+      "SELECT fingerprint FROM profile_sync WHERE employee=?1",
+      [id],
+      |r| r.get(0),
+    )
+    .optional()
+    .map_err(err)
+    .map(Option::flatten)
+}
+fn check_sync(root: &Path, id: &str, target: &str, local: &Files) -> Result<()> {
+  let prior = sync_base(root, id)?;
+  // Empty can mean the user deleted the last file after a successful sync.
+  if (prior.is_none() && local.is_empty()) || prior == Some(bound_fingerprint(target, local)) {
+    return Ok(());
+  }
+  Err("本机有未同步的编辑，请先在员工页预览差异".into())
+}
 fn note(root: &Path, id: &str, problem: Option<&str>, fingerprint: Option<String>) -> Result<()> {
   db(root)?
     .execute(
@@ -230,11 +262,17 @@ async fn reconcile(io: &impl Remote, target: &str, from: &Files, to: &Files) -> 
   }
   Ok(())
 }
-fn commit(root: &Path, e: &Value, account: &Value, files: &Files) -> Result<Value> {
+fn commit(
+  root: &Path,
+  e: &Value,
+  account: &Value,
+  files: &Files,
+  profile: &Value,
+) -> Result<Value> {
   if e["accountId"] == *account && unpack(e)? == *files {
     return Ok(e.clone());
   }
-  let mut args = packed(files);
+  let mut args = packed_like(files, profile);
   args["id"] = e["id"].clone();
   args["revision"] = e["revision"].clone();
   args["accountId"] = account.clone();
@@ -312,7 +350,14 @@ async fn complete(
     return Err("版本已更新，不能覆盖当前档案".into());
   }
   reconcile(io, target, from, to).await?;
-  let saved = commit(root, e, account, &local)?;
+  let saved = commit(root, e, account, &local, &j["local"])?;
+  // Undo can restore an unsynced draft. Only the destination was actually read back.
+  let base = if undo && j["source"] != j["target"] {
+    field(&j, "syncBase").to_owned()
+  } else {
+    bound_fingerprint(target, to)
+  };
+  note(root, id, None, Some(base))?;
   if undo {
     db(root)?
       .execute("DELETE FROM profile_transfer WHERE employee=?1", [id])
@@ -321,12 +366,6 @@ async fn complete(
     j["committed"] = saved["revision"].clone();
     save_record(root, id, "done", &j)?;
   }
-  note(
-    root,
-    id,
-    None,
-    Some(bound_fingerprint(field(&saved, "accountId"), &local)),
-  )?;
   Ok(saved)
 }
 // Only one transfer may reserve a destination at once. Never hold the task dispatch lock
@@ -388,21 +427,10 @@ async fn execute(
     let _reservation = workspace::GATE.lock().await;
     verify(root, &mgr.get_snapshot().await, e, target)?;
     let local = unpack(e)?;
-    if action == "employee_remote_sync" && !local.is_empty() && local != remote {
-      let prior: Option<String> = db(root)?
-        .query_row(
-          "SELECT fingerprint FROM profile_sync WHERE employee=?1",
-          [id],
-          |r| r.get(0),
-        )
-        .optional()
-        .map_err(err)?
-        .flatten();
-      if prior != Some(bound_fingerprint(target, &local)) {
-        return Err("本机有未同步的编辑，请先在员工页预览差异".into());
-      }
+    if action == "employee_remote_sync" && local != remote {
+      check_sync(root, id, target, &local)?;
     }
-    let saved = commit(root, e, &e["accountId"], &next)?;
+    let saved = commit(root, e, &e["accountId"], &next, e)?;
     note(root, id, None, Some(bound_fingerprint(target, &next)))?;
     if action == "employee_remote_sync" {
       let n = changes(&local, &next).len();
@@ -423,7 +451,7 @@ async fn execute(
   if automatic && (next == remote || remote.iter().any(|(p, b)| next.get(p) != Some(b))) {
     return Err("自动换绑没有可迁移文件或存在同名冲突，请人工核对".into());
   }
-  let j = json!({"target":target,"source":e["accountId"],"revision":e["revision"],"before":packed(&remote),"after":packed(&next),"local":packed(&unpack(e)?),"automatic":automatic,"reason":args["reason"],"started":now_ms()});
+  let j = json!({"target":target,"source":e["accountId"],"revision":e["revision"],"before":packed(&remote),"after":packed(&next),"local":{"files":e["files"],"binaryFiles":e["binaryFiles"]},"syncBase":sync_base(root, id)?,"automatic":automatic,"reason":args["reason"],"started":now_ms()});
   {
     let _guard = workspace::STAFF.lock().await;
     let _reservation = workspace::GATE.lock().await;
@@ -626,7 +654,9 @@ mod tests {
   async fn interrupted_swap_resumes_from_disk_and_undo_restores_both_sides() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let e = employees::handle(root, "employee_create", sample()).unwrap();
+    let mut profile = sample();
+    profile["binaryFiles"]["workspace/custom-skills/demo/empty.bin"] = json!("");
+    let e = employees::handle(root, "employee_create", profile).unwrap();
     let id = field(&e, "id");
     let before = target();
     let args = json!({"operation":"swap","accountId":"B","mode":"clean"});
@@ -636,7 +666,7 @@ mod tests {
       writes: RefCell::new(vec![]),
       fail: Cell::new(true),
     };
-    let j = json!({"target":"B","source":"A","revision":e["revision"],"before":packed(&before),"after":packed(&after),"local":packed(&unpack(&e).unwrap())});
+    let j = json!({"target":"B","source":"A","revision":e["revision"],"before":packed(&before),"after":packed(&after),"local":{"files":e["files"],"binaryFiles":e["binaryFiles"]},"syncBase":bound_fingerprint("A", &before)});
     save_record(root, id, "apply", &j).unwrap();
     assert!(complete(root, &io, &e, j, false).await.is_err());
     assert_eq!(workspace::employee(root, id).unwrap()["accountId"], "A");
@@ -647,13 +677,18 @@ mod tests {
     let j = record(root, id).unwrap().unwrap().1;
     let saved = complete(root, &io, &e, j, false).await.unwrap();
     assert_eq!(saved["accountId"], "B");
+    assert_eq!(saved["binaryFiles"], e["binaryFiles"]);
     assert_eq!(io.data.borrow().clone(), after);
     assert_eq!(io.writes.borrow().len(), changes(&before, &after).len());
     assert!(available(root, id, "B").is_ok());
     let j = record(root, id).unwrap().unwrap().1;
     let restored = complete(root, &io, &saved, j, true).await.unwrap();
     assert_eq!(restored["accountId"], "A");
+    assert_eq!(restored["binaryFiles"], e["binaryFiles"]);
     assert_eq!(unpack(&restored).unwrap(), unpack(&e).unwrap());
+    assert!(check_sync(root, id, "A", &unpack(&restored).unwrap()).is_err());
+    assert!(check_sync(root, id, "A", &before).is_ok());
+    assert!(check_sync(root, id, "A", &Files::new()).is_err());
     let mut restored_target = before;
     for path in ["SOUL.md", "MEMORY.md"] {
       restored_target.insert(path.into(), Vec::new());
@@ -680,8 +715,8 @@ mod tests {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let e = employees::handle(root, "employee_create", sample()).unwrap();
-    let first = commit(root, &e, &e["accountId"], &target()).unwrap();
-    let second = commit(root, &first, &e["accountId"], &target()).unwrap();
+    let first = commit(root, &e, &e["accountId"], &target(), &e).unwrap();
+    let second = commit(root, &first, &e["accountId"], &target(), &first).unwrap();
     assert_eq!(first, second);
     let snapshots = employees::handle(root, "employee_snapshots", json!({"id":e["id"]})).unwrap();
     assert_eq!(snapshots.as_array().unwrap().len(), 1);

@@ -592,7 +592,7 @@ const museNetDraftState: {
 };
 
 type ModalMode =
-  | { kind: "muse-board"; entry?: { account?: string } }
+  | { kind: "muse-board"; entry?: { account?: string; history?: boolean } }
   | { kind: "none" }
   | ({ kind: "add"; providerId: ProviderId } & AccountDraft)
   | ({ kind: "rename"; account: AccountRecord } & AccountDraft)
@@ -5394,7 +5394,7 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
               : `<span class="computer-control-dot" aria-hidden="true"></span>`;
           return `<button id="topbar-computer-control-btn" class="glass-icon-pill computer-control-pill ${activeClass}" title="${escapeHtml(tip)}" type="button">${ICON_COMPUTER_CONTROL}${badgeHtml}</button>`;
         })()}
-        <button type="button" data-mb-update class="glass-icon-pill mb-release-action" title="${updateLabel() || "检查更新"}" aria-label="检查更新">${ICON_REFRESH}${updateLabel() ? '<i class="mb-release-dot"></i>' : ""}</button>
+        <button type="button" data-mb-update class="glass-icon-pill mb-release-action" title="${escapeHtml(updateLabel() || t("检查更新"))}" aria-label="${tHtml("检查更新")}">${ICON_REFRESH}${updateLabel() ? '<i class="mb-release-dot"></i>' : ""}</button>
         <button id="glass-cmd-palette-btn" class="glass-cmd-pill" title="${tHtml("打开快速命令与搜索")}" type="button">
           <span>${tHtml("命令")}</span>
           <span class="glass-cmd-kbd">${kbdText}</span>
@@ -8757,9 +8757,9 @@ function formatProgressSummary(evt: UpdateProgressEvent): string {
 }
 
 function updateLabel(): string {
-  if (updateState.ready) return "待安装";
-  if (updateState.downloading) return "下载中";
-  return updateState.result?.hasUpdate ? "发现新版本" : "";
+  if (updateState.ready) return t("待安装");
+  if (updateState.downloading) return t("下载中");
+  return updateState.result?.hasUpdate ? t("发现新版本") : "";
 }
 
 async function openUpdates() {
@@ -8789,7 +8789,7 @@ async function runCheckForUpdates(silent: boolean): Promise<void> {
     u.lastFailedAt = 0;
   } catch (err) {
     u.lastFailedAt = Date.now();
-    if (!silent || modal.kind === "update") u.error = String(err);
+    if (!silent || modal.kind === "update") u.error = err instanceof Error ? err.message : String(err);
   } finally {
     u.checking = false;
     if (modal.kind === "update" || oldLabel !== updateLabel()) rerenderPreservingScroll();
@@ -8805,13 +8805,25 @@ async function maybeAutoCheckForUpdates() {
 async function runUpdateAction(action: "download" | "install") {
   const u = updateState;
   if (u.checking || u.installing || u.downloading || !u.result?.hasUpdate || u.ready !== (action === "install")) return;
-  if (u.ready && boardHasPendingWork()) {
-    u.error = "还有任务正在运行、等待审批或排队，请处理完再安装。";
-    rerenderPreservingScroll();
-    return;
-  }
   const version = u.result.latestVersion;
   u.error = "";
+  if (action === "install") {
+    u.checking = true;
+    rerenderPreservingScroll();
+    try {
+      if (await withBootTimeout(boardHasPendingWork(), 10000, "task_reservations")) {
+        u.error = "还有任务正在运行、等待审批或排队。请先处理任务或暂停创作队列，再安装更新。";
+      }
+    } catch {
+      u.error = "无法确认任务状态，请检查工作台和创作队列后重试。";
+    } finally {
+      u.checking = false;
+    }
+    if (u.error) {
+      rerenderPreservingScroll();
+      return;
+    }
+  }
   u.downloading = action === "download";
   u.installing = !u.downloading;
   u.speed = u.lastBytes = 0;
@@ -8829,7 +8841,7 @@ async function runUpdateAction(action: "download" | "install") {
     if (action !== "download" || outcome.status !== "ready") throw new Error(outcome.message || "更新未完成");
     u.ready = true;
   } catch (e) {
-    u.error = String(e);
+    u.error = e instanceof Error ? e.message : String(e);
     u.ready = false;
     u.installing = false;
   } finally {
@@ -8842,7 +8854,7 @@ async function runUpdateAction(action: "download" | "install") {
 function isModalCloseBlocked(m: ModalMode): boolean {
   if (m.kind === "none") return false;
   if (m.kind === "update") {
-    return updateState.installing;
+    return updateState.installing || (updateState.ready && updateState.checking);
   }
   if (
     m.kind === "add" ||
@@ -9289,8 +9301,9 @@ function updateProgressText(): string {
 }
 function renderUpdateModal(): string {
   const u = updateState, res = u.result;
+  const checkingWork = u.ready && u.checking;
   const working = u.downloading || u.installing || u.checking;
-  const title = u.installing ? "正在安装更新" : u.downloading ? "正在下载新版" : u.checking ? "正在检查更新" : u.ready ? "新版已准备好" : u.error ? "更新未完成" : res?.hasUpdate ? "发现新版本" : res ? "已是最新版本" : "软件更新";
+  const title = u.installing ? "正在安装更新" : u.downloading ? "正在下载新版" : checkingWork ? "正在检查任务状态" : u.checking ? "正在检查更新" : u.ready ? "新版已准备好" : u.error ? "更新未完成" : res?.hasUpdate ? "发现新版本" : res ? "已是最新版本" : "软件更新";
   const date = res?.pubDate?.slice(0,10);
   const details = [date, res?.size ? formatBytes(res.size) : null].filter(Boolean).join(" · ");
   const progress = u.progress;
@@ -9299,16 +9312,16 @@ function renderUpdateModal(): string {
   const auto = localStorage.getItem("muse.autoUpdates") !== "off";
   return `<div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-labelledby="mb-update-title">
     <section class="modal-card mb-update">
-      <header><img src="${boardLogo}" alt=""/><div><small>Muse Board · 软件更新</small>
-        <h2 id="mb-update-title" aria-live="polite">${title}</h2></div></header>
+      <header><img src="${boardLogo}" alt=""/><div><small>Muse Board · ${tHtml("软件更新")}</small>
+        <h2 id="mb-update-title" aria-live="polite">${tHtml(title)}</h2></div></header>
       <div class="mb-release-version"><span>v${version}</span>${res?.hasUpdate ? `<b>→</b><strong>v${escapeHtml(res.latestVersion)}</strong>` : ""}<small>${escapeHtml(details)}</small></div>
       ${res?.hasUpdate && res.releaseNotes ? `<div class="mb-release-notes">${escapeHtml(res.releaseNotes)}</div>` : ""}
-      ${working ? `<div class="mb-release-progress"><progress max="100" ${progress?.percent != null ? `value="${progress.percent}"` : ""}></progress><div><span id="update-progress-text">${escapeHtml(progress?.message || (u.checking ? "正在连接 GitHub" : u.installing ? "即将退出当前版本" : "正在确认版本"))}</span><span id="update-progress-pct">${escapeHtml(updateProgressText())}</span></div></div>` : ""}
-      ${u.ready && !u.installing ? `<p class="mb-ready">签名和版本已验证。安装将退出应用，请先保存草稿并确认网页任务已结束。${snapshot?.platform === "windows" ? "免安装版将转为安装版。" : ""}</p>` : ""}
-      ${u.error ? `<p role="alert" class="mb-update-error">${escapeHtml(u.error)}</p>` : ""}
-      <div class="mb-release-prefs"><label><input type="checkbox" id="mb-auto-check" ${auto ? "checked" : ""}/> 自动检查更新</label><button id="update-open-page-btn" type="button">GitHub 发布页 ↗</button></div>
-      <footer><button id="modal-cancel-btn" class="btn" type="button" ${u.installing ? "disabled" : ""}>${u.downloading ? "后台下载" : res?.hasUpdate ? "稍后" : "关闭"}</button>
-      ${!working ? `${res?.hasUpdate && u.error && !u.ready ? '<button id="update-recheck-btn" class="btn" type="button">重新检查</button>' : ""}<button id="${res?.hasUpdate ? "update-install-btn" : "update-recheck-btn"}" class="btn primary" type="button">${label}</button>` : ""}</footer>
+      ${working ? `<div class="mb-release-progress"><progress max="100" ${progress?.percent != null ? `value="${progress.percent}"` : ""}></progress><div><span id="update-progress-text">${escapeHtml(tBackend(progress?.message || (checkingWork ? "正在检查任务状态" : u.checking ? "正在连接 GitHub" : u.installing ? "即将退出当前版本" : "正在确认版本")))}</span><span id="update-progress-pct">${escapeHtml(updateProgressText())}</span></div></div>` : ""}
+      ${u.ready && !working ? `<p class="mb-ready">${tHtml("签名和版本已验证。安装将退出应用，请先保存草稿并确认网页任务已结束。")}${snapshot?.platform === "windows" ? tHtml("免安装版将转为安装版。") : ""}</p>` : ""}
+      ${u.error ? `<p role="alert" class="mb-update-error">${escapeHtml(tBackend(u.error))}</p>` : ""}
+      <div class="mb-release-prefs"><label><input type="checkbox" id="mb-auto-check" ${auto ? "checked" : ""}/> ${tHtml("自动检查更新")}</label><button id="update-open-page-btn" type="button">${tHtml("GitHub 发布页")} ↗</button></div>
+      <footer><button id="modal-cancel-btn" class="btn" type="button" ${u.installing || checkingWork ? "disabled" : ""}>${tHtml(u.downloading ? "后台下载" : res?.hasUpdate ? "稍后" : "关闭")}</button>
+      ${!working ? `${res?.hasUpdate && u.error && !u.ready ? `<button id="update-recheck-btn" class="btn" type="button">${tHtml("重新检查")}</button>` : ""}<button id="${res?.hasUpdate ? "update-install-btn" : "update-recheck-btn"}" class="btn primary" type="button">${tHtml(label)}</button>` : ""}</footer>
     </section></div>`;
 }
 
@@ -11102,7 +11115,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   )
                   .join("")}
                 <div class="settings-nav-footer">
-                  <button type="button" data-mb-update class="settings-nav-link mb-update-entry">${updateLabel() || "检查更新"} · v${appVersion}</button>
+                  <button type="button" data-mb-update class="settings-nav-link mb-update-entry">${escapeHtml(updateLabel() || t("检查更新"))} · v${appVersion}</button>
                 </div>
               </aside>
               <div class="settings-content-col">
@@ -32253,6 +32266,14 @@ async function bootstrap(): Promise<void> {
 
   const navigateNotificationTarget = async (target: NotificationClickTarget) => {
     if (!target) return;
+    if (target.kind === "workspace") {
+      if (modal.kind === "none" || (modal.kind === "muse-board" && !document.querySelector(".mb-dialog"))) {
+        await setModal({ kind: "muse-board", entry: { history: true } });
+      } else {
+        window.alert(t("请在任务记录中查看任务结果"));
+      }
+      return;
+    }
     if (target.kind === "muse-web-review" || target.kind === "muse-direct-review") {
       await visitMuseReview(target);
       return;
@@ -32429,7 +32450,7 @@ async function bootstrap(): Promise<void> {
         else if (bar) bar.value = evt.percent ?? 0;
         const text = document.querySelector("#update-progress-text");
         const percent = document.querySelector("#update-progress-pct");
-        if (text) text.textContent = evt.message;
+        if (text) text.textContent = tBackend(evt.message);
         if (percent) percent.textContent = updateProgressText();
       }),
       3000,

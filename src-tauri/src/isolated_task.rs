@@ -74,13 +74,12 @@ fn source(snap: &ManagerSnapshot, task: &Value) -> Result<(String, String), Stri
         && c.provider_id.as_ref().is_some_and(|p| p.is_muse())
     })
     .ok_or("原话题不存在")?;
-  let approval = chat
-    .messages
-    .last()
+  let original = json!({"accountId":task["accountId"],"provider":"muse",
+    "topicId":chat.active_topic_id,"messageId":task["sourceMessageId"]});
+  let approval = super::owned_reply(chat, &original)
     .filter(|m| {
       m.status == GroupReplyStatus::WaitingApproval
-        && m.id == field(task, "sourceMessageId")
-        && m.role == "assistant"
+        && chat.messages.last().is_some_and(|last| last.id == m.id)
     })
     .and_then(|m| m.pending_approval.as_ref())
     .ok_or("原审批已变化")?;
@@ -357,12 +356,13 @@ pub(crate) async fn action(
   let current = replace(root, &task, next)?;
   let (app, mgr, root, job) = (app.clone(), mgr.clone(), root.to_owned(), current.clone());
   tauri::async_runtime::spawn(async move {
-    if Box::pin(execute(app, mgr, &root, &job, choice))
+    if Box::pin(execute(app.clone(), mgr.clone(), &root, &job, choice))
       .await
       .is_err()
     {
       let _ = execution_failed(&root, &job);
     }
+    mgr.notify_workspace_result(&app, field(&job, "id")).await;
   });
   Ok(current)
 }
@@ -397,6 +397,19 @@ mod tests {
     reviewed["status"] = json!("done");
     workspace::save(root, &reviewed).unwrap();
     assert_eq!(execution_failed(root, &initial).unwrap(), reviewed);
+  }
+
+  #[test]
+  fn approval_reserves_only_its_owner_without_using_a_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut t = job(root, Some("node"));
+    t["status"] = json!("waiting_approval");
+    workspace::save(root, &t).unwrap();
+    let reserved = super::super::reservations(root).unwrap();
+    assert_eq!(reserved["running"], 0);
+    assert!(super::super::check_reservation(&reserved, "owner").is_err());
+    assert!(super::super::check_reservation(&reserved, "other").is_ok());
   }
 
   #[test]

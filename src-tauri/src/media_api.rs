@@ -208,7 +208,7 @@ fn upload(root: &Path, caller: &str, args: &Value) -> Out {
   )
 }
 
-fn grant(root: &Path, caller: &str, id: &str) -> Out {
+fn grant(root: &Path, caller: &str, id: &str) -> Result<(Value, PathBuf), String> {
   let a = asset(root, id)?;
   if a["sourceKind"] != "api_reference"
     || a["sourceId"] != hash(caller)
@@ -216,8 +216,7 @@ fn grant(root: &Path, caller: &str, id: &str) -> Out {
   {
     return Err(MISSING.into());
   }
-  path(root, id)?;
-  Ok(a)
+  Ok((a, path(root, id)?))
 }
 
 /// Resolve REST reference objects or MCP inline files for muse_chat.
@@ -247,11 +246,11 @@ pub fn references(
         if item.is_object() {
           only(item, &["reference_id"])?;
         }
-        let a = grant(root, caller, id)?;
+        let (a, file) = grant(root, caller, id)?;
         if a["sizeBytes"].as_u64().is_none_or(|n| n > MAX as u64) {
           return Err("附件过大".into());
         }
-        let bytes = fs::read(path(root, id)?).map_err(|_| MISSING)?;
+        let bytes = fs::read(file).map_err(|_| MISSING)?;
         (
           field(&a, "name").to_owned(),
           field(&a, "mimeType").to_owned(),
@@ -440,7 +439,7 @@ fn job(root: &Path, caller: &str, t: &Value) -> Out {
     if !linked(t, &a) {
       continue;
     }
-    let file = path(root, id).ok();
+    let file = asset_library::metadata_path(&root.join("asset_library"), id).ok();
     let duration = if t["kind"] == "video" {
       file.as_deref().and_then(duration_ms)
     } else {
@@ -616,7 +615,7 @@ fn refs(root: &Path, caller: &str, args: &Value) -> Result<Vec<String>, String> 
     .iter()
     .map(|id| {
       let id = id.as_str().ok_or(MISSING)?;
-      if !field(&grant(root, caller, id)?, "mimeType").starts_with("image/") {
+      if !field(&grant(root, caller, id)?.0, "mimeType").starts_with("image/") {
         return Err("Studio 只支持参考图".into());
       }
       Ok(id.to_owned())
@@ -1194,7 +1193,11 @@ mod tests {
     assert!(refs(root, "alpha", &json!({"reference_id":id})).is_err());
     asset_library::handle(root, "asset_trash", json!({"id":id})).unwrap();
     assert!(references(root, "alpha", &input).is_err());
-    assert!(grant(root, "beta", field(&b, "reference_id")).is_ok());
+    let other = field(&b, "reference_id");
+    assert!(grant(root, "beta", other).is_ok());
+    fs::write(path(root, other).unwrap(), b"y").unwrap();
+    assert!(grant(root, "beta", other).is_err());
+    assert!(references(root, "beta", &json!({"attachments":[other]})).is_err());
   }
   #[test]
   fn path_parameters_are_not_attachments() {

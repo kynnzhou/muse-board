@@ -141,6 +141,21 @@ try {
   await button("移除参考图").waitFor();
   assert.equal((await requests()).length, 0);
   assert.equal(await page.evaluate(() => sessionStorage.getItem("muse-board.studio.references.v1")), null);
+  await page.evaluate(() => localStorage.setItem("muse-board.studio.draft.v1", JSON.stringify({
+    pool: [], project: "", prompt: "draft", kind: "image", repeat: "1", refs: ["1", "2", "3", "4", "5", "6"], rows: [], raw: "",
+  })));
+  await click("载入草稿");
+  // Reloading the fixture empties its archive. Upload one image from the batch tab for reuse.
+  await click("批量");
+  await page.locator('input[type=file][multiple]').setInputFiles({ name: "extra.png", mimeType: "image/png", buffer: Buffer.from(base64, "base64") });
+  await button("上传参考图").waitFor();
+  await click("素材与产物");
+  assert.ok(await button("用作参考").isDisabled());
+  await click("创作");
+  await button("移除参考图").first().click();
+  await click("素材与产物");
+  await click("用作参考");
+  assert.equal(await button("移除参考图").count(), 6);
   assert.deepEqual(errors, []);
   console.log("Studio UI passed: draft, row repair, responsive layout, reference, explicit selection, two-step extension, CSV, restart, resume, cancel, download-only, preview, library handoff");
 } finally { await browser.close(); }

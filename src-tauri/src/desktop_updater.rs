@@ -241,15 +241,15 @@ fn verify_version(actual: &str, expected: &str) -> Result<(), String> {
 }
 async fn ensure_idle(app: &AppHandle) -> Result<(), String> {
   use crate::storage::GroupReplyStatus::*;
-  let state = app
-    .state::<Arc<crate::session_manager::SessionManager>>()
-    .get_snapshot()
-    .await;
-  if state
+  let manager = app.state::<Arc<crate::session_manager::SessionManager>>();
+  let state = manager.get_snapshot().await;
+  let reserved = crate::workspace::reservations(&manager.app_data_dir().await)?;
+  if reserved["accounts"].as_array().is_none_or(|ids| !ids.is_empty()) || state
     .group_chats
     .iter()
     .flat_map(|g| &g.messages)
     .chain(state.cue_direct_chats.iter().flat_map(|c| &c.messages))
+    .chain(state.cue_direct_chats.iter().flat_map(|c| &c.archived_topics).flat_map(|t| &t.messages))
     .any(|m| matches!(m.status, Queued | Sending | Streaming | WaitingApproval))
   {
     return Err("还有任务执行中或正在等待审批，请处理完再安装".into());
@@ -295,6 +295,8 @@ pub async fn download_and_install_update(
       }) {
         return Err("请从已安装的 Muse Board.app 中更新".into());
       }
+      // Prevent a new workspace dispatch between the final check and installation.
+      let _dispatch = crate::workspace::GATE.lock().await;
       if let Err(message) = ensure_idle(app).await {
         return Ok(InstallUpdateOutcome {
           status: "busy".into(),

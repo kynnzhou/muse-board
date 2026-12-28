@@ -15,7 +15,8 @@ import {
   UsersRound,
   X,
 } from "lucide-react";
-import { getLanguage, tBackend } from "../i18n";
+import { getLanguage } from "../i18n";
+import { productionMessage, text } from "./productionLanguage";
 import { Button } from "./Button";
 import {
   libraryStore,
@@ -50,7 +51,6 @@ type Props = {
   accounts: { uuid: string; alias: string }[];
   dispatch: (employeeId: string, prompt: string, revision: number, autonomous: boolean) => Promise<void>;
 };
-const text = (zh: string, en: string) => getLanguage() === "en" ? en : zh;
 const titles = () => ({
   remote: text("远程档案", "Remote profile"),
   create: text("新建员工", "New employee"),
@@ -84,30 +84,8 @@ const englishLabels: Record<string, string> = {
   保留当前内容: "Keep current", 补入: "Add", 不补入: "Skip", 新增: "Add", 移除: "Remove", 修改: "Update",
 };
 const label = (zh: string) => text(zh, englishLabels[zh] ?? zh);
-const employeeErrors: Record<string, string> = {
-  "有未完成的档案迁移，请先重试或撤销": "Retry or undo the unfinished transfer first.",
-  "回读校验未通过，请核对档案": "Read-back verification failed. Check the profile.",
-  "员工档案已变更，请重新预览": "The profile changed. Refresh and preview again.",
-  "请先登录目标 Muse 账号": "Sign in to the target Muse account first.",
-  "目标账号已被其他员工绑定": "The target account is linked to another employee.",
-  "请先处理相关账号的未完成或待核对任务": "Resolve unfinished tasks and pending reviews on these accounts first.",
-  "版本已更新，不能覆盖当前档案": "The version changed. The current profile cannot be overwritten.",
-  "没有待处理的迁移": "No transfer pending.",
-  "只能撤销最近且未被修改的迁移": "Only the latest unchanged transfer can be undone.",
-  "原账号已绑定其他员工": "The original account is linked to another employee.",
-  "预览后档案发生变化，请重新核对": "The profile changed after preview. Review it again.",
-  "本机有未同步的编辑，请先在员工页预览差异": "Local edits have not synced. Preview changes first.",
-  "自动换绑没有可迁移文件或存在同名冲突，请人工核对": "Auto-switch paused. Check for matching file conflicts or an empty transfer.",
-  "操作无效或版本已变化，请刷新": "Invalid operation or stale version. Refresh the employee list.",
-  "有档案正在同步，请稍后重试": "A profile is syncing. Try again later.",
-};
 function employeeError(error: unknown) {
-  const message = error instanceof Error ? error.message : String(error);
-  if (getLanguage() !== "en") return message;
-  if (Object.hasOwn(employeeErrors, message)) return employeeErrors[message];
-  return tBackend(message)
-    .replace(/^远端文件已变更，请核对 /, "Remote file changed. Check ")
-    .replace(/^写入 (.+) 失败: /, "Failed to write $1. ");
+  return error instanceof Error ? error.message : String(error);
 }
 function binary(e: Employee, path: string) {
   return Object.hasOwn(e.binaryFiles ?? {}, path);
@@ -121,7 +99,7 @@ function automation(e: Employee) {
     e.syncEnabled ? text("定期同步已开启", "Scheduled sync on") : text("定期同步已关闭", "Scheduled sync off")].join(" · ");
 }
 async function download(e: Employee, snapshotId?: string) {
-  const { data } = await employees.exportZip(e.id, snapshotId);
+  const { data } = await employees.exportZip(e, snapshotId);
   const url = URL.createObjectURL(zipBlob(data));
   const a = document.createElement("a");
   a.download = e.handle + (snapshotId ? "-snapshot" : "") + ".zip";
@@ -149,7 +127,7 @@ export function Employees({ accounts, dispatch }: Props) {
         if (active) setList(rows);
       })
       .catch((err) => {
-        if (active) fail(tBackend(String(err)));
+        if (active) fail(employeeError(err));
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -213,10 +191,10 @@ export function Employees({ accounts, dispatch }: Props) {
             </Button>
           </div>
         </div>
-        {error && <p role="alert">{error} · {text("请刷新员工列表", "Refresh the employee list")}</p>}
+        {error && <p role="alert">{productionMessage(error)} · {text("请刷新员工列表", "Refresh the employee list")}</p>}
         {notice && (
           <p role="status" className="emp-ok">
-            {notice}
+            {productionMessage(notice)}
           </p>
         )}
         {loading ? (
@@ -367,7 +345,7 @@ export function Employees({ accounts, dispatch }: Props) {
                         </span>
                         <small>
                           {binary(current, path) ? text("二进制 · 只读", "Binary · read only") : exists
-                            ? current.files[path].length + text(" 字符", " chars")
+                            ? current.files[path].length + text(" 字符", current.files[path].length === 1 ? " char" : " chars")
                             : text("新建", "Create")}
                         </small>
                       </button>
@@ -432,6 +410,7 @@ function EmployeeDialog({
     }
   };
   const fresh = kind === "create" || kind === "import";
+  const fileCount = kind === "export" ? profilePaths(e).length : 0;
   return (
     <Dialog.Root
       open
@@ -479,7 +458,7 @@ function EmployeeDialog({
               <Button
                 disabled={inputValue !== e.name}
                 onClick={() =>
-                  run(() => employees.remove(e, inputValue), text("员工已删除", "Employee deleted"))
+                  run(() => employees.remove(e, inputValue), "员工已删除")
                 }
               >
                 {text("确认删除", "Confirm deletion")}
@@ -513,7 +492,7 @@ function EmployeeDialog({
                   !inputValue.trim() || !accounts.some((a) => a.uuid === e.accountId)
                 }
                 onClick={() =>
-                  run(() => dispatch(e.id, [inputValue.trim(), ...included.map(name => name + "\n" + e.files[name])].join("\n\n"), e.revision, autonomous), text("已提交任务", "Task submitted"))
+                  run(() => dispatch(e.id, [inputValue.trim(), ...included.map(name => name + "\n" + e.files[name])].join("\n\n"), e.revision, autonomous), "已提交任务")
                 }
               >
                 {text("确认派发", "Confirm assignment")}
@@ -526,7 +505,7 @@ function EmployeeDialog({
                 {text("恢复上次换绑前的本机账号绑定和整份档案。换绑后所做的编辑会先保存到快照，不会改动远端账号。", "Restore the previous local link and full profile. Edits are saved to a snapshot first. Remote accounts stay unchanged.")}
               </p>
               <Button
-                onClick={() => run(() => employees.undo(e), text("已撤销换绑", "Local switch undone"))}
+                onClick={() => run(() => employees.undo(e), "已撤销换绑")}
               >
                 {text("确认撤销换绑", "Undo local switch")}
               </Button>
@@ -544,7 +523,7 @@ function EmployeeDialog({
               </label>
               {file && (
                 <p>
-                  {file.name} · {file.size.toLocaleString()} {text("字节", "bytes")}
+                  {file.name} · {file.size.toLocaleString(getLanguage())} {text("字节", file.size === 1 ? "byte" : "bytes")}
                   {file.size > 70 * 1024 * 1024 ? text(" · 超过 70 MiB 上限", " · Exceeds the 70 MiB limit") : ""}
                 </p>
               )}
@@ -570,7 +549,7 @@ function EmployeeDialog({
                         zipData(new Uint8Array(await file.arrayBuffer())),
                         inputValue,
                       ),
-                    text("已从 ZIP 新建员工", "Employee imported from ZIP"),
+                    "已从 ZIP 新建员工",
                   )
                 }
               >
@@ -581,12 +560,12 @@ function EmployeeDialog({
           {kind === "export" && (
             <>
               <p>
-                {text(`导出当前本机员工资料和 ${profilePaths(e).length} 份文件。档案可能包含私人信息，请妥善保管。`,
-                  `Export this local profile and ${profilePaths(e).length} files. Keep this archive private.`)}
+                {text(`导出当前本机员工资料和 ${fileCount} 份文件。档案可能包含私人信息，请妥善保管。`,
+                  `Export this local profile and ${fileCount} ${fileCount === 1 ? "file" : "files"}. Keep this archive private.`)}
               </p>
               <Button
                 variant="primary"
-                onClick={() => run(() => download(e), text("已发起 ZIP 下载", "ZIP download started"))}
+                onClick={() => run(() => download(e), "已发起 ZIP 下载")}
               >
                 {text("下载 ZIP", "Download ZIP")}
               </Button>
@@ -609,7 +588,7 @@ function EmployeeDialog({
           )}
         </fieldset>
         {busy && <p role="status">{text("正在处理…", "Working…")}</p>}
-        {error && <p role="alert">{error}</p>}
+        {error && <p role="alert">{productionMessage(error)}</p>}
       </Dialog.Content>
     </Dialog.Root>
   );
@@ -720,7 +699,7 @@ function Profile({ e, run, accounts, list }: {
               e
                 ? employees.update(e, { ...data, autoSwap, autoTargets, syncEnabled, swapMode })
                 : employees.create(data),
-            e ? text("员工资料已保存", "Employee saved") : text("员工已创建", "Employee created"),
+            e ? "员工资料已保存" : "员工已创建",
           )
         }
       >
@@ -755,12 +734,12 @@ function FileEditor({
     fail("");
     try {
       const current = (await employees.list()).find((row) => row.id === e.id);
-      if (!current) throw Error(text("员工已删除", "Employee deleted"));
+      if (!current) throw Error("员工已删除");
       setBase(current);
       remove(false);
-      if (current.revision === base.revision) fail(text("当前已是最新版本。", "Already up to date."));
+      if (current.revision === base.revision) fail("当前已是最新版本。");
     } catch (err) {
-      fail(tBackend(String(err)));
+      fail(employeeError(err));
     } finally {
       setComparing(false);
     }
@@ -771,7 +750,7 @@ function FileEditor({
     else files[target] = body;
     run(
       () => employees.update(base, { files }),
-      removing ? text("文件已移除，原档案已备份", "File removed and previous profile backed up") : text("已保存文件并备份原档案", "File saved and previous profile backed up"),
+      removing ? "文件已移除，原档案已备份" : "已保存文件并备份原档案",
     );
   }
   return (
@@ -825,7 +804,7 @@ function FileEditor({
           <pre>{base.files[target] ?? text("该文件不存在", "File does not exist")}</pre>
         </div>
       )}
-      {problem && <p role="status">{problem}</p>}
+      {problem && <p role="status">{productionMessage(problem)}</p>}
       {target.startsWith("config/") ? (
         <p>{text("设置文件仅供备份。", "Settings are for backup only.")}</p>
       ) : (
@@ -903,7 +882,7 @@ function RemotePanel({ e, accounts, list, run, writeError }: PanelProps & { list
     }
   }, message);
   if (error) return <>
-    <p role="alert">{error}</p>
+    <p role="alert">{productionMessage(error)}</p>
     <Button onClick={refreshStatus}>{text("重新读取状态", "Reload status")}</Button>
   </>;
   if (!status) return <p role="status">{text("正在读取远程操作状态…", "Checking remote status…")}</p>;
@@ -925,9 +904,9 @@ function RemotePanel({ e, accounts, list, run, writeError }: PanelProps & { list
             {status.reason === "login" && text(" · 登录失效", " · Login expired")}
             {status.reason === "quota" && text(" · 额度用尽", " · Quota exhausted")}
           </p>}
-          {status.error && employeeError(status.error) !== writeError && <p role="alert">{employeeError(status.error)}</p>}
+          {status.error && status.error !== writeError && <p role="alert">{productionMessage(status.error)}</p>}
           {status.pending && (
-            <Button onClick={() => write(() => employees.remoteRetry(e), text("远程重试已完成", "Remote retry completed"))}>
+            <Button onClick={() => write(() => employees.remoteRetry(e), "远程重试已完成")}>
               {text("重试未完成的写入", "Retry unfinished write")}
             </Button>
           )}
@@ -938,7 +917,7 @@ function RemotePanel({ e, accounts, list, run, writeError }: PanelProps & { list
                 {text("撤销会恢复写入前的目标文件、本机档案和绑定。新建的主档案只能清空内容，无法删除。请核对目标后再确认。",
                   "Undo restores affected target files, the local profile and the previous link. New home files can only be emptied, not deleted. Check the target before confirming.")}
               </p>
-              <Button onClick={() => write(() => employees.remoteUndo(e), text("远程写入已撤销", "Remote write undone"))}>
+              <Button onClick={() => write(() => employees.remoteUndo(e), "远程写入已撤销")}>
                 {text("确认撤销远程写入", "Confirm remote undo")}
               </Button>
             </details>
@@ -1006,7 +985,7 @@ function RemoteReview({ e, accounts, options, run }: PanelProps & { options: Rem
   const account = accountName(accounts, accountId);
   const verbs = { add: text("新增", "Add"), update: text("修改", "Update"), delete: text("删除", "Delete") };
   const confirm = { pull: text("确认拉取", "Confirm pull"), push: text("确认写回", "Confirm push"), swap: text("确认写入并换绑", "Confirm write and switch") };
-  const success = { pull: text("已拉取档案", "Profile pulled"), push: text("已写回绑定账号", "Profile pushed"), swap: text("已写入并换绑", "Profile written and account switched") };
+  const success = { pull: "已拉取档案", push: "已写回绑定账号", swap: "已写入并换绑" };
   return (
     <>
       <strong>{operation === "pull" ? account + " → " + local : local + " → " + account}</strong>
@@ -1020,7 +999,7 @@ function RemoteReview({ e, accounts, options, run }: PanelProps & { options: Rem
       <Button disabled={loading} onClick={review}>
         {loading ? text("正在读取…", "Reading…") : text("预览差异", "Preview changes")}
       </Button>
-      {error && <p role="alert">{error}</p>}
+      {error && <p role="alert">{productionMessage(error)}</p>}
       {preview && <>
         <strong role="status">{preview.changes.length
           ? text("文件变更", "File changes") + " · " + preview.changes.length
@@ -1062,13 +1041,13 @@ function HistoryPanel({
         if (active) setHistory(rows);
       })
       .catch((err) => {
-        if (active) fail(tBackend(String(err)));
+        if (active) fail(employeeError(err));
       });
     return () => {
       active = false;
     };
   }, [e.id]);
-  if (error) return <p role="alert">{error}</p>;
+  if (error) return <p role="alert">{productionMessage(error)}</p>;
   if (!history) return <p role="status">{text("正在读取快照…", "Loading snapshots…")}</p>;
   const account = (id: string | null) => accountName(accounts, id);
   const owner = (id: string) =>
@@ -1166,7 +1145,7 @@ function HistoryPanel({
           onClick={() =>
             run(
               () => employees.swap(e, target || null, target ? mode : "merge"),
-              target ? text("已更新本机绑定", "Local link updated") : text("已解除绑定", "Account unlinked"),
+              target ? "已更新本机绑定" : "已解除绑定",
             )
           }
         >
@@ -1183,6 +1162,7 @@ function HistoryPanel({
   if (!snapshot)
     return <p>{text("暂无快照。修改资料或换绑前会自动备份，保留最近 30 份。", "No snapshots yet. The last 30 backups before edits and switches are kept.")}</p>;
   const old = snapshot.employee;
+  const fileCount = profilePaths(old).length;
   const diff = profileChanges(e, old);
   const other = old.accountId && owner(old.accountId);
   return (
@@ -1211,7 +1191,7 @@ function HistoryPanel({
         {" · "}{old.autoTargets.map(account).join(", ")}
       </p>}
       <p>
-        {account(e.accountId)} → {account(old.accountId)} · {profilePaths(old).length} {text("份文件", "files")} · {diff.length} {text("处变更", "changes")}
+        {account(e.accountId)} → {account(old.accountId)} · {fileCount} {text("份文件", fileCount === 1 ? "file" : "files")} · {diff.length} {text("处变更", diff.length === 1 ? "change" : "changes")}
       </p>
       <div>
         {diff.map((c) => (
@@ -1233,7 +1213,7 @@ function HistoryPanel({
       <div className="emp-row">
         <Button
           onClick={() =>
-            run(() => download(e, snapshot.snapshotId), text("已发起快照下载", "Snapshot download started"))
+            run(() => download(e, snapshot.snapshotId), "已发起快照下载")
           }
         >
           {text("导出快照 ZIP", "Export snapshot ZIP")}
@@ -1244,7 +1224,7 @@ function HistoryPanel({
           onClick={() =>
             run(
               () => employees.restore(e, snapshot.snapshotId),
-              text("已恢复本机快照", "Local snapshot restored"),
+              "已恢复本机快照",
             )
           }
         >
@@ -1321,13 +1301,13 @@ function TeamFiles({
         if (active) setLib(l);
       })
       .catch((err) => {
-        if (active) fail(tBackend(String(err)));
+        if (active) fail(employeeError(err));
       });
     return () => {
       active = false;
     };
   }, [uuid]);
-  if (error) return <p role="alert">{error}</p>;
+  if (error) return <p role="alert">{productionMessage(error)}</p>;
   if (!lib) return <p role="status">{text("正在读取团队资料…", "Loading team files…")}</p>;
   const rows = transfers(e.files, lib, into).filter(r => !binary(e, r.path));
   const chosen = rows.filter((r) => paths.includes(r.path));
@@ -1345,7 +1325,7 @@ function TeamFiles({
     if (lib)
       await libraryStore(uuid, {
         from: lib.revision,
-        next: exportTeam(lib, chosen, e.handle),
+        next: exportTeam(lib, chosen, e.handle, text("来自员工 @", "From employee @")),
       });
   }
   return (
@@ -1419,7 +1399,7 @@ function TeamFiles({
           variant="primary"
           disabled={!chosen.length}
           onClick={() =>
-            run(apply, into ? text("已导入团队资料", "Team files imported") : text("已保存到团队资料", "Saved to team files"))
+            run(apply, into ? "已导入团队资料" : "已保存到团队资料")
           }
         >
           {into ? text("导入员工档案", "Import to employee") : text("导出到团队", "Export to team")} ({chosen.length})

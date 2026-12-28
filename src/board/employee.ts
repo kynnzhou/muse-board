@@ -84,10 +84,10 @@ export const employees = {
       "employee_import",
       name.trim() ? { data, name: name.trim() } : { data },
     ),
-  exportZip: (id: string, snapshotId?: string) =>
+  exportZip: (e: Employee, snapshotId?: string) =>
     request<{ data: string }>(
       "employee_export",
-      snapshotId ? { id, snapshotId } : { id },
+      snapshotId ? { id: e.id, snapshotId } : version(e),
     ),
 };
 
@@ -167,10 +167,10 @@ export function importTeam(files: Employee["files"], rows: Transfer[]) {
   }
   return next;
 }
-export function exportTeam(lib: Library, rows: Transfer[], handle: string) {
+export function exportTeam(lib: Library, rows: Transfer[], handle: string, source = "来自员工 @") {
   return rows.reduce(
     (next, row) =>
-      append(next, row.kind, row.name, row.body, "来自员工 @" + handle),
+      append(next, row.kind, row.name, row.body, source + handle),
     lib,
   );
 }

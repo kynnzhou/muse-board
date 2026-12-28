@@ -6,6 +6,7 @@ import {
 } from "lucide-react";
 import { Button } from "./Button";
 import { getLanguage } from "../i18n";
+import { productionMessage, text } from "./productionLanguage";
 import { blankRow, checkRow, maxJobs, parseRows, promptError, type Kind, type Row } from "./studioImport";
 import {
   active, exportBatch, labels, makeBatch, matchesJob, queueKey, referenceKey, restoreQueue, StudioQueue,
@@ -21,10 +22,18 @@ const isImage = (a: Asset) => a.mimeType.startsWith("image/");
 const canReference = (a: Asset) => imageTypes.includes(a.mimeType) && a.sizeBytes <= 20 * 1024 * 1024;
 const isVideo = (a: Asset) => a.mimeType.startsWith("video/");
 const assetName = (a: Asset) => a.name + " · " + a.id.slice(-8);
-const accountName = (accounts: Accounts, id: string) => accounts.find(a => a.uuid === id)?.alias || id || "自动";
+const accountName = (accounts: Accounts, id: string) => accounts.find(a => a.uuid === id)?.alias || id || text("自动", "Auto");
 const report = (e: unknown) => e instanceof Error ? e.message : String(e);
 type Run = (action: () => unknown) => void;
-const text = (zh: string, en: string) => getLanguage() === "en" ? en : zh;
+const englishStatuses: Record<keyof typeof labels, string> = {
+  queued: "Queued", submitting: "Submitting", submitted: "Submitted", running: "Generating",
+  waiting_approval: "Awaiting approval", needs_review: "Needs review", download_pending: "Pending download",
+  done: "Archived", failed: "Failed", cancelled: "Cancelled",
+};
+function statusLabel(status: string) {
+  const key = status as keyof typeof labels;
+  return Object.hasOwn(labels, key) ? text(labels[key], englishStatuses[key]) : status;
+}
 
 function Pages<T>({ items, render }: { items: T[]; render: (x: T, i: number) => ReactNode }) {
   const [page, setPage] = useState(0);
@@ -32,24 +41,24 @@ function Pages<T>({ items, render }: { items: T[]; render: (x: T, i: number) => 
   const current = Math.max(0, Math.min(last, page));
   return <>
     {last > 0 && <div className="st-bar">
-      <Button disabled={!current} onClick={() => setPage(current - 1)}>上一页</Button>
+      <Button disabled={!current} onClick={() => setPage(current - 1)}>{text("上一页", "Previous")}</Button>
       {current + 1} / {last + 1}
-      <Button disabled={current === last} onClick={() => setPage(current + 1)}>下一页</Button>
+      <Button disabled={current === last} onClick={() => setPage(current + 1)}>{text("下一页", "Next")}</Button>
     </div>}
     {items.slice(current * 20, current * 20 + 20).map((x, i) => render(x, current * 20 + i))}
   </>;
 }
 
 function KindSelect({ value, change }: { value: string; change: (kind: Kind) => void }) {
-  return <select aria-label="生成类型" value={value} onChange={e => change(e.target.value as Kind)}>
+  return <select aria-label={text("生成类型", "Output type")} value={value} onChange={e => change(e.target.value as Kind)}>
     {value !== "image" && value !== "video" && <option disabled value={value}>{value}</option>}
-    <option value="image">图片</option><option value="video">视频</option>
+    <option value="image">{text("图片", "Image")}</option><option value="video">{text("视频", "Video")}</option>
   </select>;
 }
 
 function ImageSelect({ images, value, choose }: { images: Asset[]; value: string; choose: (id: string) => void }) {
-  return <select aria-label="参考图" value={value} onChange={e => choose(e.target.value)}>
-    <option value="">选择参考图</option>
+  return <select aria-label={text("参考图", "Reference image")} value={value} onChange={e => choose(e.target.value)}>
+    <option value="">{text("选择参考图", "Choose a reference image")}</option>
     {value && !images.some(a => a.id === value) && <option value={value}>{value}</option>}
     {images.map(a => <option key={a.id} value={a.id}>{assetName(a)}</option>)}
   </select>;
@@ -80,12 +89,12 @@ async function upload(file: File) {
 function Delivery({ asset, run }: { asset: Asset; run: Run }) {
   const [url, setUrl] = useState("");
   return <>
-    {asset.sizeBytes <= 20 * 1024 * 1024 && <Button onClick={() => run(async () =>
-      setUrl(url ? "" : await workspace<string>("asset_preview", { id: asset.id })))}>{url ? "收起预览" : "预览"}</Button>}
+    {asset.sizeBytes <= 20 * 1024 * 1024 && [...imageTypes, "image/gif", "video/mp4", "video/webm"].includes(asset.mimeType) && <Button onClick={() => run(async () =>
+      setUrl(url ? "" : await workspace<string>("asset_preview", { id: asset.id })))}>{url ? text("收起预览", "Hide preview") : text("预览", "Preview")}</Button>}
     <Button onClick={() => run(async () => {
       await workspace("asset_export", { id: asset.id });
       await workspace("asset_reveal_export", {});
-    })}><Download />下载副本</Button>
+    })}><Download />{text("下载副本", "Download copy")}</Button>
     {url && (isImage(asset) ? <img className="st-preview" alt={asset.name} src={url} /> : <video className="st-preview" controls src={url} />)}
   </>;
 }
@@ -102,23 +111,23 @@ function downloadCsv(batch: Batch) {
 function Review({ batch, job, queue, run }: { batch: Batch; job: Job; queue: StudioQueue; run: Run }) {
   const [tasks, setTasks] = useState<Task[]>();
   const [id, setId] = useState("");
-  if (job.taskId) return <Button onClick={() => run(() => queue.check(batch, job))}>重新核对</Button>;
+  if (job.taskId) return <Button onClick={() => run(() => queue.check(batch, job))}>{text("重新核对", "Check again")}</Button>;
   return <div className="st-stack">
     <div className="st-bar">
       <Button onClick={() => run(async () => {
         const list = await workspace<Task[]>("task_list", {});
         setTasks(list.filter(t => matchesJob(job, t, batch) && !queue.batches.some(b => b.jobs.some(j => j.taskId === t.id))));
         setId("");
-      })}>查找对应任务</Button>
-      <small>请求 {job.requestId} · 核对前不会重发</small>
+      })}>{text("查找对应任务", "Find matching tasks")}</Button>
+      <small>{text(`请求 ${job.requestId} · 核对前不会重发`, `Request ${job.requestId} · Will not resend until verified`)}</small>
     </div>
     {tasks && (tasks.length ? <div className="st-bar">
-      <select aria-label="待关联任务" value={id} onChange={e => setId(e.target.value)}>
-        <option value="">请核对账号和任务编号</option>
-        {tasks.map(t => <option key={t.id} value={t.id}>{t.accountId} · {t.id} · {t.status}</option>)}
+      <select aria-label={text("待关联任务", "Task to link")} value={id} onChange={e => setId(e.target.value)}>
+        <option value="">{text("请核对账号和任务编号", "Check the account and task ID")}</option>
+        {tasks.map(t => <option key={t.id} value={t.id}>{t.accountId} · {t.id} · {statusLabel(t.status)}</option>)}
       </select>
-      <Button disabled={!id} onClick={() => run(() => queue.check(batch, job, id))}>确认关联</Button>
-    </div> : <small>暂无匹配任务，请在原会话核对后再查询。</small>)}
+      <Button disabled={!id} onClick={() => run(() => queue.check(batch, job, id))}>{text("确认关联", "Confirm link")}</Button>
+    </div> : <small>{text("暂无匹配任务，请在原会话核对后再查询。", "No matching tasks. Check the original conversation before searching again.")}</small>)}
   </div>;
 }
 
@@ -149,10 +158,10 @@ function Pending({ queue, accounts, run, refresh }: { queue: StudioQueue; accoun
     {rows?.map(t => <div className="st-card st-stack" key={t.id}>
       <strong>{accountName(accounts, t.accountId)} · {t.id}</strong>
       <p>{t.prompt}</p>
-      {t.approval && <p>{t.approval.summary}</p>}
+      {t.approval && <p>{productionMessage(t.approval.summary)}</p>}
       <div className="st-bar">
         {t.approval?.options.filter(o => !/always/i.test(o.decision)).map(o =>
-          <Button key={o.decision} disabled={busy} onClick={() => recover(t, o.decision)}>{o.label}</Button>)}
+          <Button key={o.decision} disabled={busy} onClick={() => recover(t, o.decision)}>{productionMessage(o.label)}</Button>)}
         {!!t.downloadPending?.length && <Button disabled={busy} onClick={() => recover(t)}>{text("仅重新下载", "Retry download only")}</Button>}
       </div>
     </div>)}
@@ -167,25 +176,25 @@ function QueueView({ queue, accounts, assets, run, pick, reuse }: {
   const [filter, setFilter] = useState("");
   const [duration, setDuration] = useState("");
   const b = queue.batches.find(x => x.id === id) ?? queue.batches[0];
-  if (!b) return <p className="st-muted">还没有创作任务。填写提示词或导入批次后，在这里跟踪进度。</p>;
+  if (!b) return <p className="st-muted">{text("还没有创作任务。填写提示词或导入批次后，在这里跟踪进度。", "No tasks yet. Enter a prompt or import a batch to track progress here.")}</p>;
   const next = b.jobs.findIndex(j => j.status === "queued");
   const prev = b.jobs[next - 1];
   const latest = b.jobs.filter(j => j.status === "done").at(-1);
   const missing = b.accounts.filter(a => !accounts.some(x => x.uuid === a));
   return <div className="st-stack">
     <div className="st-bar">
-      <select aria-label="历史批次" value={b.id} onChange={e => { setId(e.target.value); setFilter(""); setDuration(""); }}>
+      <select aria-label={text("历史批次", "Batch history")} value={b.id} onChange={e => { setId(e.target.value); setFilter(""); setDuration(""); }}>
         {queue.batches.map(x => <option key={x.id} value={x.id}>
-          {x.project || x.jobs[0].prompt.slice(0, 18)} · {new Date(x.created).toLocaleString()} · {x.id.slice(-6)}
+          {x.project || x.jobs[0].prompt.slice(0, 18)} · {new Date(x.created).toLocaleString(getLanguage())} · {x.id.slice(-6)}
         </option>)}
       </select>
       {next >= 0 && <>
         <Button onClick={() => run(() => queue.pause(b.id, !b.paused))}>
-          {b.paused ? <><Play />继续排队</> : <><Pause />暂停排队</>}
+          {b.paused ? <><Play />{text("继续排队", "Resume queue")}</> : <><Pause />{text("暂停排队", "Pause queue")}</>}
         </Button>
-        <Button onClick={() => run(() => queue.cancelRemaining(b.id))}>取消剩余</Button>
+        <Button onClick={() => run(() => queue.cancelRemaining(b.id))}>{text("取消剩余", "Cancel remaining")}</Button>
       </>}
-      <Button onClick={() => downloadCsv(b)}><Download />导出 CSV</Button>
+      <Button onClick={() => downloadCsv(b)}><Download />{text("导出 CSV", "Export CSV")}</Button>
       {b.jobs.some(j => j.status === "failed") && <Button onClick={() => run(() => queue.retry(b.id))}><RotateCcw />{text("只重试失败项", "Retry failed only")}</Button>}
       {b.chain && b.jobs.some(j => j.status === "cancelled" && !j.taskId) &&
         <Button disabled={b.jobs.some(active)} onClick={() => run(() => queue.resumeChain(b.id))}>{text("继续未提交的续接步骤", "Resume unsent steps")}</Button>}
@@ -194,69 +203,72 @@ function QueueView({ queue, accounts, assets, run, pick, reuse }: {
           const ids = new Set(b.jobs.filter(j => j.status === "done").flatMap(j => j.assetIds));
           for (const id of ids) await workspace("asset_export", { id });
           await workspace("asset_reveal_export", {});
-        })}><Download />导出成品并打开目录</Button>}
+        })}><Download />{text("导出成品并打开目录", "Export results and open folder")}</Button>}
     </div>
     <div className="st-bar">
-      <Button variant="link" aria-pressed={!filter} onClick={() => setFilter("")}>全部 {b.jobs.length}</Button>
-      {Object.entries(labels).map(([key, label]) => {
+      <Button variant="link" aria-pressed={!filter} onClick={() => setFilter("")}>{text("全部", "All")} {b.jobs.length}</Button>
+      {Object.keys(labels).map(key => {
         const n = b.jobs.filter(j => j.status === key).length;
         return n > 0 && <Button key={key} variant="link" aria-pressed={filter === key}
-          onClick={() => setFilter(key)}>{label} {n}</Button>;
+          onClick={() => setFilter(key)}>{statusLabel(key)} {n}</Button>;
       })}
     </div>
-    {next >= 0 && <small>{b.paused ? "已暂停新派发，仍会查询在途任务。" : "离开创作工作台后，未派发任务将暂停。返回队列可继续。"}</small>}
-    {filter && !b.jobs.some(j => j.status === filter) && <p>当前状态下已无任务，请切回全部查看。</p>}
-    {missing.length > 0 && <p role="alert">账号不可用，固定任务不会改派 · {missing.join("、")}</p>}
-    {b.selected && <p>已采用 {b.selected.assetId} · 来源任务 {b.selected.taskId}，其余候选保留为草稿。</p>}
-    {b.chain && <p>原片任务 {b.chain.taskId} · {b.chain.target ? "目标约 " + b.chain.target + " 秒" : b.chain.steps + " 步续接"}</p>}
+    {next >= 0 && <small>{b.paused ? text("已暂停新派发，仍会查询在途任务。", "The queue is paused. Tasks in progress are still being checked.") : text("离开创作工作台后，未派发任务将暂停。返回队列可继续。", "Leaving Creative Studio pauses unsent tasks. Return to the queue to resume them.")}</small>}
+    {filter && !b.jobs.some(j => j.status === filter) && <p>{text("当前状态下已无任务，请切回全部查看。", "No tasks have this status. Select All to see every task.")}</p>}
+    {missing.length > 0 && <p role="alert">{text("账号不可用，固定任务不会改派", "Accounts unavailable. Assigned tasks will not be reassigned.")} · {missing.join(text("、", ", "))}</p>}
+    {b.selected && <p>{text(`已采用 ${b.selected.assetId} · 来源任务 ${b.selected.taskId}，其余候选保留为草稿。`,
+      `Selected ${b.selected.assetId} from task ${b.selected.taskId}. Other candidates remain drafts.`)}</p>}
+    {b.chain && <p>{text("原片任务", "Source task")} {b.chain.taskId} · {b.chain.target
+      ? text(`目标约 ${b.chain.target} 秒`, `Target about ${b.chain.target} s`)
+      : text(`${b.chain.steps} 步续接`, `Extension steps · ${b.chain.steps}`)}</p>}
     {b.chain && <div className="st-bar">
-      <Button onClick={() => run(() => workspace("asset_open", { id: b.chain!.assetId }))}>打开原片</Button>
-      {latest && <Button onClick={() => run(() => workspace("asset_open", { id: latest.assetIds.at(-1) }))}>最新片段 · 第 {latest.copy} 步</Button>}
-      {latest?.durationMs && <small>{latest.durationMs / 1000} 秒</small>}
-      {b.chain.target && latest?.durationMs && latest.durationMs >= b.chain.target * 1000 && <small>已达到目标时长</small>}
-      {b.chain.target && latest?.copy === b.chain.steps && (latest.durationMs ?? 0) < b.chain.target * 1000 && <small>已达步数上限，未确认达到目标时长</small>}
+      <Button onClick={() => run(() => workspace("asset_open", { id: b.chain!.assetId }))}>{text("打开原片", "Open original video")}</Button>
+      {latest && <Button onClick={() => run(() => workspace("asset_open", { id: latest.assetIds.at(-1) }))}>{text(`最新片段 · 第 ${latest.copy} 步`, `Latest clip · Step ${latest.copy}`)}</Button>}
+      {latest?.durationMs && <small>{latest.durationMs / 1000} {text("秒", "s")}</small>}
+      {b.chain.target && latest?.durationMs && latest.durationMs >= b.chain.target * 1000 && <small>{text("已达到目标时长", "Target duration reached")}</small>}
+      {b.chain.target && latest?.copy === b.chain.steps && (latest.durationMs ?? 0) < b.chain.target * 1000 && <small>{text("已达步数上限，未确认达到目标时长", "Step limit reached. The target duration is still unconfirmed.")}</small>}
     </div>}
-    {b.chain && prev && prev.status !== "done" && <small>等待上一步归档，后续片段不会提前生成。</small>}
+    {b.chain && prev && prev.status !== "done" && <small>{text("等待上一步归档，后续片段不会提前生成。", "The next clip will start once the previous one is archived.")}</small>}
     {b.chain?.target && prev?.status === "done" && !b.jobs[next].extendId && <div className="st-bar">
-      <label>核对最新片段时长（秒）<input type="number" min="0" value={duration} onChange={e => setDuration(e.target.value)} /></label>
+      <label>{text("核对最新片段时长（秒）", "Confirm latest clip duration (seconds)")}<input type="number" min="0" value={duration} onChange={e => setDuration(e.target.value)} /></label>
       <Button disabled={!(Number(duration) > 0)} onClick={() => run(() => {
         queue.confirmDuration(b.id, prev.taskId!, Number(duration)); setDuration("");
-      })}>{Number(duration) >= b.chain.target ? "达到目标，结束续接" : "确认时长并续接"}</Button>
+      })}>{Number(duration) >= b.chain.target ? text("达到目标，结束续接", "Target reached. Finish extension") : text("确认时长并续接", "Confirm duration and extend")}</Button>
     </div>}
     <Pages key={b.id + filter} items={b.jobs.filter(j => !filter || j.status === filter)} render={j =>
       <div className="st-job st-stack" key={j.requestId}>
         <div className="st-bar">
-          <strong>{b.chain ? "第 " + j.copy + " 步" : "行 " + j.line + " · 第 " + j.copy + " 次"}</strong>
-          <span className="st-muted">{j.kind === "image" ? "图片" : "视频"} · {accountName(accounts, j.accountId)}</span>
-          <span data-status={j.status}>{labels[j.status]}</span>
+          <strong>{b.chain ? text(`第 ${j.copy} 步`, `Step ${j.copy}`) : text(`行 ${j.line} · 第 ${j.copy} 次`, `Row ${j.line} · Copy ${j.copy}`)}</strong>
+          <span className="st-muted">{j.kind === "image" ? text("图片", "Image") : text("视频", "Video")} · {accountName(accounts, j.accountId)}</span>
+          <span data-status={j.status}>{statusLabel(j.status)}</span>
           {j.taskId && <small>{j.taskId}</small>}
         </div>
         <p>{j.prompt}</p>
-        {j.error && <p role="alert">{j.error}</p>}
+        {j.error && <p role="alert">{productionMessage(j.error)}</p>}
         {j.status === "needs_review" && <Review batch={b} job={j} queue={queue} run={run} />}
         {j.status === "download_pending" && <div className="st-bar">
           <Button onClick={() => run(() => queue.recover(b, j))}><Download />{text("仅重新下载", "Retry download only")}</Button>
-          <Button onClick={() => run(() => queue.check(b, j))}>重新核对</Button>
+          <Button onClick={() => run(() => queue.check(b, j))}>{text("重新核对", "Check again")}</Button>
           <small>{text("保留原请求和已下载文件，不重新生成。", "Keeps the original request and saved files. No new generation.")}</small>
         </div>}
         {j.status === "waiting_approval" && j.approval && <div className="st-bar">
-          <p>{j.approval.summary}</p>
+          <p>{productionMessage(j.approval.summary)}</p>
           {j.approval.options.filter(o => !/always/i.test(o.decision)).map(o => <Button key={o.decision}
-            onClick={() => run(() => queue.recover(b, j, o.decision))}>{o.label}</Button>)}
+            onClick={() => run(() => queue.recover(b, j, o.decision))}>{productionMessage(o.label)}</Button>)}
         </div>}
         <div className="st-bar">
-          {active(j) && j.taskId && !j.submitted && <Button onClick={() => run(() => queue.cancel(b, j))}>取消任务</Button>}
-          {active(j) && j.submitted && <small>已提交，停止后续排队不会撤回本次请求。</small>}
-          {j.status === "failed" && <Button onClick={() => run(() => queue.retry(b.id, j.requestId))}><RotateCcw />重试此项</Button>}
-          <Button onClick={() => reuse(j)}>复用提示词</Button>
+          {active(j) && j.taskId && !j.submitted && <Button onClick={() => run(() => queue.cancel(b, j))}>{text("取消任务", "Cancel task")}</Button>}
+          {active(j) && j.submitted && <small>{text("已提交，停止后续排队不会撤回本次请求。", "Already submitted. Stopping the queue will not cancel this request.")}</small>}
+          {j.status === "failed" && <Button onClick={() => run(() => queue.retry(b.id, j.requestId))}><RotateCcw />{text("重试此项", "Retry this task")}</Button>}
+          <Button onClick={() => reuse(j)}>{text("复用提示词", "Reuse prompt")}</Button>
           {j.status === "done" && j.assetIds.map(id => {
             const a = assets.find(x => x.id === id);
             const used = queue.batches.some(x => x.selected?.taskId === j.taskId && x.selected?.assetId === id);
             return <div key={id} className="st-bar">
-              <Button onClick={() => run(() => workspace("asset_open", { id }))}>{a?.name || id} · 打开</Button>
+              <Button onClick={() => run(() => workspace("asset_open", { id }))}>{a?.name || id} · {text("打开", "Open")}</Button>
               {a && <Delivery asset={a} run={run} />}
               {a && (canReference(a) || isVideo(a)) && <Button onClick={() => pick(a, j.taskId!)}>
-                {isVideo(a) ? "续接视频" : used ? "已采用 · 再制作" : "选稿"}
+                {isVideo(a) ? text("续接视频", "Extend video") : used ? text("已采用 · 再制作", "Selected · Create again") : text("选稿", "Select image")}
               </Button>}
             </div>;
           })}
@@ -295,55 +307,56 @@ function Selection({ asset, taskId, accounts, run, start, close }: {
     return () => { live = false; };
   }, [asset, taskId, video]);
   const target = plan === "target";
-  const text = video && !custom ? "从原视频最后一帧自然续接，保持主体、镜头与声音连贯，保留原片并返回包含新片段的完整视频。" : prompt;
-  const invalid = (video && (!taskId ? "缺少原任务编号，无法续接" : error || (!source && "正在核对源视频…"))) ||
-    ((owner || video) && !accounts.some(a => a.uuid === owner) && "原账号不可用") ||
-    (video && (!Number.isInteger(+value) || +value < 1 || +value > (target ? 60 : 6)) && "请核对续接计划") ||
-    (video && source?.studioProtocol && !source.result?.media?.at(-1)?.durationMs && "原片时长未知，无法验证续接") ||
-    (video && target && (!(+sourceSeconds > 0) || +sourceSeconds >= +value) && "目标时长须大于原片时长") || promptError(text);
+  const instructions = video && !custom ? text("从原视频最后一帧自然续接，保持主体、镜头与声音连贯，保留原片并返回包含新片段的完整视频。", "Continue naturally from the last frame, keeping the subject, camera movement and audio consistent. Keep the original footage and return the complete video including the new clip.") : prompt;
+  const invalid = (video && (!taskId ? text("缺少原任务编号，无法续接", "The original task ID is missing. This video cannot be extended.") : error || (!source && text("正在核对源视频…", "Checking source video…")))) ||
+    ((owner || video) && !accounts.some(a => a.uuid === owner) && text("原账号不可用", "The original account is unavailable.")) ||
+    (video && (!Number.isInteger(+value) || +value < 1 || +value > (target ? 60 : 6)) && text("请核对续接计划", "Check the extension plan.")) ||
+    (video && source?.studioProtocol && !source.result?.media?.at(-1)?.durationMs && text("原片时长未知，无法验证续接", "The original duration is unknown. The extension cannot be verified.")) ||
+    (video && target && (!(+sourceSeconds > 0) || +sourceSeconds >= +value) && text("目标时长须大于原片时长", "The target duration must exceed the original duration.")) || promptError(instructions);
   function submit() {
     if (invalid) return;
     const origin = { taskId, assetId: asset.id };
     const chain = video ? { ...origin, accountId: owner, steps: target ? 6 : +value, target: target ? +value : undefined, sourceMs: +sourceSeconds * 1000 || undefined } : undefined;
-    start(makeBatch([{ line: 1, kind, repeat: 1, prompt: text, referenceIds: video ? [] : [asset.id] }],
-      (video ? "续接 · " : "选稿 · ") + asset.name, owner ? [owner] : [], video ? undefined : origin, chain));
+    start(makeBatch([{ line: 1, kind, repeat: 1, prompt: instructions, referenceIds: video ? [] : [asset.id] }],
+      (video ? text("续接 · ", "Extension · ") : text("选稿 · ", "Selection · ")) + asset.name, owner ? [owner] : [], video ? undefined : origin, chain));
     close();
   }
   return <div className="st-card st-stack">
     <div className="st-bar">
-      <strong>{video ? "续接视频" : "确认选稿"}</strong><span>{assetName(asset)}</span>
-      <Button onClick={() => run(() => workspace("asset_open", { id: asset.id }))}>打开原件</Button>
-      <Button variant="icon" aria-label="取消选择" onClick={close}><X /></Button>
+      <strong>{video ? text("续接视频", "Extend video") : text("确认选稿", "Confirm selection")}</strong><span>{assetName(asset)}</span>
+      <Button onClick={() => run(() => workspace("asset_open", { id: asset.id }))}>{text("打开原件", "Open original")}</Button>
+      <Button variant="icon" aria-label={text("取消选择", "Cancel selection")} onClick={close}><X /></Button>
     </div>
     {video ? <>
-      <small>使用原账号 {accountName(accounts, owner)} 和原 Studio 会话。仅可续接已归档的最新单个视频。</small>
+      <small>{text(`使用原账号 ${accountName(accounts, owner)} 和原 Studio 会话。仅可续接已归档的最新单个视频。`,
+        `Uses the original account ${accountName(accounts, owner)} and Studio session. Only the latest single archived video can be extended.`)}</small>
       <div className="st-bar">
-        <select aria-label="续接方式" value={plan} onChange={e => { setPlan(e.target.value); setValue(e.target.value === "steps" ? "1" : "30"); }}>
-          <option value="steps">按步数</option><option value="target">按目标时长</option>
+        <select aria-label={text("续接方式", "Extension method")} value={plan} onChange={e => { setPlan(e.target.value); setValue(e.target.value === "steps" ? "1" : "30"); }}>
+          <option value="steps">{text("按步数", "By step count")}</option><option value="target">{text("按目标时长", "By target duration")}</option>
         </select>
-        {target && <label>原片秒数<input type="number" readOnly={!!source?.studioProtocol} value={sourceSeconds} onChange={e => setSourceSeconds(e.target.value)} /></label>}
-        <label>{target ? "目标秒数（最多 60）" : "步数（1–6）"}
+        {target && <label>{text("原片秒数", "Original duration (seconds)")}<input type="number" readOnly={!!source?.studioProtocol} value={sourceSeconds} onChange={e => setSourceSeconds(e.target.value)} /></label>}
+        <label>{target ? text("目标秒数（最多 60）", "Target duration (up to 60 seconds)") : text("步数（1–6）", "Steps (1–6)")}
           <input type="number" min={1} max={target ? 60 : 6} value={value} onChange={e => setValue(e.target.value)} />
         </label>
-        <label><input type="checkbox" checked={custom} onChange={e => setCustom(e.target.checked)} />自定义指令</label>
+        <label><input type="checkbox" checked={custom} onChange={e => setCustom(e.target.checked)} />{text("自定义指令", "Custom instructions")}</label>
       </div>
-      {target && <small>归档后读取视频时长，达到目标即停，最多续接 6 步。</small>}
+      {target && <small>{text("归档后读取视频时长，达到目标即停，最多续接 6 步。", "Duration is checked after each clip is archived. Extension stops at the target duration or after 6 steps.")}</small>}
     </> : <>
-      <small>只有确认的这张图会作为下一步参考。其他候选保留在原批次，不会自动制作。</small>
+      <small>{text("只有确认的这张图会作为下一步参考。其他候选保留在原批次，不会自动制作。", "Only this image will be used as a reference. Other candidates stay in the original batch and will not run automatically.")}</small>
       <div className="st-bar">
         <KindSelect value={kind} change={setKind} />
-        <select aria-label="制作账号" value={owner} onChange={e => setOwner(e.target.value)}>
-          <option value="">自动选择账号</option>
+        <select aria-label={text("制作账号", "Production account")} value={owner} onChange={e => setOwner(e.target.value)}>
+          <option value="">{text("自动选择账号", "Choose account automatically")}</option>
           {accounts.map(a => <option key={a.uuid} value={a.uuid}>{a.alias || a.uuid}</option>)}
         </select>
       </div>
     </>}
-    {(!video || custom) && <textarea aria-label="下一步指令" placeholder="描述下一步要制作的内容" value={prompt} onChange={e => setPrompt(e.target.value)} />}
+    {(!video || custom) && <textarea aria-label={text("下一步指令", "Next instructions")} placeholder={text("描述下一步要制作的内容", "Describe what to create next")} value={prompt} onChange={e => setPrompt(e.target.value)} />}
     <div className="st-bar">
       <Button variant="primary" disabled={!!invalid || !accounts.length} onClick={() => run(submit)}>
-        <Check />{video ? "确认续接" : "确认选稿并继续制作"}
+        <Check />{video ? text("确认续接", "Confirm extension") : text("确认选稿并继续制作", "Confirm selection and continue")}
       </Button>
-      {invalid && <small>{invalid}</small>}
+      {invalid && <small>{productionMessage(invalid)}</small>}
     </div>
   </div>;
 }
@@ -353,9 +366,9 @@ type Draft = {
   rows: Row[]; raw: string;
 };
 const empty: Draft = { project: "", pool: [], prompt: "", kind: "image", repeat: "1", refs: [], rows: [], raw: "" };
-const tabs = ["创作", "批量", "队列", "素材与产物"];
 
 export function Studio({ accounts }: { accounts: { uuid: string; alias: string }[] }) {
+  const tabs = [text("创作", "Create"), text("批量", "Batch"), text("队列", "Queue"), text("素材与产物", "Assets and results")];
   const [tab, setTab] = useState(0);
   const [draft, setDraft] = useState<Draft>(empty);
   const [notice, setNotice] = useState("");
@@ -380,12 +393,13 @@ export function Studio({ accounts }: { accounts: { uuid: string; alias: string }
   const total = inputs.reduce((sum, row) => sum + row.repeat, 0);
   const bad = rows.length - inputs.length;
   const batch = tab === 1;
-  const invalid = (!accounts.length && "请先添加可用账号") ||
-    (pool.some(id => !accounts.some(a => a.uuid === id)) && "所选账号已不可用，请重新选择") ||
-    (batch ? (raw.trim() && "请先解析或清空待导入文本") || (!rows.length && "请先添加或导入任务") || (bad > 0 && bad + " 行需要检查") ||
+  const count = batch ? total : +repeat;
+  const invalid = (!accounts.length && text("请先添加可用账号", "Add an available account first.")) ||
+    (pool.some(id => !accounts.some(a => a.uuid === id)) && text("所选账号已不可用，请重新选择", "The selected account is unavailable. Choose another.")) ||
+    (batch ? (raw.trim() && text("请先解析或清空待导入文本", "Parse or clear the text before continuing.")) || (!rows.length && text("请先添加或导入任务", "Add or import tasks first.")) || (bad > 0 && text(`${bad} 行需要检查`, bad === 1 ? "1 row needs review" : `${bad} rows need review`)) ||
       (total > maxJobs && "每批最多 1000 项") : promptError(prompt) ||
       (refs.length > 6 && "单次最多 6 张参考图") ||
-      (refs.some(id => !images.some(a => a.id === id)) && "参考图不可用，请重新选择"));
+      (refs.some(id => !images.some(a => a.id === id)) && text("参考图不可用，请重新选择", "Reference image unavailable. Choose another.")));
 
   useEffect(() => {
     let live = true;
@@ -483,25 +497,25 @@ export function Studio({ accounts }: { accounts: { uuid: string; alias: string }
   const open = (id: string) => run(() => workspace("asset_open", { id }));
   return <main className="mb-main mb-studio">
     <div className="mb-heading">
-      <h1>创作工作台</h1>
-      <Button onClick={() => { refresh(n => n + 1); setError(""); }}><RefreshCw />刷新素材</Button>
+      <h1>{text("创作工作台", "Creative Studio")}</h1>
+      <Button onClick={() => { refresh(n => n + 1); setError(""); }}><RefreshCw />{text("刷新素材", "Refresh assets")}</Button>
     </div>
     <div className="st-bar st-tabs">
       {tabs.map((t, i) => {
         const Icon = [ImagePlus, Layers, ListOrdered, Images][i];
-        return <Button key={t} variant="link" aria-pressed={tab === i} onClick={() => show(i)}><Icon />{t}</Button>;
+        return <Button key={i} variant="link" aria-pressed={tab === i} onClick={() => show(i)}><Icon />{t}</Button>;
       })}
     </div>
-    {error && <div role="alert" className="st-msg">{error}</div>}
-    {notice && <div role="status" className="st-msg">{notice}</div>}
+    {error && <div role="alert" className="st-msg">{productionMessage(error)}</div>}
+    {notice && <div role="status" className="st-msg">{productionMessage(notice)}</div>}
     <div className="st-scroll" ref={area}>
       {choice && <Selection key={choice.asset.id} {...choice} accounts={accounts} run={run} start={start} close={() => setChoice(undefined)} />}
       {tab === 2 && queue && <QueueView key={batches[0]?.id} queue={queue} accounts={accounts} run={run} assets={assets} pick={pick}
         reuse={j => { change({ prompt: j.prompt, kind: j.kind, refs: j.referenceIds }); show(0); }} />}
       {tab === 2 && queue && <Pending queue={queue} accounts={accounts} run={run} refresh={() => refresh(n => n + 1)} />}
       {tab === 3 && <div className="st-stack">
-        <input aria-label="搜索素材" type="search" value={search} onChange={e => setSearch(e.target.value)} placeholder="按文件名、素材编号或任务编号搜索" />
-        {!assets.length && <p className="st-muted">暂无归档素材。上传的参考图和归档产物将显示在这里。</p>}
+        <input aria-label={text("搜索素材", "Search assets")} type="search" value={search} onChange={e => setSearch(e.target.value)} placeholder={text("按文件名、素材编号或任务编号搜索", "Search by file name, asset ID or task ID")} />
+        {!assets.length && <p className="st-muted">{text("暂无归档素材。上传的参考图和归档产物将显示在这里。", "No archived assets yet. Uploaded references and archived results will appear here.")}</p>}
         <Pages key={search} items={assets.filter(a => (isImage(a) || isVideo(a)) &&
           [a.name, a.id, a.taskId].join(" ").toLowerCase().includes(search.trim().toLowerCase()))} render={a => {
           const linked = outputJobs.get(a.id);
@@ -509,18 +523,19 @@ export function Studio({ accounts }: { accounts: { uuid: string; alias: string }
           return <div className="st-job st-stack" key={a.id}>
             <div className="st-bar">
               {isImage(a) ? <Images /> : <Film />}<strong>{assetName(a)}</strong>
-              <small>{new Date(a.archivedAtMs).toLocaleString()} · {taskId || "参考素材"}</small>
+              <small>{new Date(a.archivedAtMs).toLocaleString(getLanguage())} · {taskId || text("参考素材", "Reference asset")}</small>
             </div>
             <div className="st-bar">
-              <Button onClick={() => open(a.id)}>打开原件</Button>
+              <Button onClick={() => open(a.id)}>{text("打开原件", "Open original")}</Button>
               <Delivery asset={a} run={run} />
-              {isImage(a) && !canReference(a) && <small>仅可复用 20 MB 内的 PNG、JPEG 或 WebP</small>}
+              {isImage(a) && !canReference(a) && <small>{text("仅可复用 20 MB 内的 PNG、JPEG 或 WebP", "Only PNG, JPEG or WebP files up to 20 MB can be reused.")}</small>}
               {canReference(a) && <>
-                <Button onClick={() => { addReference(a.id); show(0); }}>用作参考</Button>
-                <Button onClick={() => fromImage(a)}>添加到批次</Button>
+                <Button disabled={uploading || (refs.length >= 6 && !refs.includes(a.id))}
+                  onClick={() => { addReference(a.id); show(0); }}>{text("用作参考", "Use as reference")}</Button>
+                <Button onClick={() => fromImage(a)}>{text("添加到批次", "Add to batch")}</Button>
               </>}
-              {(isVideo(a) || (taskId && canReference(a))) && <Button onClick={() => pick(a, taskId)}>{isVideo(a) ? "续接视频" : "选稿"}</Button>}
-              {(linked || a.prompt) && <Button onClick={() => { change({ prompt: linked?.prompt || a.prompt, kind: isVideo(a) ? "video" : "image" }); show(0); }}>复用提示词</Button>}
+              {(isVideo(a) || (taskId && canReference(a))) && <Button onClick={() => pick(a, taskId)}>{isVideo(a) ? text("续接视频", "Extend video") : text("选稿", "Select image")}</Button>}
+              {(linked || a.prompt) && <Button onClick={() => { change({ prompt: linked?.prompt || a.prompt, kind: isVideo(a) ? "video" : "image" }); show(0); }}>{text("复用提示词", "Reuse prompt")}</Button>}
             </div>
           </div>;
         }} />
@@ -532,18 +547,18 @@ export function Studio({ accounts }: { accounts: { uuid: string; alias: string }
           if (images.length) { e.preventDefault(); run(() => addFiles(images)); }
         }}>
         <div className="st-bar">
-          <input className="st-grow" aria-label="项目名称" value={project} onChange={e => change({ project: e.target.value })} placeholder="项目名称（可选）" />
-          <Button onClick={() => run(() => { localStorage.setItem(draftKey, JSON.stringify(draft)); setNotice("已保存本机草稿"); })}><Save />保存草稿</Button>
+          <input className="st-grow" aria-label={text("项目名称", "Project name")} value={project} onChange={e => change({ project: e.target.value })} placeholder={text("项目名称（可选）", "Project name (optional)")} />
+          <Button onClick={() => run(() => { localStorage.setItem(draftKey, JSON.stringify(draft)); setNotice("已保存本机草稿"); })}><Save />{text("保存草稿", "Save draft")}</Button>
           <Button onClick={() => run(() => {
             const saved = localStorage.getItem(draftKey);
             if (!saved) throw Error("还没有保存的草稿");
             const data: Draft = JSON.parse(saved);
             setDraft(data); setNotice("已载入草稿，确认后再加入队列");
-          })}>载入草稿</Button>
+          })}>{text("载入草稿", "Load draft")}</Button>
         </div>
         <div className="st-bar">
-          <span className="st-muted">执行账号</span>
-          <Button variant="link" aria-pressed={!pool.length} onClick={() => change({ pool: [] })}>自动</Button>
+          <span className="st-muted">{text("执行账号", "Run with")}</span>
+          <Button variant="link" aria-pressed={!pool.length} onClick={() => change({ pool: [] })}>{text("自动", "Auto")}</Button>
           {accounts.map(a => <label key={a.uuid}>
             <input type="checkbox" checked={pool.includes(a.uuid)} onChange={e => change({
               pool: e.target.checked ? [...pool, a.uuid] : pool.filter(id => id !== a.uuid),
@@ -551,69 +566,72 @@ export function Studio({ accounts }: { accounts: { uuid: string; alias: string }
           </label>)}
         </div>
         <div className="st-bar">
-          {batch && <span className="st-muted">导入默认值</span>}
+          {batch && <span className="st-muted">{text("导入默认值", "Import defaults")}</span>}
           <KindSelect value={kind} change={kind => change({ kind })} />
-          <select aria-label="重复次数" value={repeat} onChange={e => change({ repeat: e.target.value })}>
-            {[1, 2, 3, 4].map(n => <option key={n} value={n}>生成 {n} 次</option>)}
+          <select aria-label={text("重复次数", "Repetitions")} value={repeat} onChange={e => change({ repeat: e.target.value })}>
+            {[1, 2, 3, 4].map(n => <option key={n} value={n}>{text(`生成 ${n} 次`, n === 1 ? "Generate once" : `Generate ${n} times`)}</option>)}
           </select>
           <input hidden multiple type="file" ref={files} accept={imageTypes.join(",")} onChange={e => {
             const list = Array.from(e.target.files ?? []); e.target.value = ""; run(() => addFiles(list));
           }} />
-          <Button disabled={uploading} onClick={() => files.current?.click()}><ImagePlus />{uploading ? "正在归档…" : "上传参考图"}</Button>
-          <small>支持拖放或粘贴，最多 6 张。大尺寸 PNG、JPEG 会缩小上传副本，原件保留在素材库。</small>
+          <Button disabled={uploading} onClick={() => files.current?.click()}><ImagePlus />{uploading ? text("正在归档…", "Archiving…") : text("上传参考图", "Upload reference images")}</Button>
+          <small>{text("支持拖放或粘贴，最多 6 张。大尺寸 PNG、JPEG 会缩小上传副本，原件保留在素材库。", "Drop or paste up to 6 images. Large PNG and JPEG files are resized for upload. Originals stay in the asset library.")}</small>
         </div>
         {batch ? <>
           <div className="st-card st-stack">
-            <textarea aria-label="批量提示词" value={raw} onChange={e => change({ raw: e.target.value })}
-              placeholder="每行一条提示词，或粘贴以 prompt 开头的 CSV" />
+            <textarea aria-label={text("批量提示词", "Batch prompts")} value={raw} onChange={e => change({ raw: e.target.value })}
+              placeholder={text("每行一条提示词，或粘贴以 prompt 开头的 CSV", "Enter one prompt per line or paste CSV starting with prompt")} />
             <div className="st-bar">
               <input hidden type="file" accept=".csv,.txt" ref={batchFile} onChange={e => {
                 const file = e.target.files?.[0]; e.target.value = ""; if (file) run(() => addFiles([file]));
               }} />
-              <Button disabled={uploading} onClick={() => batchFile.current?.click()}><FileUp />导入 TXT / CSV</Button>
-              <Button disabled={!raw.trim()} onClick={() => run(() => change({ rows: parseRows(raw, kind, repeat), raw: "" }))}>解析文本</Button>
-              <Button onClick={() => change({ rows: [...rows, blankRow((rows.at(-1)?.line ?? 0) + 1, kind, repeat)] })}><Plus />添加一行</Button>
+              <Button disabled={uploading} onClick={() => batchFile.current?.click()}><FileUp />{text("导入 TXT / CSV", "Import TXT / CSV")}</Button>
+              <Button disabled={!raw.trim()} onClick={() => run(() => change({ rows: parseRows(raw, kind, repeat), raw: "" }))}>{text("解析文本", "Parse text")}</Button>
+              <Button onClick={() => change({ rows: [...rows, blankRow((rows.at(-1)?.line ?? 0) + 1, kind, repeat)] })}><Plus />{text("添加一行", "Add row")}</Button>
             </div>
-            <small>导入或解析将替换下方列表。CSV 列为 prompt,kind,mode,reference,repeat，仅 prompt 必填。参考图填写归档 ID 或唯一文件名。</small>
+            <small>{text("导入或解析将替换下方列表。CSV 列为 prompt,kind,mode,reference,repeat，仅 prompt 必填。参考图填写归档 ID 或唯一文件名。", "Importing or parsing replaces the list below. CSV columns are prompt,kind,mode,reference,repeat. Only prompt is required. Use an asset ID or a unique file name for each reference.")}</small>
           </div>
           <Pages items={rows} render={(r, i) => {
             const result = checked[i];
             return <div className="st-job st-stack" key={r.line}>
               <div className="st-bar">
-                <strong>行 {r.line}</strong>
+                <strong>{text("行", "Row")} {r.line}</strong>
                 <KindSelect value={r.kind} change={kind => edit(i, { kind })} />
-                <select aria-label="输入模式" value={r.mode} onChange={e => edit(i, { mode: e.target.value, reference: e.target.value === "text" ? "" : r.reference })}>
+                <select aria-label={text("输入模式", "Input mode")} value={r.mode} onChange={e => edit(i, { mode: e.target.value, reference: e.target.value === "text" ? "" : r.reference })}>
                   {!["text", "reference"].includes(r.mode) && <option disabled value={r.mode}>{r.mode}</option>}
-                  <option value="text">文字</option><option value="reference">参考图</option>
+                  <option value="text">{text("文字", "Text")}</option><option value="reference">{text("参考图", "Reference image")}</option>
                 </select>
                 <ImageSelect images={images} value={typeof result === "string" ? r.reference : result.referenceIds[0] ?? ""}
                   choose={reference => edit(i, { reference, mode: reference ? "reference" : "text" })} />
-                <label>次数<input aria-label={"第 " + r.line + " 行次数"} value={r.repeat} inputMode="numeric" onChange={e => edit(i, { repeat: e.target.value })} /></label>
-                <Button variant="icon" aria-label={"删除第 " + r.line + " 行"} onClick={() => change({ rows: rows.filter((_, n) => n !== i) })}><Trash2 /></Button>
+                <label>{text("次数", "Repetitions")}<input aria-label={text(`第 ${r.line} 行次数`, `Row ${r.line} repetitions`)} value={r.repeat} inputMode="numeric" onChange={e => edit(i, { repeat: e.target.value })} /></label>
+                <Button variant="icon" aria-label={text(`删除第 ${r.line} 行`, `Delete row ${r.line}`)} onClick={() => change({ rows: rows.filter((_, n) => n !== i) })}><Trash2 /></Button>
               </div>
-              <textarea rows={2} aria-label={"第 " + r.line + " 行提示词"} value={r.prompt} onChange={e => edit(i, { prompt: e.target.value })} />
-              {typeof result === "string" && <small role="alert">{result}</small>}
+              <textarea rows={2} aria-label={text(`第 ${r.line} 行提示词`, `Row ${r.line} prompt`)} value={r.prompt} onChange={e => edit(i, { prompt: e.target.value })} />
+              {typeof result === "string" && <small role="alert">{productionMessage(result)}</small>}
             </div>;
           }} />
         </> : <>
-          <textarea className="st-prompt" aria-label="提示词" value={prompt} onChange={e => change({ prompt: e.target.value })}
-            placeholder={kind === "image" ? "描述画面、构图与风格，或说明如何编辑参考图…" : "描述主体动作、镜头和节奏，可添加图片作为视频参考…"} />
+          <textarea className="st-prompt" aria-label={text("提示词", "Prompt")} value={prompt} onChange={e => change({ prompt: e.target.value })}
+            placeholder={kind === "image" ? text("描述画面、构图与风格，或说明如何编辑参考图…", "Describe the scene, composition and style, or how to edit the reference image…") : text("描述主体动作、镜头和节奏，可添加图片作为视频参考…", "Describe the action, camera movement and pacing. You can add reference images…")} />
           <div className="st-bar">
-            {refs.length < 6 && <ImageSelect value="" images={images.filter(a => !refs.includes(a.id))} choose={addReference} />}
-            <small>{prompt.trim().length} / 4000 · {refs.length ? "参考图" : "文字"}生成{kind === "image" ? "图片" : "视频"}</small>
+            {!uploading && refs.length < 6 && <ImageSelect value="" images={images.filter(a => !refs.includes(a.id))} choose={addReference} />}
+            <small>{prompt.trim().length} / 4000 · {kind === "image"
+              ? refs.length ? text("参考图生成图片", "Image to image") : text("文字生成图片", "Text to image")
+              : refs.length ? text("参考图生成视频", "Image to video") : text("文字生成视频", "Text to video")}</small>
           </div>
           {refs.map(id => <div className="st-bar" key={id}>
-            {thumbs[id] && <img width="100" height="76" style={{ objectFit: "contain" }} src={thumbs[id]} alt="参考图预览" />}
-            <Button onClick={() => open(id)}>{images.find(a => a.id === id)?.name || id} · 打开</Button>
-            <Button variant="icon" aria-label="移除参考图" onClick={() => change({ refs: refs.filter(x => x !== id) })}><X /></Button>
+            {thumbs[id] && <img width="100" height="76" style={{ objectFit: "contain" }} src={thumbs[id]} alt={text("参考图预览", "Reference preview")} />}
+            <Button onClick={() => open(id)}>{images.find(a => a.id === id)?.name || id} · {text("打开", "Open")}</Button>
+            <Button variant="icon" aria-label={text("移除参考图", "Remove reference image")} onClick={() => change({ refs: refs.filter(x => x !== id) })}><X /></Button>
           </div>)}
         </>}
         <div className="st-bar st-submit">
           <Button variant="primary" disabled={!!invalid || !queue || uploading} onClick={() => run(() => {
             if (!invalid) start(makeBatch(batch ? inputs : [{ prompt, kind, line: 1, repeat: +repeat, referenceIds: refs }], project, pool));
-          })}><Play />加入队列</Button>
-          <span>{batch ? rows.length + " 行 · " + total : repeat} 项 · 本机素材库</span>
-          {invalid && <small>{invalid}</small>}
+          })}><Play />{text("加入队列", "Add to queue")}</Button>
+          <span>{batch && text(`${rows.length} 行 · `, rows.length === 1 ? "1 row · " : `${rows.length} rows · `)}
+            {text(`${count} 项 · 本机素材库`, `${count} ${count === 1 ? "task" : "tasks"} · Local asset library`)}</span>
+          {invalid && <small>{productionMessage(invalid)}</small>}
         </div>
       </div>}
     </div>

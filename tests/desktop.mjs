@@ -283,6 +283,9 @@ async function testReview(page, click) {
   await Promise.all([stale, notify("muse-web-review", "row-3")]);
   assert.equal(await page.evaluate(() => window.actions.length), 2);
   assert.deepEqual(await page.evaluate(() => window.calls), []);
+  await notify("workspace", null);
+  await page.getByRole("heading", {name:"任务中心"}).waitFor();
+  assert.equal(await page.evaluate(() => window.actions.length), 2);
   console.log(
     "Review count, notification routing and stale notification passed",
   );

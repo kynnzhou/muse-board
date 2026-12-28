@@ -1,3 +1,5 @@
+import { getLanguage, tBackend } from "../i18n";
+import { boardError, tr, type BoardNotice } from "./boardMessages";
 import {
   useEffect,
   useRef,
@@ -7,6 +9,7 @@ import {
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Tabs from "@radix-ui/react-tabs";
 import { Team } from "./Team";
+import { GettingStarted } from "./GettingStarted";
 import { AgentAccess } from "./AgentAccess";
 import { Studio } from "./Studio";
 import { Archive, ListChecks, KeyRound, Clapperboard } from "lucide-react";
@@ -91,7 +94,7 @@ function Status({ phase }: { phase: Phase }) {
   return (
     <span className={"mb-badge is-" + phase}>
       <Icon />
-      {label}
+      {tr(label)}
     </span>
   );
 }
@@ -99,8 +102,13 @@ function elapsed(time: number) {
   const s = Math.max(0, Math.floor((Date.now() - time) / 1000));
   return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
 }
+function quotaText(value: string) {
+  if (getLanguage() !== "en") return value;
+  // Muse also sends spaced dates such as “12 月 27 日重置”.
+  return value.replace(/(\d)\s*([年月日])\s*/g, "$1$2").split(" · ").map(part => tr(tBackend(part))).join(" · ");
+}
 function quota({ account: a }: Job) {
-  return quotaLabel(a);
+  return quotaLabel(a, quotaText);
 }
 function eligible(r: Job) {
   return r.account.authState === "authenticated" && !busy(r.phase) && !r.hold;
@@ -134,15 +142,15 @@ function ReviewStatus({ id, read }: { id: string; read: ReadReview }) {
   const [status, count] = report;
   return (
     <div className="mb-review-status" role="status">
-      <span>{reviewMessages[status] ?? reviewMessages.missing}</span>
-      {count > 0 && <strong>本页已点击 {count} 次</strong>}
+      <span>{tr(reviewMessages[status] ?? reviewMessages.missing)}</span>
+      {count > 0 && <strong>{tr("本页已点击 {0} 次", count)}</strong>}
     </div>
   );
 }
 
 export type BoardProps = {
   open: boolean;
-  entry?: { account?: string };
+  entry?: { account?: string; history?: boolean };
   queue: BoardQueue;
   close(): void;
   add(): void;
@@ -244,7 +252,7 @@ export function Board({
     // Closing the dialog or returning to edit cancels an outstanding read.
     return () => { active = false; };
   }, [verifying, review, open]);
-  const [notice, notify] = useState(""),
+  const [notice, notify] = useState<BoardNotice>(""),
     [revision, tick] = useState(0),
     [refreshing, refresh] = useState(false);
   const [scheduling, setScheduling] = useState(false);
@@ -328,7 +336,8 @@ export function Board({
         proxySkipSystemProxy: a.proxySkipSystemProxy,
       });
       const ok = result.ok && (!expected || result.usedProxy);
-      notify(ok ? ["出口可用", result.exitIp, result.exitLocation].filter(Boolean).join(" · ") : "出口检查失败，已停止派发");
+      const exit = [result.exitIp, result.exitLocation].filter(Boolean).join(" · ");
+      notify(ok ? { message: "出口可用{0}", value: exit ? " · " + exit : "" } : "出口检查失败，已停止派发");
       await schedule("proxy", ok, a.uuid);
     } catch {
       notify("出口检查失败，请检查代理设置");
@@ -338,7 +347,7 @@ export function Board({
   // An explicit session shortcut selects its destination once, preserving later edits.
   useEffect(() => {
     if (!open || !entry) return;
-    setPage("");
+    setPage(entry.history ? "任务记录" : "");
     setTeam(false);
     setAccounts(entry.account !== undefined);
     setQuery("");
@@ -506,7 +515,7 @@ export function Board({
     setDrafts((d) =>
       Object.fromEntries(Object.entries(d).filter(([id]) => !ids.includes(id))),
     );
-    notify(ids.length + " 项已加入队列");
+    notify({ message: "{0} 项已加入队列", value: ids.length });
     setReview([]);
     setBatch(false);
     reset();
@@ -526,10 +535,10 @@ export function Board({
     const id = idOf(r);
     return (
       <textarea
-        aria-label={name(r) + " 的任务"}
+        aria-label={tr("{0} 的任务", name(r))}
         maxLength={60000}
         value={drafts[id] ?? ""}
-        placeholder={"给「" + name(r) + "」分配任务…"}
+        placeholder={tr("给「{0}」分配任务…", name(r))}
         onChange={(ev) => edit(id, ev.target.value)}
         onKeyDown={(ev) => {
           if (
@@ -548,14 +557,14 @@ export function Board({
     const m = r.message;
     if (!m?.createdAtMs) return null;
     return (
-      <time title={new Date(m.createdAtMs).toLocaleString()}>
+      <time title={new Date(m.createdAtMs).toLocaleString(getLanguage())}>
         {r.phase === "running" ? (
           <>
             <Clock3 />
             {elapsed(m.createdAtMs)}
           </>
         ) : (
-          new Date(m.createdAtMs).toLocaleTimeString("zh-CN", {
+          new Date(m.createdAtMs).toLocaleTimeString(getLanguage(), {
             hour: "2-digit",
             minute: "2-digit",
             hour12: false,
@@ -580,7 +589,7 @@ export function Board({
           <span className="mb-id">
             <strong title={name(r)}>{name(r)}</strong>
             <small title={quota(r)}>
-              {accounts ? a.groupName || "未分组" : quota(r)}
+              {accounts ? a.groupName || tr("未分组") : quota(r)}
             </small>
           </span>
         </span>
@@ -590,23 +599,23 @@ export function Board({
             {draft ? (
               <span className="mb-draft">
                 <Pencil />
-                草稿
+                {tr("草稿")}
               </span>
             ) : (
               stamp(r)
             )}
           </span>
           <span className="mb-task">
-            {r.hold || (accounts
+            {(r.hold && tr(r.hold)) || (accounts
               ? a.authState === "authenticated"
-                ? "已登录 · " + quota(r)
-                : "需要登录 Muse"
+                ? tr("已登录") + " · " + quota(r)
+                : tr("需要登录 Muse")
               : draft ||
                 prompt ||
-                r.error ||
+                (r.error && boardError(tBackend(r.error))) ||
                 (phase === "disconnected"
-                  ? "登录后即可分配任务"
-                  : "等待分配任务"))}
+                  ? tr("登录后即可分配任务")
+                  : tr("等待分配任务")))}
           </span>
         </span>
         <ChevronRight className="mb-next" />
@@ -617,12 +626,12 @@ export function Board({
     const { account: a, phase, prompt, message: m, error } = r,
       id = a.uuid;
     return (
-      <aside className="mb-detail" aria-label="详情" key={id}>
+      <aside className="mb-detail" aria-label={tr("详情")} key={id}>
         <div className="mb-detail-head">
-          <strong>{accounts ? "账号详情" : "任务详情"}</strong>
+          <strong>{accounts ? tr("账号详情") : tr("任务详情")}</strong>
           <Button
             variant="icon"
-            aria-label="收起详情"
+            aria-label={tr("收起详情")}
             onClick={() => (compact ? showDrawer(false) : showDetail(false))}
           >
             <X />
@@ -635,7 +644,7 @@ export function Board({
             <Status phase={phase} />
           </div>
           <div className="mb-meta">
-            <span>账号额度</span>
+            <span>{tr("账号额度")}</span>
             <span>{quota(r)}</span>
           </div>
           {typeof a.quotaPercent === "number" && (
@@ -647,20 +656,20 @@ export function Board({
               />
             </div>
           )}
-          {a.quotaDetail?.planSubtext && <small>{a.quotaDetail.planSubtext}</small>}
+          {a.quotaDetail?.planSubtext && <small>{quotaText(a.quotaDetail.planSubtext)}</small>}
           {!!a.videoQuotaCooldownUntilMs && a.videoQuotaCooldownUntilMs > Date.now() &&
-            <small>视频冷却至 {new Date(a.videoQuotaCooldownUntilMs).toLocaleString()}</small>}
-          {r.hold && <strong role="status">{r.hold}</strong>}
+            <small>{tr("视频冷却至")} {new Date(a.videoQuotaCooldownUntilMs).toLocaleString(getLanguage())}</small>}
+          {r.hold && <strong role="status">{tr(r.hold)}</strong>}
           {!demo && phase === "review" && m && queue.policy.perAccount === 2 && !r.hold && (
             <section className="tc-schedule">
-              <div className="mb-caption">独立话题</div>
+              <div className="mb-caption">{tr("独立话题")}</div>
               {m.pendingApproval?.provider === "muse" && m.pendingApproval.approvalId ? <>
-                <small>原审批保持不变。新话题仅发送下方文字，回复与审批在任务中心查看。</small>
-                <textarea aria-label="独立话题任务" rows={3} maxLength={60000} value={m.id === isolatedDraft.messageId ? isolatedDraft.text : ""} disabled={creatingTopic}
+                <small>{tr("原审批保持不变。新话题仅发送下方文字，回复与审批在任务中心查看。")}</small>
+                <textarea aria-label={tr("独立话题任务")} rows={3} maxLength={60000} value={m.id === isolatedDraft.messageId ? isolatedDraft.text : ""} disabled={creatingTopic}
                   onChange={e => setIsolatedDraft({ messageId: m.id, text: e.target.value })} />
                 <Button disabled={creatingTopic || queue.stopped || !!queue.warning || m.id !== isolatedDraft.messageId || !isolatedDraft.text.trim()}
-                  onClick={() => sendIsolated(id, m.id)}>派发独立话题</Button>
-              </> : <small>无法核对原审批，请先完成当前任务。</small>}
+                  onClick={() => sendIsolated(id, m.id)}>{tr("派发独立话题")}</Button>
+              </> : <small>{tr("无法核对原审批，请先完成当前任务。")}</small>}
             </section>
           )}
           {r.topics?.filter(t => t.archived).map(t => <Button key={t.message.id} disabled={!!demo}
@@ -670,50 +679,50 @@ export function Board({
                 queue.update(next);
                 await visit(id, false);
               } catch (e) { notify(String(e)); }
-            }}>{t.message.status === "waiting_approval" ? "切回待审批话题" : "切回进行中话题"} · {t.topicId.slice(-8)}</Button>)}
+            }}>{t.message.status === "waiting_approval" ? tr("切回待审批话题") : tr("切回进行中话题")} · {t.topicId.slice(-8)}</Button>)}
           {accounts && !demo && <section className="tc-schedule">
-            <div className="mb-caption">工作台派发 · 协议发送</div>
-            <label>每账号话题上限 <select aria-label="每账号话题上限" disabled={scheduling}
+            <div className="mb-caption">{tr("工作台派发 · 协议发送")}</div>
+            <label>{tr("每账号话题上限")} <select aria-label={tr("每账号话题上限")} disabled={scheduling}
               value={queue.policy.perAccount} onChange={e => schedule("perAccount", Number(e.target.value))}>
-              <option value={1}>1 · 串行</option><option value={2}>2 · 待审批时另开话题</option>
+              <option value={1}>{tr("1 · 串行")}</option><option value={2}>{tr("2 · 待审批时另开话题")}</option>
             </select></label>
-            <small>网页仅供人工操作。接管会停止新派发，已发送的任务继续执行。</small>
+            <small>{tr("网页仅供人工操作。接管会停止新派发，已发送的任务继续执行。")}</small>
             {queue.policy.modes[id] ? <Button disabled={scheduling} onClick={() => schedule("mode", "resume", id)}>
-              {queue.policy.modes[id] === "paused" ? "恢复账号派发" : "退出接管并恢复派发"}</Button> : <>
-              <Button disabled={scheduling} onClick={() => schedule("mode", "now", id)}>立即接管</Button>
-              <Button disabled={scheduling} onClick={() => schedule("mode", "afterCurrent", id)}>当前任务结束后接管</Button>
-              <Button disabled={scheduling} onClick={() => schedule("mode", "paused", id)}>暂停账号派发</Button>
+              {queue.policy.modes[id] === "paused" ? tr("恢复账号派发") : tr("退出接管并恢复派发")}</Button> : <>
+              <Button disabled={scheduling} onClick={() => schedule("mode", "now", id)}>{tr("立即接管")}</Button>
+              <Button disabled={scheduling} onClick={() => schedule("mode", "afterCurrent", id)}>{tr("当前任务结束后接管")}</Button>
+              <Button disabled={scheduling} onClick={() => schedule("mode", "paused", id)}>{tr("暂停账号派发")}</Button>
             </>}
-            <small>{a.proxyPoolId ? "代理池" : a.proxyViaRelay ? "中转代理" : a.proxyUrl ? "独立代理" : a.proxySkipSystemProxy ? "直连" : "系统网络"}</small>
+            <small>{a.proxyPoolId ? tr("代理池") : a.proxyViaRelay ? tr("中转代理") : a.proxyUrl ? tr("独立代理") : a.proxySkipSystemProxy ? tr("直连") : tr("系统网络")}</small>
             <Button disabled={scheduling || !!checkingProxy} onClick={() => checkProxy(r)}>
-              {checkingProxy === id ? "检查中…" : "检查出口"}</Button>
-            <Button onClick={() => void invoke<ManagerSnapshot>("trigger_quota_sync").then(s => queue.update(s)).catch(e => notify(String(e)))}>刷新额度</Button>
+              {checkingProxy === id ? tr("检查中…") : tr("检查出口")}</Button>
+            <Button onClick={() => void invoke<ManagerSnapshot>("trigger_quota_sync").then(s => queue.update(s)).catch(e => notify(String(e)))}>{tr("刷新额度")}</Button>
           </section>}
           {accounts && (
             <>
               <div className="mb-meta">
-                <span>登录状态</span>
-                {a.authState === "authenticated" ? "已登录" : "需登录"}
+                <span>{tr("登录状态")}</span>
+                {a.authState === "authenticated" ? tr("已登录") : tr("需登录")}
               </div>
               <div className="mb-meta">
-                <span>分组</span>
-                {a.groupName || "未分组"}
+                <span>{tr("分组")}</span>
+                {a.groupName || tr("未分组")}
               </div>
               <div className="mb-meta">
-                <span>会话模式</span>
-                {a.lightweightChat ? "轻量单聊" : "网页"}
+                <span>{tr("会话模式")}</span>
+                {a.lightweightChat ? tr("轻量单聊") : tr("网页")}
               </div>
               {approval && (
                 <div className="mb-approval-settings">
                   <div className="mb-approval-head">
-                    <strong>自动审批</strong>
-                    <span>{demo ? "本地模拟" : savingApproval ? "保存中…" : Object.values(a.museAutoApproval ?? {}).some(Boolean) ? "后台运行已开启" : "仅此账号"}</span>
+                    <strong>{tr("自动审批")}</strong>
+                    <span>{demo ? tr("本地模拟") : savingApproval ? tr("保存中…") : Object.values(a.museAutoApproval ?? {}).some(Boolean) ? tr("后台运行已开启") : tr("仅此账号")}</span>
                   </div>
                   {([
-                    ["simple", "脚本模式 · 四种按钮"],
-                    ["browser", "使用浏览器"],
-                    ["web", "访问网页"],
-                    ["receive", "接收单个文件"],
+                    ["simple", tr("脚本模式 · 四种按钮")],
+                    ["browser", tr("使用浏览器")],
+                    ["web", tr("访问网页")],
+                    ["receive", tr("接收单个文件")],
                   ] as const).filter(([kind]) => !a.museAutoApproval?.simple || kind === "simple").map(([kind, label]) => (
                     <label className="mb-approval-toggle" key={kind}>
                       <span>{label}</span>
@@ -728,7 +737,7 @@ export function Board({
                           try {
                             await approval(id, kind, enabled);
                           } catch (error) {
-                            window.alert("自动审批设置异常：" + String(error));
+                            window.alert(tr("自动审批设置异常：") + boardError(tBackend(String(error))));
                           } finally {
                             setSavingApproval(false);
                           }
@@ -739,14 +748,14 @@ export function Board({
                   {readReview && Object.values(a.museAutoApproval ?? {}).some(Boolean) && (
                     <ReviewStatus key={id} id={id} read={readReview} />
                   )}
-                  <small>脚本模式自动点「使用浏览器」「允许一次」「允许」「接受」，包括上传和多文件接收。关闭后恢复分项设置。</small>
-                  <small>后台处理当前及后续待审请求，不限联系人或网站。仅在任务来源可信时开启。</small>
+                  <small>{tr("脚本模式自动点「使用浏览器」「允许一次」「允许」「接受」，包括上传和多文件接收。关闭后恢复分项设置。")}</small>
+                  <small>{tr("后台处理当前及后续待审请求，不限联系人或网站。仅在任务来源可信时开启。")}</small>
                 </div>
               )}
               {manage && (
                 <Button onClick={() => manage(id)}>
                   <Settings2 />
-                  账号设置
+                  {tr("账号设置")}
                 </Button>
               )}
             </>
@@ -754,22 +763,22 @@ export function Board({
           <section>
             <div className="mb-caption">
               <FileText />
-              任务内容{stamp(r)}
+              {tr("任务内容")}{stamp(r)}
             </div>
-            <p>{prompt || "暂无任务"}</p>
+            <p>{prompt || tr("暂无任务")}</p>
           </section>
           {(error || m || busy(phase)) && (
             <section>
               <div className="mb-caption">
                 <MessageSquare />
                 {error
-                  ? "派发提示"
+                  ? tr("派发提示")
                   : phase === "queued"
-                    ? "队列状态"
-                    : "最新回复"}
+                    ? tr("队列状态")
+                    : tr("最新回复")}
                 {m?.content && (
                   <Button
-                    aria-label="复制回复"
+                    aria-label={tr("复制回复")}
                     variant="icon"
                     onClick={async () => {
                       try {
@@ -785,16 +794,16 @@ export function Board({
                 )}
               </div>
               <p>
-                {error ||
+                {(error && boardError(tBackend(error))) ||
                   m?.content ||
-                  m?.stageLabel ||
+                  (m?.stageLabel && tr(tBackend(m.stageLabel))) ||
                   (phase === "queued"
-                    ? "等待空闲并发位"
+                    ? tr("等待空闲并发位")
                     : phase === "review"
-                      ? "请打开单聊确认审批"
+                      ? tr("请打开单聊确认审批")
                       : phase === "done"
-                        ? "请在单聊中查看完整结果"
-                        : "正在等待回复…")}
+                        ? tr("请在单聊中查看完整结果")
+                        : tr("正在等待回复…"))}
               </p>
               {phase === "running" && (
                 <div className="mb-stream">
@@ -804,7 +813,7 @@ export function Board({
                 </div>
               )}
               {phase === "error" && eligible(r) && prompt && !drafts[id] && (
-                <Button onClick={() => edit(id, originalTask(prompt))}>填入草稿</Button>
+                <Button onClick={() => edit(id, originalTask(prompt))}>{tr("填入草稿")}</Button>
               )}
             </section>
           )}
@@ -814,10 +823,10 @@ export function Board({
             <div className="mb-composer">
               {input(r)}
               <div>
-                <small>{platform === "windows" ? "Ctrl" : "⌘"} ↵ 核对</small>
+                <small>{platform === "windows" ? "Ctrl" : "⌘"} {tr("↵ 核对")}</small>
                 <Button
                   variant="primary"
-                  aria-label="核对当前任务"
+                  aria-label={tr("核对当前任务")}
                   disabled={!drafts[id]?.trim() || !!queue.warning}
                   onClick={() => check([r])}
                 >
@@ -829,11 +838,11 @@ export function Board({
           {phase === "queued" ? (
             <div className="tc-schedule">
               <div className="tc-line">
-                <small>队列第 {queue.order.indexOf(id) + 1} 位</small>
-                <Button disabled={queue.order[0] === id} onClick={() => queue.prioritize(id)}>优先派发</Button>
-                <Button onClick={() => retract(r)}>撤回</Button>
+                <small>{tr("队列第 {0} 位", queue.order.indexOf(id) + 1)}</small>
+                <Button disabled={queue.order[0] === id} onClick={() => queue.prioritize(id)}>{tr("优先派发")}</Button>
+                <Button onClick={() => retract(r)}>{tr("撤回")}</Button>
               </div>
-              {queue.canRestore(id) && queue.originalText(id) != null && <select aria-label="改派到其他账号草稿" value=""
+              {queue.canRestore(id) && queue.originalText(id) != null && <select aria-label={tr("改派到其他账号草稿")} value=""
                 onChange={e => {
                   const target = find(e.target.value);
                   if (!target || drafts[idOf(target)] || !queue.reassign(id, idOf(target))) return;
@@ -841,7 +850,7 @@ export function Board({
                   inspect(target);
                   notify("已将原文转到目标草稿，请重新核对资料后派发");
                 }}>
-                <option value="" disabled>改派到其他账号草稿…</option>
+                <option value="" disabled>{tr("改派到其他账号草稿…")}</option>
                 {rows.filter(t => eligible(t) && !drafts[idOf(t)]).map(t => <option key={idOf(t)} value={idOf(t)}>{name(t)}</option>)}
               </select>}
             </div>
@@ -855,7 +864,7 @@ export function Board({
               disabled={savingApproval}
               onClick={() => go(r)}
             >
-              {accounts && a.authState === "authenticated" ? "打开 Muse 网页" : action(r)}
+              {accounts && a.authState === "authenticated" ? tr("打开 Muse 网页") : tr(action(r))}
               <ArrowUpRight />
             </Button>
           )}
@@ -872,7 +881,7 @@ export function Board({
         (demo ? " demo" : "")
       }
     >
-      <nav className="mb-nav" aria-label="主导航">
+      <nav className="mb-nav" aria-label={tr("主导航")}>
         <div className="mb-brand" onMouseDown={drag}>
           <img src={logo} alt="" />
           <b>Muse Board</b>
@@ -880,38 +889,38 @@ export function Board({
         <div className="mb-links">
           <Button
             variant="link"
-            aria-label="任务工作台"
+            aria-label={tr("任务工作台")}
             aria-pressed={!page && !team && !accounts}
             onClick={() => navigate(false)}
           >
             <LayoutGrid />
-            <span>任务工作台</span>
+            <span>{tr("任务工作台")}</span>
           </Button>
           <Button
             variant="link"
-            aria-label="账号管理"
+            aria-label={tr("账号管理")}
             aria-pressed={!page && !team && accounts}
             onClick={() => navigate(true)}
           >
             <UsersRound />
-            <span>账号管理</span>
+            <span>{tr("账号管理")}</span>
           </Button>
-          {!demo && <Button variant="link" aria-label="团队中心" aria-pressed={!page && team}
+          {!demo && <Button variant="link" aria-label={tr("团队中心")} aria-pressed={!page && team}
             onClick={() => { reset(); setTeam(true); showDrawer(false); }}>
-            <BookOpen /><span>团队中心</span>
+            <BookOpen /><span>{tr("团队中心")}</span>
           </Button>}
           {!demo && ([
             ["员工", UsersRound], ["任务记录", ListChecks], ["创作台", Clapperboard], ["素材库", Archive], ["外部接入", KeyRound],
           ] as const).map(([name, Icon]) => (
-            <Button key={name} variant="link" aria-label={name} aria-pressed={page === name}
+            <Button key={name} variant="link" aria-label={tr(name)} aria-pressed={page === name}
               onClick={() => { setPage(name); setTeam(false); showDrawer(false); }}>
-              <Icon/><span>{name}</span>
+              <Icon/><span>{tr(name)}</span>
             </Button>
           ))}
           {demo && (
             <Button
               variant="link"
-              aria-label="五账号试跑"
+              aria-label={tr("五账号试跑")}
               onClick={() => {
                 demo();
                 navigate(false);
@@ -919,19 +928,19 @@ export function Board({
               }}
             >
               <Play />
-              <span>五账号试跑</span>
+              <span>{tr("五账号试跑")}</span>
             </Button>
           )}
           {!demo && (
-            <Button variant="link" aria-label="会话中心" onClick={close}>
+            <Button variant="link" aria-label={tr("会话中心")} onClick={close}>
               <MessageSquare />
-              <span>会话中心</span>
+              <span>{tr("会话中心")}</span>
             </Button>
           )}
         </div>
         <div className="mb-subtitle">
-          <span>Muse 账号 · {rows.length}</span>
-          <Button variant="icon" aria-label="添加账号" onClick={add}>
+          <span>{tr("Muse 账号 ·")} {rows.length}</span>
+          <Button variant="icon" aria-label={tr("添加账号")} onClick={add}>
             <Plus />
           </Button>
         </div>
@@ -949,64 +958,84 @@ export function Board({
             >
               <span className={art(r)} />
               <span>{name(r)}</span>
-              <i className={"is-" + r.phase} aria-label={phases[r.phase][0]} />
+              <i className={"is-" + r.phase} aria-label={tr(phases[r.phase][0])} />
             </Button>
           ))}
         </div>
         <div className="mb-bottom">
-          {demo && <small title="本地模拟，不连接 Muse">离线演示</small>}
+          {demo && <small title={tr("本地模拟，不连接 Muse")}>{tr("离线演示")}</small>}
           {updates && (
-            <Button variant="link" aria-label="检查更新" title={updateLabel || "检查更新"} onClick={updates}>
+            <Button variant="link" aria-label={tr("检查更新")} title={tr(updateLabel || "检查更新")} onClick={updates}>
               <RefreshCw />
-              <span>{updateLabel || "检查更新"}</span>
+              <span>{tr(updateLabel || "检查更新")}</span>
               {updateLabel && <i className="mb-release-dot" />}
             </Button>
           )}
           {settings && (
-            <Button variant="link" aria-label="应用设置" onClick={settings}>
+            <Button variant="link" aria-label={tr("应用设置")} onClick={settings}>
               <Settings2 />
-              <span>应用设置</span>
+              <span>{tr("应用设置")}</span>
             </Button>
           )}
           <Button
             variant="link"
-            aria-label={dark ? "浅色模式" : "深色模式"}
+            aria-label={dark ? tr("浅色模式") : tr("深色模式")}
             onClick={() => {
               theme?.(!dark);
               tick((v) => v + 1);
             }}
           >
             {dark ? <Sun /> : <Moon />}
-            <span>{dark ? "浅色模式" : "深色模式"}</span>
+            <span>{dark ? tr("浅色模式") : tr("深色模式")}</span>
           </Button>
         </div>
       </nav>
       <header className="mb-top" onMouseDown={drag}>
         <Button
           variant="icon"
-          aria-label="切换侧栏"
+          aria-label={tr("切换侧栏")}
           onClick={() => collapse(!collapsed)}
         >
           <PanelLeft />
         </Button>
+        {!demo && <label className="mb-mobile-nav">
+          <PanelLeft />
+          <select aria-label={tr("主导航")} value={page || (team ? "团队中心" : accounts ? "账号管理" : "任务工作台")}
+            onChange={event => {
+              const name = event.target.value;
+              if (name === "会话中心") return close();
+              if (name === "应用设置") return settings?.();
+              if (name === "检查更新") return updates?.();
+              if (name === "theme") { theme?.(!dark); tick(v => v + 1); return; }
+              navigate(name === "账号管理");
+              if (name === "团队中心") setTeam(true);
+              else if (name !== "任务工作台" && name !== "账号管理") setPage(name);
+            }}>
+            {["任务工作台", "账号管理", "团队中心", "员工", "任务记录", "创作台", "素材库", "外部接入", "会话中心"].map(name =>
+              <option key={name} value={name}>{tr(name)}</option>)}
+            {settings && <option value="应用设置">{tr("应用设置")}</option>}
+            {updates && <option value="检查更新">{tr("检查更新")}</option>}
+            {theme && <option value="theme">{tr(dark ? "浅色模式" : "深色模式")}</option>}
+          </select>
+        </label>}
         <div className="mb-crumb">
-          工作空间
+          {tr("工作空间")}
           <ChevronRight />
-          <strong>{page || (team ? "团队中心" : accounts ? "账号管理" : "任务工作台")}</strong>
+          <strong>{tr(page) || (team ? tr("团队中心") : accounts ? tr("账号管理") : tr("任务工作台"))}</strong>
         </div>
         {page ? <div style={{flex:1}} /> : <label className="mb-search">
           <Search />
           <input
             ref={search}
-            placeholder={team ? "搜索当前资料" : "搜索账号或任务"}
-            aria-label={team ? "搜索当前资料" : "搜索账号或任务"}
+            placeholder={team ? tr("搜索当前资料") : tr("搜索账号或任务")}
+            aria-label={team ? tr("搜索当前资料") : tr("搜索账号或任务")}
             value={query}
             onChange={(ev) => setQuery(ev.target.value)}
           />
           {query ? (
             <Button
               variant="icon"
-              aria-label="清空搜索"
+              aria-label={tr("清空搜索")}
               onClick={() => setQuery("")}
             >
               <X />
@@ -1017,7 +1046,7 @@ export function Board({
         </label>}
         <Button
           variant="icon"
-          aria-label="刷新状态"
+          aria-label={tr("刷新状态")}
           disabled={refreshing}
           onClick={async () => {
             refresh(true);
@@ -1030,7 +1059,7 @@ export function Board({
         </Button>
         <Button
           variant="icon"
-          aria-label="切换详情"
+          aria-label={tr("切换详情")}
           aria-pressed={!!activeDetail}
           disabled={!current || team || !!page}
           onClick={() => (compact ? showDrawer(!drawer) : showDetail(!detail))}
@@ -1041,21 +1070,21 @@ export function Board({
           <div className="mb-win">
             <Button
               variant="icon"
-              aria-label="最小化"
+              aria-label={tr("最小化")}
               onClick={() => windowAction?.("minimize")}
             >
               <Minus />
             </Button>
             <Button
               variant="icon"
-              aria-label="最大化或还原"
+              aria-label={tr("最大化或还原")}
               onClick={() => windowAction?.("toggle_maximize")}
             >
               <Square />
             </Button>
             <Button
               variant="icon"
-              aria-label="关闭窗口"
+              aria-label={tr("关闭窗口")}
               onClick={() => windowAction?.("close")}
             >
               <X />
@@ -1069,17 +1098,17 @@ export function Board({
       }}/> : page === "任务记录" ? <TaskCenter/> : page === "外部接入" ? <AgentAccess/> : page === "创作台" ? <Studio accounts={rows.map(r => r.account)}/> : page === "素材库" ? <Assets/> : team ? <Team queue={queue} rows={rows} selected={selected} select={select} query={query} clear={reset} notify={notify} add={add} /> :
       <main className="mb-main">
         <div className="mb-heading">
-          <h1>{accounts ? "账号管理" : "任务工作台"}</h1>
+          <h1>{accounts ? tr("账号管理") : tr("任务工作台")}</h1>
           {!!rows.length &&
             (accounts ? (
               <Button variant="primary" onClick={add}>
                 <Plus />
-                添加账号
+                {tr("添加账号")}
               </Button>
             ) : (
               <Button variant="primary" onClick={() => setBatch(true)}>
                 <Plus />
-                新建任务{ready.length ? " · " + ready.length : ""}
+                {tr("新建任务")}{ready.length ? " · " + ready.length : ""}
               </Button>
             ))}
         </div>
@@ -1087,12 +1116,8 @@ export function Board({
           <div className="mb-toolbar">
             {accounts ? (
               <span>
-                {rows.length} 个账号 ·{" "}
-                {
-                  rows.filter((r) => r.account.authState === "authenticated")
-                    .length
-                }{" "}
-                个已登录
+                {tr("{0} 个账号 · {1} 个已登录", rows.length,
+                  rows.filter((r) => r.account.authState === "authenticated").length)}
               </span>
             ) : (
               <Tabs.Root
@@ -1102,10 +1127,10 @@ export function Board({
                   scroll.current?.scrollTo(0, 0);
                 }}
               >
-                <Tabs.List aria-label="任务状态">
+                <Tabs.List aria-label={tr("任务状态")}>
                   {filters.map((f) => (
                     <Tabs.Trigger key={f} value={f}>
-                      {f}
+                      {tr(f)}
                       <b>{rows.filter((r) => matches(r, f)).length}</b>
                     </Tabs.Trigger>
                   ))}
@@ -1115,7 +1140,7 @@ export function Board({
             <div className="mb-switch">
               <Button
                 variant="icon"
-                aria-label="网格视图"
+                aria-label={tr("网格视图")}
                 aria-pressed={!list}
                 onClick={() => setList(false)}
               >
@@ -1123,7 +1148,7 @@ export function Board({
               </Button>
               <Button
                 variant="icon"
-                aria-label="列表视图"
+                aria-label={tr("列表视图")}
                 aria-pressed={list}
                 onClick={() => setList(true)}
               >
@@ -1133,13 +1158,14 @@ export function Board({
           </div>
         )}
         <div className="mb-scroll" ref={scroll}>
+          {!demo && !accounts && <GettingStarted empty={!rows.length} visit={setPage} />}
           {visible.length ? (
             <div className={list ? "mb-list" : "mb-grid"}>
               {visible.map(card)}
               {!query && filter === "全部" && (
                 <button type="button" className="mb-add" onClick={add}>
                   <Plus />
-                  添加 Muse 账号
+                  {tr("添加 Muse 账号")}
                 </button>
               )}
             </div>
@@ -1148,17 +1174,17 @@ export function Board({
               {rows.length ? (
                 <>
                   <Search />
-                  <strong>没有匹配的账号</strong>
-                  <Button onClick={reset}>显示全部</Button>
+                  <strong>{tr("没有匹配的账号")}</strong>
+                  <Button onClick={reset}>{tr("显示全部")}</Button>
                 </>
               ) : (
                 <>
                   <div className="mb-panorama" />
-                  <strong>添加第一个 Muse 账号</strong>
-                  <p>逐个登录你的账号，再为每个账号分配独立任务。</p>
+                  <strong>{tr("添加第一个 Muse 账号")}</strong>
+                  <p>{tr("逐个登录你的账号，再为每个账号分配独立任务。")}</p>
                   <Button variant="primary" onClick={add}>
                     <Plus />
-                    添加 Muse 账号
+                    {tr("添加 Muse 账号")}
                   </Button>
                 </>
               )}
@@ -1171,7 +1197,7 @@ export function Board({
           {compact && (
             <button
               className="mb-scrim"
-              aria-label="关闭侧面板"
+              aria-label={tr("关闭侧面板")}
               onClick={() => showDrawer(false)}
             />
           )}
@@ -1180,34 +1206,36 @@ export function Board({
       )}
       <footer className="mb-footer">
         <Layers3 />
-        <strong>任务队列</strong>
-        <span>{queue.stopped ? "已暂停" : running + " 运行中"}</span>
+        <strong>{tr("任务队列")}</strong>
+        <span>{queue.stopped ? tr("已暂停") : running + " " + tr("运行中")}</span>
         {!!approvals.length && (
-          <Button variant="link" title="查看等待审批的单聊，等待期间不占并发名额"
+          <Button variant="link" title={tr("查看等待审批的单聊，等待期间不占并发名额")}
+            aria-label={approvals.length + " " + tr("待审批")}
             onClick={() => {
               navigate(false);
               setFilter("待处理");
               inspect(approvals[0]);
             }}>
-            {approvals.length} 待审批
+            <span>{approvals.length} {tr("待审批")}</span>
+            <span className="mb-review-short">{approvals.length} {getLanguage() === "en" ? "Review" : "待审批"}</span>
           </Button>
         )}
-        <span>{queue.count} 排队</span>
+        <span>{queue.count} {tr("排队")}</span>
         <Button
           variant="icon"
           disabled={!!queue.warning || scheduling}
-          aria-label={queue.stopped ? "继续派发" : "暂停派发"}
+          aria-label={queue.stopped ? tr("继续派发") : tr("暂停派发")}
           title={
-            queue.stopped ? "继续派发" : "暂停后续派发，已发送任务继续执行"
+            queue.stopped ? tr("继续派发") : tr("暂停后续派发，已发送任务继续执行")
           }
           onClick={() => schedule("paused", !queue.stopped)}
         >
           {queue.stopped ? <Play /> : <Pause />}
         </Button>
-        <label title="仅限制新派发。审批通过后原任务可恢复，运行数可能暂时超过上限。">
-          并发上限
+        <label title={tr("仅限制新派发。审批通过后原任务可恢复，运行数可能暂时超过上限。")}>
+          <span>{tr("并发上限")}</span>
           <select
-            aria-label="并发上限"
+            aria-label={tr("并发上限")}
             value={queue.max}
             disabled={scheduling}
             onChange={(ev) => schedule("limit", Number(ev.target.value))}
@@ -1220,7 +1248,8 @@ export function Board({
       </footer>
       {(queue.warning || notice) && (
         <div className="mb-toast" role="status">
-          {queue.warning || notice}
+          {tr(queue.warning) || (typeof notice === "string"
+            ? boardError(tBackend(notice)) : tr(notice.message, notice.value))}
         </div>
       )}
       <Dialog.Root
@@ -1245,26 +1274,26 @@ export function Board({
           <div className="mb-heading">
             <Dialog.Title>
               {confirming
-                ? "核对 " + review.length + " 个账号的任务"
-                : "新建任务"}
+                ? review.length === 1 ? tr("核对 1 个账号的任务") : tr("核对 {0} 个账号的任务", review.length)
+                : tr("新建任务")}
             </Dialog.Title>
             <Dialog.Close asChild>
-              <Button variant="icon" aria-label="关闭任务编辑">
+              <Button variant="icon" aria-label={tr("关闭任务编辑")}>
                 <X />
               </Button>
             </Dialog.Close>
           </div>
           <Dialog.Description>
             {confirming
-              ? "任务和勾选的资料将发到各自的当前轻量单聊，沿用已有上下文。"
-              : "为当前筛选范围内的账号分别填写任务，留空的账号会跳过。"}
+              ? tr("任务和勾选的资料将发到各自的当前轻量单聊，沿用已有上下文。")
+              : tr("为当前筛选范围内的账号分别填写任务，留空的账号会跳过。")}
           </Dialog.Description>
-          {confirming && reviewAlert && <p role="alert">{reviewAlert}</p>}
+          {confirming && reviewAlert && <p role="alert">{tr(reviewAlert)}</p>}
           <div className="mb-fields" key={confirming ? "confirm" : "edit"}>
             {confirming
               ? review.map((id) => (
                   <section key={id}>
-                    <strong>{find(id)?.account.alias || "账号已移除"}</strong>
+                    <strong>{find(id)?.account.alias || tr("账号已移除")}</strong>
                     <p>{drafts[id]}</p>
                     <AssignmentReview
                       disabled={verifying}
@@ -1284,29 +1313,29 @@ export function Board({
                     {eligible(r) && input(r)}
                   </section>
                 ))}
-            {!visible.length && <p>当前没有匹配的账号，请返回修改筛选条件。</p>}
+            {!visible.length && <p>{tr("当前没有匹配的账号，请返回修改筛选条件。")}</p>}
           </div>
           <div className="mb-dialog-end">
             <small>
-              {queue.warning ||
+              {tr(queue.warning) ||
                 (confirming && !valid
-                  ? "账号或对话已变化，请返回检查。"
+                  ? tr("账号或对话已变化，请返回检查。")
                   : queue.stopped
-                    ? "队列已暂停，恢复后派发"
+                    ? tr("队列已暂停，恢复后派发")
                     : !confirming && !visible.some(eligible)
-                      ? "当前没有可派发的账号"
-                      : "并发上限 " + queue.max)}
+                      ? tr("当前没有可派发的账号")
+                      : tr("并发上限") + " " + queue.max)}
             </small>
             {confirming ? (
               <>
-                <Button onClick={() => setReview([])}>返回修改</Button>
+                <Button onClick={() => setReview([])}>{tr("返回修改")}</Button>
                 <Button
                   variant="primary"
                   disabled={verifying || !valid || !prepared || !!queue.warning}
                   onClick={() => setVerifying(true)}
                 >
                   <Check />
-                  {verifying ? "正在复核资料…" : "确认派发"}
+                  {verifying ? tr("正在复核资料…") : tr("确认派发")}
                 </Button>
               </>
             ) : (
@@ -1316,7 +1345,7 @@ export function Board({
                 onClick={() => check(ready)}
               >
                 <ListTodo />
-                核对任务 ({ready.length})
+                {tr("核对任务")} ({ready.length})
               </Button>
             )}
           </div>

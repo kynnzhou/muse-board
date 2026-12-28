@@ -17,6 +17,29 @@ function queueFor(batch, handler) {
     restart() { q = new StudioQueue(restoreQueue(snapshot), call, save); }, tick: () => q.tick(["a"]) };
 }
 
+test("submitted failures and unfinished downloads cannot be regenerated or marked delivered", async () => {
+  for (const [patch, expected] of [
+    [{ status: "failed", studioNode: "sent" }, "needs_review"],
+    [{ status: "failed", failureStage: "submitted" }, "needs_review"],
+    [{ status: "done", downloadPending: [1] }, "download_pending"],
+  ]) {
+    const f = queueFor(makeBatch([input(1)], "", ["a"]), (_, args) => ({ ...result(args, "t"), ...patch }));
+    await f.tick(); f.restart();
+    assert.equal(f.batch.jobs[0].status, expected);
+    f.q.retry(f.batch.id); await f.tick();
+    assert.equal(f.calls.length, 1);
+  }
+});
+
+test("restored submitted failures cannot be retried from a saved queue", async () => {
+  const batch = makeBatch([input(1)], "", ["a"]);
+  Object.assign(batch.jobs[0], { taskId: "sent", submitted: true, status: "failed" });
+  const f = queueFor(batch, () => assert.fail("unexpected dispatch"));
+  f.restart(); f.q.retry(batch.id); await f.tick();
+  assert.equal(f.batch.jobs[0].status, "needs_review");
+  assert.equal(f.calls.length, 0);
+});
+
 test("Studio waits for global dispatch capacity without consuming an attempt", async () => {
   const reasons = ["工作台已暂停派发", "已达到工作台并发上限"];
   const f = queueFor(makeBatch([input(1)], "demo", ["a"]), (_, args) => {

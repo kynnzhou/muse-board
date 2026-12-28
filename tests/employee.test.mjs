@@ -49,8 +49,8 @@ test("employee commands send only the reviewed revision and camelCase payload", 
   await employees.undo(e);
   await employees.snapshots(e.id);
   await employees.restore(e, "s1");
-  await employees.exportZip(e.id);
-  await employees.exportZip(e.id, "s1");
+  await employees.exportZip(e);
+  await employees.exportZip(e, "s1");
   await employees.importZip("UEs=", " ");
   await employees.importZip("UEs=", " 副本 ");
   await employees.remove(e, "样例");
@@ -63,7 +63,7 @@ test("employee commands send only the reviewed revision and camelCase payload", 
     { action: "employee_undo", args: v },
     { action: "employee_snapshots", args: { id: "e1" } },
     { action: "employee_restore", args: { ...v, snapshotId: "s1" } },
-    { action: "employee_export", args: { id: "e1" } },
+    { action: "employee_export", args: v },
     { action: "employee_export", args: { id: "e1", snapshotId: "s1" } },
     { action: "employee_import", args: { data: "UEs=" } },
     { action: "employee_import", args: { data: "UEs=", name: "副本" } },
