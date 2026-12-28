@@ -1,0 +1,47 @@
+name: Muse Board checks
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+permissions:
+  contents: read
+jobs:
+  board:
+    name: Board tests and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - run: npm ci --no-fund --no-audit
+      - run: node --experimental-strip-types --test tests/*.test.mjs
+      - run: npm run build
+  windows-startup:
+    name: Windows desktop startup
+    runs-on: windows-latest
+    timeout-minutes: 45
+    if: github.event_name == 'pull_request'
+    env:
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - run: npm ci --no-fund --no-audit
+      - run: npm run build
+      - run: cargo build --locked --manifest-path src-tauri/Cargo.toml --release --features tauri/custom-protocol --bin multi-agent-account-manager
+      - name: Verify the main window and WebView2 on a clean Windows runner
+        shell: pwsh
+        run: ./tests/windows-startup.ps1

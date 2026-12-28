@@ -6,10 +6,15 @@ import {
 } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Tabs from "@radix-ui/react-tabs";
+import { Team } from "./Team";
+import { AssignmentReview } from "./AssignmentReview";
+import { assignmentText, originalTask, planAssignment, type Choice } from "./assignment";
+import { libraryStore } from "./library";
 import { Button } from "./Button";
 import { reviewMessages } from "./review";
 import {
   ArrowUpRight,
+  BookOpen,
   Check,
   ChevronRight,
   Circle,
@@ -43,7 +48,7 @@ import {
   UsersRound,
   X,
 } from "lucide-react";
-import { BoardQueue, busy, type Job, type Phase } from "./queue";
+import { BoardQueue, busy, executing, type Job, type Phase } from "./queue";
 import logo from "./art/mark.png";
 import "./board.css";
 
@@ -160,7 +165,8 @@ export function Board({
   const [filter, setFilter] = useState("全部"),
     [query, setQuery] = useState(""),
     [list, setList] = useState(false),
-    [accounts, setAccounts] = useState(false);
+    [accounts, setAccounts] = useState(false),
+    [team, setTeam] = useState(false);
   const [selected, select] = useState(""),
     [collapsed, collapse] = useState(false),
     [detail, showDetail] = useState(true),
@@ -170,12 +176,32 @@ export function Board({
     [review, setReview] = useState<string[]>([]),
     [batch, setBatch] = useState(false);
   const [savingApproval, setSavingApproval] = useState(false);
+  const [plans, setPlans] = useState<Record<string, Choice[] | null>>({});
+  useEffect(() => {
+    if (!review.length) {
+      setPlans({});
+      return;
+    }
+    let active = true;
+    for (const id of review) {
+      const save = (choices: Choice[] | null) => {
+        if (active) setPlans(prev => ({ ...prev, [id]: choices }));
+      };
+      if (demo) save([]);
+      else libraryStore(id)
+        .then(lib => save(planAssignment(lib, drafts[id])))
+        .catch(() => save(null));
+    }
+    return () => { active = false; };
+    // Match once per review. A different account's failed send may restore its draft.
+  }, [review]);
   const [notice, notify] = useState(""),
     [, tick] = useState(0),
     [refreshing, refresh] = useState(false);
   // An explicit session shortcut selects its destination once, preserving later edits.
   useEffect(() => {
     if (!open || !entry) return;
+    setTeam(false);
     setAccounts(entry.account !== undefined);
     setQuery("");
     setFilter("全部");
@@ -196,7 +222,7 @@ export function Board({
     modal = batch || confirming;
   useEffect(() => {
     queue.changed = () => tick((v) => v + 1);
-    queue.restore = (id, text) => setDrafts((d) => ({ ...d, [id]: text }));
+    queue.restore = (id, text, original) => setDrafts((d) => ({ ...d, [id]: originalTask(text, original) }));
     return () => {
       queue.changed = () => {};
       queue.restore = () => {};
@@ -225,7 +251,7 @@ export function Board({
   useEffect(() => {
     if (!open || modal) return;
     const key = (ev: KeyboardEvent) => {
-      if (ev.isComposing || ev.defaultPrevented) return;
+      if (ev.isComposing || ev.defaultPrevented || document.querySelector(".team-dialog")) return;
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
         ev.preventDefault();
         showDrawer(false);
@@ -255,9 +281,10 @@ export function Board({
   );
   const current = visible.find((r) => idOf(r) === selected) ?? visible[0];
   const ready = visible.filter((r) => eligible(r) && drafts[idOf(r)]?.trim());
-  const running = rows.filter((r) =>
-    ["running", "review", "sending"].includes(r.phase),
-  ).length;
+  const running = rows.filter((r) => executing(r.phase)).length;
+  const approvals = rows.filter((r) => r.phase === "review");
+  const outgoing = Object.fromEntries(review.map(id => [id, assignmentText(drafts[id] ?? "", plans[id] ?? [])]));
+  const prepared = review.every(id => plans[id] && outgoing[id].length <= 60000);
   const valid = review.every((id) => {
     const r = find(id);
     return (
@@ -267,7 +294,7 @@ export function Board({
       drafts[id]?.trim()
     );
   });
-  const activeDetail = current && (compact ? drawer : detail);
+  const activeDetail = !team && current && (compact ? drawer : detail);
   const art = (r: Job) => "mb-art art-" + (rows.indexOf(r) % 6);
   function reset() {
     setQuery("");
@@ -276,6 +303,7 @@ export function Board({
   }
   function navigate(value: boolean) {
     reset();
+    setTeam(false);
     setAccounts(value);
     showDrawer(false);
   }
@@ -288,26 +316,27 @@ export function Board({
     setDrafts((d) => ({ ...d, [id]: text }));
   }
   function retract(r: Job) {
-    edit(idOf(r), r.prompt);
+    const restore = queue.canRestore(idOf(r));
+    if (restore) edit(idOf(r), originalTask(r.prompt, queue.originalText(idOf(r))));
     queue.remove(idOf(r));
     reset();
-    notify("已撤回，内容保留在草稿中");
+    notify(restore ? "已撤回，内容保留在草稿中" : "已撤回团队中心请求");
   }
   function check(jobs: Job[]) {
     const ids = jobs.map(idOf);
+    setPlans({});
     setChecked(Object.fromEntries(ids.map((id) => [id, queue.contextKey(id)])));
     setReview(ids);
   }
   function send() {
     if (
       !valid ||
+      !prepared ||
       queue.warning ||
       review.some((id) => queue.contextKey(id) !== checked[id])
     )
       return;
-    const ids = queue.enqueue(
-      Object.fromEntries(review.map((id) => [id, drafts[id]])),
-    );
+    const ids = queue.enqueue(outgoing, true, drafts);
     setDrafts((d) =>
       Object.fromEntries(Object.entries(d).filter(([id]) => !ids.includes(id))),
     );
@@ -567,7 +596,7 @@ export function Board({
                 </div>
               )}
               {phase === "error" && eligible(r) && prompt && !drafts[id] && (
-                <Button onClick={() => edit(id, prompt)}>填入草稿</Button>
+                <Button onClick={() => edit(id, originalTask(prompt))}>填入草稿</Button>
               )}
             </section>
           )}
@@ -627,7 +656,7 @@ export function Board({
           <Button
             variant="link"
             aria-label="任务工作台"
-            aria-pressed={!accounts}
+            aria-pressed={!team && !accounts}
             onClick={() => navigate(false)}
           >
             <LayoutGrid />
@@ -636,12 +665,16 @@ export function Board({
           <Button
             variant="link"
             aria-label="账号管理"
-            aria-pressed={accounts}
+            aria-pressed={!team && accounts}
             onClick={() => navigate(true)}
           >
             <UsersRound />
             <span>账号管理</span>
           </Button>
+          {!demo && <Button variant="link" aria-label="团队中心" aria-pressed={team}
+            onClick={() => { reset(); setTeam(true); showDrawer(false); }}>
+            <BookOpen /><span>团队中心</span>
+          </Button>}
           {demo && (
             <Button
               variant="link"
@@ -675,9 +708,10 @@ export function Board({
               key={idOf(r)}
               variant="link"
               title={name(r)}
+              aria-pressed={team ? idOf(r) === (find(selected) || rows[0]).account.uuid : undefined}
               onClick={() => {
                 reset();
-                inspect(r);
+                if (team) select(idOf(r)); else inspect(r);
               }}
             >
               <span className={art(r)} />
@@ -725,14 +759,14 @@ export function Board({
         <div className="mb-crumb">
           工作空间
           <ChevronRight />
-          <strong>{accounts ? "账号管理" : "任务工作台"}</strong>
+          <strong>{team ? "团队中心" : accounts ? "账号管理" : "任务工作台"}</strong>
         </div>
         <label className="mb-search">
           <Search />
           <input
             ref={search}
-            placeholder="搜索账号或任务"
-            aria-label="搜索账号或任务"
+            placeholder={team ? "搜索当前资料" : "搜索账号或任务"}
+            aria-label={team ? "搜索当前资料" : "搜索账号或任务"}
             value={query}
             onChange={(ev) => setQuery(ev.target.value)}
           />
@@ -765,7 +799,7 @@ export function Board({
           variant="icon"
           aria-label="切换详情"
           aria-pressed={!!activeDetail}
-          disabled={!current}
+          disabled={!current || team}
           onClick={() => (compact ? showDrawer(!drawer) : showDetail(!detail))}
         >
           <PanelRight />
@@ -796,6 +830,7 @@ export function Board({
           </div>
         )}
       </header>
+      {team ? <Team queue={queue} rows={rows} selected={selected} select={select} query={query} clear={reset} notify={notify} add={add} /> :
       <main className="mb-main">
         <div className="mb-heading">
           <h1>{accounts ? "账号管理" : "任务工作台"}</h1>
@@ -894,7 +929,7 @@ export function Board({
             </div>
           )}
         </div>
-      </main>
+      </main>}
       {activeDetail && (
         <>
           {compact && (
@@ -911,6 +946,16 @@ export function Board({
         <Layers3 />
         <strong>任务队列</strong>
         <span>{queue.stopped ? "已暂停" : running + " 运行中"}</span>
+        {!!approvals.length && (
+          <Button variant="link" title="查看等待审批的单聊，等待期间不占并发名额"
+            onClick={() => {
+              navigate(false);
+              setFilter("待处理");
+              inspect(approvals[0]);
+            }}>
+            {approvals.length} 待审批
+          </Button>
+        )}
         <span>{queue.count} 排队</span>
         <Button
           variant="icon"
@@ -923,7 +968,7 @@ export function Board({
         >
           {queue.stopped ? <Play /> : <Pause />}
         </Button>
-        <label>
+        <label title="仅限制新派发。审批通过后原任务可恢复，运行数可能暂时超过上限。">
           并发上限
           <select
             aria-label="并发上限"
@@ -974,7 +1019,7 @@ export function Board({
           </div>
           <Dialog.Description>
             {confirming
-              ? "每条任务将发送到对应账号的当前轻量单聊，沿用已有上下文。"
+              ? "任务和勾选的资料将发到各自的当前轻量单聊，沿用已有上下文。"
               : "为当前筛选范围内的账号分别填写任务，留空的账号会跳过。"}
           </Dialog.Description>
           <div className="mb-fields" key={confirming ? "confirm" : "edit"}>
@@ -983,6 +1028,11 @@ export function Board({
                   <section key={id}>
                     <strong>{find(id)?.account.alias || "账号已移除"}</strong>
                     <p>{drafts[id]}</p>
+                    <AssignmentReview
+                      choices={plans[id]}
+                      text={outgoing[id]}
+                      update={choices => setPlans(prev => ({ ...prev, [id]: choices }))}
+                    />
                   </section>
                 ))
               : visible.map((r) => (
@@ -1013,7 +1063,7 @@ export function Board({
                 <Button onClick={() => setReview([])}>返回修改</Button>
                 <Button
                   variant="primary"
-                  disabled={!valid || !!queue.warning}
+                  disabled={!valid || !prepared || !!queue.warning}
                   onClick={send}
                 >
                   <Check />

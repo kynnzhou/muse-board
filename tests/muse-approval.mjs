@@ -91,6 +91,321 @@ try {
   await paused.evaluate(()=>window.__museBoardReview.pulse());
   await check(paused,[['pulse','使用浏览器']]);
   console.log('PASS master draft retained, four workers, panel opening, disclosure, all four buttons, deduplication, host pulse, guards and stop');
+  // The native controls have icon labels but no pending banner. The panel
+  // mounts asynchronously and may return to Activity after a reconnect.
+  const tabs = '<nav><button aria-pressed="true" aria-label="动态"></button>' +
+    '<button aria-pressed="false" aria-label="批准"></button><button aria-pressed="false" aria-label="身份"></button></nav>';
+  const tabPage = await start('<aside><header>空闲中</header>'+tabs+'<div id="panel"></div></aside>');
+  await tabPage.evaluate(card => {
+    window.time = Date.now();
+    Date.now = () => window.time;
+    window.wakes = 0;
+    window.addEventListener('focus', e => { if (!e.isTrusted) window.wakes++; });
+    for (const btn of document.querySelectorAll('nav button')) btn.onclick = () => {
+      document.querySelectorAll('nav button').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      const panel = document.querySelector('#panel');
+      panel.innerHTML = '';
+      if (btn.getAttribute('aria-label') === '批准') setTimeout(() => {
+        panel.innerHTML = '<h3>需要审核</h3>'+card+'<h3>批准记录</h3>';
+      }, 100);
+    };
+  },make('onWake',web,'允许一次','拒绝'));
+  await apply(tabPage,{web:true},1);
+  await tabPage.waitForFunction(() => window.__museBoardReview.clicks === 1);
+  await check(tabPage,[[undefined,''],['onWake','允许一次']]);
+  await tabPage.locator('button[aria-label="动态"]').click();
+  const tick = (p, ms, background=true) => p.evaluate(({ms,background})=>{
+    window.time += ms;
+    window.__museBoardReview.pulse(background);
+    return window.__museBoardReview.status;
+  },{ms,background});
+  assert.equal(await tick(tabPage, 20000, false), 'browsing');
+  assert.equal(await tick(tabPage, 4000), 'opening');
+  await tabPage.waitForFunction(() => document.querySelector('#panel h3'));
+  await tick(tabPage, 4000);
+  assert.equal(await tabPage.evaluate(()=>window.__museBoardReview.clicks),1);
+  await tabPage.evaluate(()=>{window.dispatchEvent(new Event('online'));});
+  await tick(tabPage, 12000);
+  await tick(tabPage, 4000);
+  assert.equal(await tabPage.evaluate(()=>window.wakes), 2);
+  await apply(tabPage,{},2);
+  await tabPage.evaluate(()=>document.querySelector('nav button').click());
+  await tabPage.waitForTimeout(450);
+  assert.equal(await tabPage.evaluate(()=>window.__museBoardReview.status),'off');
+  assert.equal(await tabPage.evaluate(()=>clicks.length),5);
+  const fakeTabs = await start('<div role="log">'+tabs+'</div><form>'+tabs+'</form><article>'+tabs+'</article>'+
+    '<div aria-label="批准记录">'+tabs+'</div><dialog open>'+tabs+'</dialog><section data-request-id="bad">'+tabs+'</section>'+
+    tabs.replace('aria-label="批准"','aria-label="批准" disabled') + '<button>批准</button>');
+  await apply(fakeTabs,all,1);
+  await fakeTabs.waitForTimeout(500);
+  await fakeTabs.evaluate(()=>document.querySelector('dialog').remove());
+  await fakeTabs.waitForFunction(()=>window.__museBoardReview.status === 'notReady');
+  await check(fakeTabs,[]);
+  const offline = await start('<aside><header>已断开连接</header>'+tabs+'<textarea>保留草稿</textarea></aside>');
+  await offline.evaluate(()=>{ window.time = Date.now(); Date.now = () => window.time; });
+  await apply(offline,all,1);
+  assert.equal(await tick(offline, 0),'waking');
+  assert.equal(await tick(offline, 32000),'disconnected');
+  const recover = (version=1, delay=2000) => offline.evaluate(({version,delay})=>
+    window.__museBoardReview.recover(version, Date.now()+delay),{version,delay});
+  assert.equal(await recover(),false);
+  await offline.evaluate(()=>{document.querySelector('textarea').value='';window.__maamGroupJobs={job:1};});
+  assert.equal(await recover(),false);
+  await offline.evaluate(()=>{window.__maamGroupJobs={};document.body.insertAdjacentHTML('beforeend','<progress></progress>');});
+  assert.equal(await recover(),false);
+  await offline.evaluate(()=>document.querySelector('progress').remove());
+  assert.equal(await recover(2),false);
+  assert.equal(await recover(1,-1),false);
+  await check(offline,[]);
+  const reloaded = offline.waitForEvent('load');
+  await recover();
+  await reloaded;
+  assert.equal(await offline.evaluate(()=>typeof window.__museBoardReview),'undefined');
+  const network = await start('<aside><header>空闲中</header>'+tabs+'</aside>');
+  await network.evaluate(()=>{
+    window.time=Date.now(); Date.now=()=>window.time;
+    window.wakes=0;
+    window.addEventListener('focus',e=>{ if (!e.isTrusted) window.wakes++; });
+  });
+  await network.context().setOffline(true);
+  await apply(network,all,1);
+  assert.equal(await tick(network,0),'paused');
+  await check(network,[]);
+  await network.context().setOffline(false);
+  await network.waitForFunction(()=>navigator.onLine);
+  assert.equal(await tick(network,4000),'opening');
+  await network.evaluate(()=>{
+    window.time+=11000;
+    window.__museBoardReview.pulse(true,true);
+    window.__museBoardReview.pulse(true,true);
+  });
+  assert.equal(await network.evaluate(()=>window.wakes),2);
+  await check(network,[[undefined,'']]);
+  await network.close();
+  // Reproduce the first start with an idle avatar, selected shield and an
+  // indefinitely empty panel. All navigation, including reload, stays local.
+  const selectedShield = tabs.replace('true','false').replace('false" aria-label="批准','true" aria-label="批准');
+  const emptyPanel = '<aside><header>空闲中</header>'+selectedShield+
+    '<div id="content" aria-busy="true"><div role="progressbar"></div></div></aside>';
+  const fakeTime = p => p.evaluate(()=>{window.time=Date.now();Date.now=()=>window.time;});
+  const requestStartup = (p,front=false) => p.evaluate(front=>
+    window.__museBoardReview.recover(1, Date.now()+2000, true, front),front);
+  const startupPages = await Promise.all(Array.from({length:4},(_,i)=>start(emptyPanel+
+    (i===3?'<textarea>未发送</textarea>':''))));
+  await Promise.all(startupPages.map(async (p,i)=>{
+    await fakeTime(p);
+    await apply(p,all,1);
+    assert.equal(await tick(p,0,i!==0),'loadingPanel');
+    assert.equal(await tick(p,8000,i!==0),'loadingPanel');
+    assert.equal(await requestStartup(p,i===0),false);
+    if(i===3) {
+      await p.evaluate(()=>document.getElementById('content').outerHTML='<h3>批准记录</h3>');
+      assert.equal(await tick(p,12000),'waiting');
+      assert.equal(await requestStartup(p),false);
+      assert.equal(await p.locator('textarea').inputValue(),'未发送');
+      return;
+    }
+    assert.equal(await tick(p,12000,i!==0),'stalled');
+    await check(p,[]);
+    const loaded=p.waitForEvent('load');
+    await requestStartup(p,i===0);
+    await loaded;
+    await fakeTime(p);
+    await apply(p,all,2);
+    await p.evaluate(()=>window.__museBoardReview.pulse(true,false,false));
+    assert.equal(await tick(p,24000),'refreshFailed');
+    assert.equal(await p.evaluate(()=>window.__museBoardReview.recover(2,Date.now()+2000,true,false)),false);
+    await p.evaluate(()=>document.getElementById('content').outerHTML='<h3>批准记录</h3>');
+    assert.equal(await tick(p,4000),'waiting');
+  }));
+  await Promise.all(startupPages.map(p=>p.close()));
+  const guarded = await start(emptyPanel+'<main><textarea>草稿</textarea></main>');
+  await fakeTime(guarded);
+  await apply(guarded,all,1);
+  await tick(guarded,0);
+  assert.equal(await tick(guarded,24000),'holdDraft');
+  assert.equal(await requestStartup(guarded),false);
+  for (const html of ['<progress></progress>', '<button>停止生成</button>', '<div contenteditable="true">未发送</div>',
+    '<input type="password">','<dialog open></dialog>', '<div data-uploading="true"></div>']) {
+    await guarded.evaluate(html=>document.querySelector('main').innerHTML=html,html);
+    assert.equal(await requestStartup(guarded),false,html);
+  }
+  await guarded.evaluate(()=>document.querySelector('main').innerHTML='<textarea></textarea>');
+  await guarded.locator('textarea').click();
+  assert.equal(await tick(guarded,65000,false),'holdForeground');
+  assert.equal(await requestStartup(guarded,true),false);
+  assert.equal(await tick(guarded,4000,true),'stalled');
+  // Data arrived between the native check and the reload callback.
+  await guarded.evaluate(()=>document.getElementById('content').outerHTML='<h3>批准记录</h3>');
+  assert.equal(await requestStartup(guarded),false);
+  await guarded.close();
+  console.log('PASS first load: 3 stalled pages reload once, 1 ready page untouched, draft and refresh race protected');
+  // A stuck background panel may be remounted once even with a draft. Never
+  // reload that page. A visible empty history counts as mounted, not busy.
+  const remount = await start(emptyPanel+'<main><textarea>尚未发出</textarea></main>');
+  await fakeTime(remount);
+  await remount.evaluate(()=>{
+    for(const btn of document.querySelectorAll('nav button')) btn.onclick=()=>{
+      for(const b of document.querySelectorAll('nav button')) b.setAttribute('aria-pressed',String(b===btn));
+      const panel=document.querySelector('#content');
+      panel.innerHTML=btn.getAttribute('aria-label')==='批准'?'<div>暂无批准记录</div>':'动态内容';
+      panel.removeAttribute('aria-busy');
+    };
+  });
+  await apply(remount,all,1);
+  assert.equal(await tick(remount,0),'loadingPanel');
+  assert.equal(await tick(remount,12000),'opening');
+  await tick(remount,4000);
+  assert.equal(await tick(remount,4000),'waiting');
+  assert.equal(await tick(remount,60000),'holdDraft');
+  assert.equal(await requestStartup(remount),false);
+  assert.equal(await remount.locator('textarea').inputValue(),'尚未发出');
+  await check(remount,[[undefined,''],[undefined,'']]);
+  await remount.close();
+  const shellBusy = await start(emptyPanel+'<main></main>');
+  await fakeTime(shellBusy);
+  const content = html => shellBusy.locator('main').evaluate((el,html)=>el.innerHTML=html,html);
+  await content('<header><progress value="12" max="100"></progress></header>'+
+    '<div data-request-id="previous" data-status="completed">旧任务</div>'+
+    '<div data-testid="history"><div data-approval-id="past">已批准</div></div>'+
+    '<div hidden><progress></progress></div><input type="search" value="示例"><input readonly value="示例">'+
+    '<article><video></video><div role="progressbar"></div></article>');
+  await apply(shellBusy,all,1);
+  assert.equal(await tick(shellBusy,0,false),'loadingPanel');
+  assert.equal(await tick(shellBusy,12000,false),'loadingPanel');
+  assert.equal(await tick(shellBusy,12000,false),'stalled');
+  await check(shellBusy,[]);
+  for(const [html,status] of [
+    ['<textarea>草稿</textarea>','holdDraft'],
+    ['<div data-testid="composer"><progress></progress></div>','holdUpload'],
+    ['<button>停止生成</button>','holdTask'],
+    ['<dialog open>弹窗</dialog>','holdDialog'],
+    ['<div data-request-id="current" data-status="pending">待处理</div>','holdRequest'],
+    ['<div role="progressbar" aria-valuenow="35"></div>','holdProgress'],
+    ['<input type="file"><button>移除附件</button>','holdUpload']]) {
+    await content(html);
+    assert.equal(await tick(shellBusy,4000,false),status,html);
+    assert.equal(await requestStartup(shellBusy,true),false,html);
+  }
+  await content('');
+  assert.equal(await tick(shellBusy,4000,false),'stalled');
+  await check(shellBusy,[]);
+  await shellBusy.close();
+  console.log('PASS parked panel remount, draft preserved, empty history, passive loaders, distinct hold reasons');
+  // A page can lose its panel long after the one-shot startup check succeeded.
+  const readyPanel = '<aside><header><span>示例</span><span>空闲中</span></header>'+selectedShield+
+    '<div id="content"><h3>批准记录</h3></div></aside><main></main>';
+  const runtimePulse = (p,ms,background=true,cooling=false) => p.evaluate(({ms,background,cooling})=>{
+    window.time += ms;
+    window.__museBoardReview.pulse(background,false,false,cooling);
+    return window.__museBoardReview.status;
+  },{ms,background,cooling});
+  const runtimeReload = (p,foreground=false) => p.evaluate(front=>
+    window.__museBoardReview.recover(1, Date.now()+2000, false, front),foreground);
+  const runtime = await start(readyPanel);
+  await fakeTime(runtime);
+  await apply(runtime,all,1);
+  assert.equal(await runtimePulse(runtime,0),'waiting');
+  await runtime.locator('#content').evaluate(el=>el.innerHTML='<div role="progressbar"></div>');
+  assert.equal(await runtimePulse(runtime,4000),'loadingPanel');
+  assert.equal(await runtimePulse(runtime,12000),'loadingPanel');
+  await check(runtime,[[undefined,'']]);
+  assert.equal(await runtimePulse(runtime,10000),'panelStalled');
+  assert.equal(await requestStartup(runtime),false);
+  assert.equal(await runtimeReload(runtime,true),false);
+  await runtime.locator('#content').evaluate(el=>el.innerHTML='<h3>批准记录</h3>');
+  assert.equal(await runtimeReload(runtime),false);
+  assert.equal(await runtimePulse(runtime,4000),'waiting');
+  await runtime.locator('#content').evaluate(el=>el.replaceChildren());
+  assert.equal(await runtimePulse(runtime,4000),'loadingPanel');
+  assert.equal(await runtimePulse(runtime,24000),'panelStalled');
+  const recovered=runtime.waitForEvent('load');
+  await runtimeReload(runtime);
+  await recovered;
+  await fakeTime(runtime);
+  await apply(runtime,all,2);
+  assert.equal(await runtimePulse(runtime,0),'waiting');
+  await runtime.close();
+  const idle = await start(readyPanel);
+  await fakeTime(idle);
+  await apply(idle,all,1);
+  assert.equal(await runtimePulse(idle,0,false),'waiting');
+  assert.equal(await runtimePulse(idle,120000,false),'waiting');
+  assert.equal(await runtimePulse(idle,4000),'waiting');
+  assert.equal(await runtimePulse(idle,60000),'idleCheck');
+  assert.equal(await runtimeReload(idle),false);
+  await idle.locator('#content').evaluate(el=>el.insertAdjacentHTML('beforeend','<p>有新记录</p>'));
+  assert.equal(await runtimePulse(idle,32000),'waiting');
+  assert.equal(await runtimePulse(idle,60000),'idleCheck');
+  assert.equal(await runtimePulse(idle,32000,true,true),'cooldown');
+  assert.equal(await runtimeReload(idle),false);
+  assert.equal(await runtimePulse(idle,4000),'idleStalled');
+  assert.equal(await runtimeReload(idle,true),false);
+  for (const html of ['<textarea>未发送</textarea>','<div data-uploading="true"></div>',
+    '<button>停止生成</button>', '<dialog open></dialog>', '<div data-request-id="now" data-status="pending">待处理</div>',
+    '<button>允许一次</button>', '<progress></progress>']) {
+    await idle.locator('main').evaluate((el,html)=>el.innerHTML=html,html);
+    assert.equal(await runtimeReload(idle),false,html);
+  }
+  await idle.locator('main').evaluate(el=>el.replaceChildren());
+  await idle.locator('header span').last().evaluate(el=>el.textContent='努力工作中');
+  assert.equal(await runtimeReload(idle),false);
+  assert.equal(await runtimePulse(idle,4000),'waiting');
+  await idle.locator('header span').last().evaluate(el=>el.textContent='空闲中');
+  assert.equal(await runtimePulse(idle,4000),'waiting');
+  assert.equal(await runtimePulse(idle,60000),'idleCheck');
+  assert.equal(await runtimePulse(idle,32000),'idleStalled');
+  assert.equal(await runtimePulse(idle,0,false),'waiting');
+  assert.equal(await runtimeReload(idle),false);
+  await runtimePulse(idle,4000);
+  await runtimePulse(idle,60000);
+  assert.equal(await runtimePulse(idle,32000),'idleStalled');
+  const idleLoaded=idle.waitForEvent('load');
+  await runtimeReload(idle);
+  await idleLoaded;
+  await idle.close();
+  const frozen = await start('<aside><header>空闲中</header>'+tabs+'<div>动态</div></aside>');
+  await fakeTime(frozen);
+  await apply(frozen,all,1);
+  for (const ms of [0,12000,12000,4000,60000,32000]) await runtimePulse(frozen,ms);
+  assert.equal(await runtimePulse(frozen,4000),'idleStalled');
+  assert.equal(await frozen.evaluate(()=>clicks.length),3);
+  const unfreeze = frozen.waitForEvent('load');
+  await runtimeReload(frozen);
+  await unfreeze;
+  await frozen.close();
+  // A line of chat saying '空闲中' must not be used as an avatar status.
+  const healthy = await start(readyPanel.replace('<span>空闲中</span>','<span>已连接</span>')
+    +'<article>空闲中</article>');
+  await fakeTime(healthy);
+  await apply(healthy,all,1);
+  for (const ms of [0,60000,32000,600000]) {
+    assert.equal(await runtimePulse(healthy,ms),'waiting');
+    assert.equal(await runtimeReload(healthy),false);
+  }
+  await check(healthy,[]);
+  await healthy.close();
+  // A fresh document can still be empty after the initial permitted reload.
+  const again = await start(emptyPanel);
+  await fakeTime(again);
+  await apply(again,all,1);
+  assert.equal(await runtimePulse(again,0,true,true),'loadingPanel');
+  assert.equal(await runtimePulse(again,24000,true,true),'refreshFailed');
+  assert.equal(await runtimePulse(again,80000,true,true),'cooldown');
+  assert.equal(await runtimeReload(again),false);
+  assert.equal(await runtimePulse(again,500000),'panelStalled');
+  await again.locator('header').evaluate(el=>el.innerText='正在生成');
+  assert.equal(await runtimeReload(again),false);
+  assert.equal(await runtimePulse(again,4000),'holdTask');
+  await again.close();
+  console.log('PASS runtime panel loss, stale idle history, active/foreground guards, late data, cooldown, reinjection');
+  const roleTabs = await start('<aside>'+tabs.replaceAll('aria-pressed','role="tab" aria-selected').replaceAll('aria-label','title')+'</aside>');
+  await roleTabs.evaluate(()=>{window.time=Date.now();Date.now=()=>window.time;});
+  await apply(roleTabs,all,1);
+  for (let i=0;i<8;i++) await tick(roleTabs, 4000);
+  assert.equal(await roleTabs.evaluate(()=>clicks.length),3);
+  assert.equal(await roleTabs.evaluate(()=>window.__museBoardReview.status),'notReady');
+  console.log('PASS Activity to Approval, manual override, reconnect, draft/upload/task guards, reload, backoff, stop');
   const sidebar = await start('<aside><section aria-label="需要审核"><h3>需要审核</h3>' +
     make('opened',heading,'使用浏览器','不使用',details) +
     '<section data-request-id="closed">'+closed+'</section></section>' +
@@ -107,6 +422,51 @@ try {
   await apply(manual,{browser:true},1);
   await manual.waitForFunction(()=>window.__museBoardReview.status === 'manual');
   await check(manual,[]);
+  assert.equal(await manual.evaluate(()=>window.__museBoardReview.paymentMention), true);
+  const manualOnOtherTab = async disabled => {
+    const tabHtml = disabled
+      ? tabs.replace('aria-label="批准"','aria-label="批准" disabled')
+      : tabs;
+    const page = await start('<aside><header>空闲中</header>'+tabHtml+
+      '<div id="panel">动态</div><div data-testid="hatch-inline-approval-card">'+
+      make('inline-manual',heading,'使用浏览器','不使用','确认支付')+'</div></aside>');
+    await page.evaluate(()=>{
+      for(const btn of document.querySelectorAll('nav button')) btn.onclick=()=>{
+        for(const b of document.querySelectorAll('nav button')) b.setAttribute('aria-pressed',String(b===btn));
+        document.querySelector('#panel').textContent=btn.getAttribute('aria-label');
+      };
+    });
+    await apply(page,{browser:true},1);
+    await page.waitForFunction(()=>window.__museBoardReview.status === 'manual');
+    assert.equal(await page.evaluate(()=>window.__museBoardReview.paymentMention),true);
+    assert.equal(await page.evaluate(()=>window.clicks.length),0);
+    return page;
+  };
+  const manualOpening = await manualOnOtherTab(false);
+  await manualOpening.locator('button[aria-label="动态"]').click();
+  assert.equal(await tick(manualOpening,4000),'manual');
+  assert.equal(await manualOpening.evaluate(()=>window.clicks.length),1);
+  await manualOpening.close();
+  const manualBlockedTab = await manualOnOtherTab(true);
+  await tick(manualBlockedTab,4000);
+  assert.equal(await manualBlockedTab.evaluate(()=>window.__museBoardReview.status),'manual');
+  assert.equal(await manualBlockedTab.evaluate(()=>window.clicks.length),0);
+  await manualBlockedTab.close();
+  const choiceOnOtherTab = await start('<aside><header>空闲中</header>'+tabs+
+    '<div id="panel">动态</div><div data-testid="hatch-inline-approval-card">'+
+    make('inline-choice',use,'使用浏览器','不使用','<input type="checkbox" checked>')+
+    '</div></aside>');
+  await apply(choiceOnOtherTab,{browser:true},1);
+  await choiceOnOtherTab.waitForFunction(()=>window.__museBoardReview.status === 'choices');
+  assert.equal(await choiceOnOtherTab.evaluate(()=>window.clicks.length),0);
+  await choiceOnOtherTab.close();
+  const stopList = await start('<aside><h3>需要审核</h3>'+make('stop',heading,'使用浏览器','不使用',details+'仅核对。遇到付款立即停下并报告。')+'</aside>');
+  await apply(stopList,{simple:true},1);
+  await stopList.waitForFunction(()=>window.__museBoardReview.status === 'manual' && window.__museBoardReview.paymentMention);
+  await check(stopList,[]);
+  await stopList.locator('section').evaluate(el => el.remove());
+  await stopList.waitForFunction(()=>window.__museBoardReview.paymentMention === false);
+  await check(stopList,[]);
   const nested = await start('<aside><h3>需要审核</h3>'+closed+'</aside>');
   await nested.locator('button').evaluate((el,html)=>{ el.onclick=()=>el.outerHTML=html; },
     make('mixed-card',heading,'使用浏览器','不使用',details+'<button>永久允许</button>'));

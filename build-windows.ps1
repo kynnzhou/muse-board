@@ -8,5 +8,5 @@ function Invoke-BoardBuildStep {
 }
 Invoke-BoardBuildStep -Arguments @('ci', '--no-fund', '--no-audit')
 Invoke-BoardBuildStep -Arguments @('run', 'test:board')
-Invoke-BoardBuildStep -Arguments @('run', 'tauri', '--', 'build', '--ci', '--bundles', 'nsis')
+Invoke-BoardBuildStep -Arguments @('run', 'tauri', '--', 'build', '--ci', '--config', (Join-Path $PSScriptRoot 'scripts/windows/resources.json'), '--bundles', 'nsis')
 Get-ChildItem -LiteralPath 'src-tauri/target/release/bundle/nsis' -Filter '*.exe'

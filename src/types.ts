@@ -176,6 +176,8 @@ export interface CustomProviderRecord {
 }
 
 export interface NotificationClickTarget {
+  approvalId?: string | null;
+  messageId?: string | null;
   kind: "direct" | "group" | "test" | string;
   providerId: string | null;
   accountUuid: string | null;
@@ -378,7 +380,7 @@ export interface AppearanceConfig {
 }
 
 export interface AiReplyNotificationPayload {
-  kind: "direct" | "group" | "alert" | "test";
+  kind: "direct" | "group" | "alert" | "test" | "muse-web-review" | "muse-direct-review";
   title: string;
   body: string;
   providerId: string | null;
