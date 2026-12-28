@@ -4,10 +4,12 @@ import { Button } from "./Button";
 
 export function AssignmentReview({
   choices,
+  disabled = false,
   update,
   text,
 }: {
   choices: Choice[] | null | undefined;
+  disabled?: boolean;
   update: (next: Choice[]) => void;
   text: string;
 }) {
@@ -17,7 +19,7 @@ export function AssignmentReview({
     return (
       <div className="mb-assignment" role="alert">
         无法读取此账号的本机档案，请返回重试或仅发送任务。
-        <Button onClick={() => update([])}>仅发送任务</Button>
+        <Button disabled={disabled} onClick={() => update([])}>仅发送任务</Button>
       </div>
     );
   if (!choices.length) return null;
@@ -34,6 +36,7 @@ export function AssignmentReview({
         {count > 0 && (
           <Button
             variant="link"
+            disabled={disabled}
             onClick={() =>
               update(choices.map((c) => ({ ...c, selected: false })))
             }
@@ -47,6 +50,7 @@ export function AssignmentReview({
           <label key={c.kind + c.name}>
             <input
               type="checkbox"
+              disabled={disabled}
               checked={c.selected}
               onChange={() =>
                 update(

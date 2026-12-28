@@ -2,6 +2,7 @@
 use crate::browser_bridge::{constant_time_eq, generate_bridge_token};
 use crate::desktop_tools::{classify_tool_risk, desktop_tool_schemas, DesktopToolRisk};
 use crate::session_manager::SessionManager;
+use crate::workspace as work;
 use crate::storage::{
   default_local_mcp_port, AccountRecord, AuthState, ComputerUseApprovalMode, GroupReplyStatus,
   LocalMcpServerConfig, LocalMcpStatus, McpDiscoveredToolInfo, McpServerConfig, McpTransportKind,
@@ -1026,6 +1027,12 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
       }
     }),
   ];
+  for tool in &mut list {
+    if matches!(tool["name"].as_str(),Some("diehao_ask_account"|"diehao_start_task"|"diehao_send_group")) {
+      tool["inputSchema"]["properties"]["request_id"]=json!({"type":"string","description":"同一调用方重试时复用，避免重复发送"});
+    }
+  }
+  list.push(json!({"name":"diehao_list_tasks","description":"列出本机任务记录与状态","inputSchema":{"type":"object","properties":{}}}));
   list.extend(diehao_studio_tools_to_mcp_list());
   list
 }
@@ -1340,6 +1347,17 @@ async fn snapshot_task_result(
   })
 }
 
+fn work_result(t: Value) -> Value {
+  let mut v=t["result"].clone();
+  v["task_id"]=t["id"].clone();
+  v["kind"]=t["kind"].clone();
+  v["group_id"]=t["groupId"].clone();
+  v["account"]=json!({"provider_id":t["provider"],"account_uuid":t["accountId"],"alias":t["alias"]});
+  if v["status"].is_null() || t["status"]=="needs_review" {v["status"]=t["status"].clone();}
+  v["done"]=json!(matches!(work::field(&t,"status"),"done"|"failed"|"cancelled"));
+  v
+}
+
 async fn execute_diehao_mcp_tool(
   app: &AppHandle,
   mgr: &Arc<SessionManager>,
@@ -1475,6 +1493,10 @@ async fn execute_diehao_mcp_tool_with_exclude(
         return Err("不能递归调用当前正在执行内置大脑的账号".to_string());
       }
       let attachments = load_local_attachments_for_mcp(args)?;
+      let root = mgr.app_data_dir().await;
+      let caller = if std::ptr::eq(tasks, shared_brain_task_map()) { "brain" } else { "local-mcp" };
+      let (mut work_item, fresh) = work::claim(&root, caller, args, json!({"kind":"direct","prompt":prompt,"provider":pid,"accountId":target_uuid,"alias":target_alias}))?;
+      if !fresh {return Ok(work_result(work::refresh(&root,&snap_before,work_item)?))}
       let prev_ids: std::collections::HashSet<String> = snap_before
         .cue_direct_chats
         .iter()
@@ -1506,11 +1528,11 @@ async fn execute_diehao_mcp_tool_with_exclude(
             .iter()
             .rev()
             .find(|m| m.role != "user" && !prev_ids.contains(&m.id))
-            .or_else(|| c.messages.iter().rev().find(|m| m.role != "user"))
             .map(|m| m.id.clone())
         })
         .ok_or_else(|| "消息已提交但未找到回复消息记录".to_string())?;
-      let task_id = format!("mcp_{}", uuid::Uuid::new_v4().simple());
+      work::linked(&root, &mut work_item, &assistant_msg_id)?;
+      let task_id = work::field(&work_item,"id").to_string();
       let rec = LocalMcpTaskRecord {
         task_id: task_id.clone(),
         kind: "direct".to_string(),
@@ -1552,6 +1574,15 @@ async fn execute_diehao_mcp_tool_with_exclude(
         tokio::time::sleep(Duration::from_millis(500)).await;
       }
     }
+    "diehao_list_tasks" => {
+      let root=mgr.app_data_dir().await;
+      let snap=mgr.get_snapshot().await;
+      let mut items=Vec::new();
+      for t in work::list(&root)?.into_iter().filter(|t|t["caller"]=="board"||t["caller"]=="local-mcp").take(200){
+        items.push(work_result(work::refresh(&root,&snap,t)?));
+      }
+      Ok(json!({"tasks":items}))
+    }
     "diehao_get_task" => {
       let task_id = args
         .get("task_id")
@@ -1559,6 +1590,13 @@ async fn execute_diehao_mcp_tool_with_exclude(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "缺少必填参数 task_id".to_string())?;
+      if task_id.starts_with("mb_") {
+        let root=mgr.app_data_dir().await;
+        let t=work::get(&root,task_id)?;
+        let allowed=if std::ptr::eq(tasks,shared_brain_task_map()){t["caller"]=="brain"}else{t["caller"]=="board" || t["caller"]=="local-mcp"};
+        if !allowed{return Err("未找到对应任务".into())}
+        return Ok(work_result(work::refresh(&root,&mgr.get_snapshot().await,t)?));
+      }
       let rec = tasks
         .lock()
         .await
@@ -1645,6 +1683,10 @@ async fn execute_diehao_mcp_tool_with_exclude(
       let group_id = group.id.clone();
       let group_name = group.name.clone();
       let attachments = load_local_attachments_for_mcp(args)?;
+      let root = mgr.app_data_dir().await;
+      let caller = if std::ptr::eq(tasks, shared_brain_task_map()) { "brain" } else { "local-mcp" };
+      let (mut work_item, fresh) = work::claim(&root,caller,args,json!({"kind":"group","groupId":group_id,"prompt":content}))?;
+      if !fresh {return Ok(work_result(work::refresh(&root,&snap,work_item)?))}
       let (_snap_after, user_msg_id) = mgr
         .send_group_message_inner(
           app,
@@ -1659,7 +1701,8 @@ async fn execute_diehao_mcp_tool_with_exclude(
           None,
         )
         .await?;
-      let task_id = format!("mcp_{}", uuid::Uuid::new_v4().simple());
+      work::linked(&root,&mut work_item,&user_msg_id)?;
+      let task_id = work::field(&work_item,"id").to_string();
       let rec = LocalMcpTaskRecord {
         task_id: task_id.clone(),
         kind: "group".to_string(),
@@ -2522,7 +2565,7 @@ mod tests {
   #[test]
   fn diehao_mcp_tools_list_and_account_sanitization() {
     let tools = diehao_tools_to_mcp_list();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
     for expected in [
       "diehao_list_accounts",
       "diehao_ask_account",

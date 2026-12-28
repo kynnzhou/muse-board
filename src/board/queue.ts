@@ -38,7 +38,7 @@ function contextOf(state: BoardState | undefined, id: string): Context {
   ];
 }
 export interface Transport {
-  send(id: string, content: string, context: Context): Promise<BoardState>;
+  send(id: string, content: string, context: Context, original?: string): Promise<BoardState>;
   read(): Promise<BoardState>;
 }
 const pending = new Set(["sending", "streaming", "waiting_approval", "queued"]);
@@ -73,7 +73,14 @@ function jobFor(account: AccountRecord, chat?: CueDirectChatRecord): Job {
   };
 }
 
-// The queue stays in memory and is never replayed on restart.
+// On restart recover only unsubmitted drafts. Never replay a pending send.
+const draftKey = "muse-board.unsent.v1";
+export function readDrafts(): Record<string, string> {
+  try {
+    const entries = JSON.parse(localStorage.getItem(draftKey) || "{}");
+    return Object.fromEntries(Object.entries(entries).filter(([,v]) => typeof v === "string")) as Record<string,string>;
+  } catch { return {}; }
+}
 export class BoardQueue {
   private state?: BoardState;
   private waiting = new Map<
@@ -90,6 +97,13 @@ export class BoardQueue {
   warning = "";
   constructor(transport: Transport) {
     this.transport = transport;
+  }
+  saveDrafts(drafts: Record<string,string>) {
+    const unsent = { ...drafts };
+    for (const [id, job] of this.waiting) {
+      if (job.restoreDraft) unsent[id] = job.original ?? job.text;
+    }
+    localStorage.setItem(draftKey, JSON.stringify(unsent));
   }
   hasOpenWebview(id: string) {
     return (
@@ -253,7 +267,7 @@ export class BoardQueue {
     restoreDraft: boolean,
   ) {
     try {
-      const state = await this.transport.send(id, text, context);
+      const state = await this.transport.send(id, text, context, original);
       this.sending.delete(id);
       this.update(state);
     } catch (err) {

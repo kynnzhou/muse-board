@@ -1,0 +1,52 @@
+.mb-main.mb-assets {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.mb-assets > p,
+.mb-assets > ul {
+  margin: 0 var(--pad) 14px;
+  padding: 0;
+  list-style: none;
+}
+.mb-assets > ul {
+  overflow: auto;
+}
+.mb-assets li {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 14px;
+  padding: 15px 0;
+  border-top: 1px solid var(--mb-stroke);
+}
+.mb-assets li > svg {
+  color: var(--mb-blue);
+}
+.mb-assets li strong,
+.mb-assets li span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mb-assets li span,
+.mb-assets > p,
+.mb-assets-empty {
+  color: var(--mb-muted);
+  font-size: 13px;
+}
+.mb-assets li span {
+  margin-top: 3px;
+  font-size: 12px;
+}
+.mb-assets > [role="alert"] {
+  color: var(--mb-red);
+}
+.mb-assets-empty {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  margin: auto var(--pad);
+  text-align: center;
+}

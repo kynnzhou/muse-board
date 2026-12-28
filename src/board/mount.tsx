@@ -7,12 +7,13 @@ import { Board, type BoardProps } from "./Board";
 let root: Root | undefined;
 let active = false;
 const queue = new BoardQueue({
-  send: (uuid, content, boardContext) =>
+  send: (uuid, content, boardContext, original) =>
     invoke<ManagerSnapshot>("send_direct_message", {
       providerId: "muse",
       uuid,
       content,
       boardContext,
+      boardReceipt: { requestId: crypto.getRandomValues(new Uint32Array(4)).join("-"), original: original ?? content },
     }),
   read: () => invoke<ManagerSnapshot>("get_manager_state"),
 });

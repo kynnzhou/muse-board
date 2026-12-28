@@ -113,6 +113,7 @@ const APP_COMMANDS: &[&str] = &[
   "send_group_message",
   "retry_group_message",
   "resolve_group_approval",
+  "board_workspace",
   "load_cached_media",
   "load_chat_history",
   "save_cached_media_to_downloads",

@@ -111,6 +111,7 @@
     "allow-send-group-message",
     "allow-retry-group-message",
     "allow-resolve-group-approval",
+    "allow-board-workspace",
     "allow-load-cached-media",
     "allow-load-chat-history",
     "allow-save-cached-media-to-downloads",

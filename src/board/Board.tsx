@@ -7,8 +7,19 @@ import {
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Tabs from "@radix-ui/react-tabs";
 import { Team } from "./Team";
+import { Archive, ListChecks } from "lucide-react";
+import { Assets } from "./Assets";
+import { Receipts } from "./Receipts";
+import { readDrafts } from "./queue";
 import { AssignmentReview } from "./AssignmentReview";
-import { assignmentText, originalTask, planAssignment, type Choice } from "./assignment";
+import {
+  assignmentCurrent,
+  assignmentText,
+  originalTask,
+  planAssignment,
+  selectedChoices,
+  type Choice,
+} from "./assignment";
 import { libraryStore } from "./library";
 import { Button } from "./Button";
 import { reviewMessages } from "./review";
@@ -171,12 +182,16 @@ export function Board({
     [collapsed, collapse] = useState(false),
     [detail, showDetail] = useState(true),
     [drawer, showDrawer] = useState(false);
-  const [drafts, setDrafts] = useState<Record<string, string>>({}),
+  const [page, setPage] = useState("");
+  const [drafts, setDrafts] = useState<Record<string, string>>(() => demo ? {} : readDrafts()),
     [checked, setChecked] = useState<Record<string, string>>({}),
     [review, setReview] = useState<string[]>([]),
     [batch, setBatch] = useState(false);
   const [savingApproval, setSavingApproval] = useState(false);
   const [plans, setPlans] = useState<Record<string, Choice[] | null>>({});
+  const retries = useRef(new Map<string, { context: string; selected: Set<string> }>());
+  const [verifying, setVerifying] = useState(false);
+  const [reviewAlert, setReviewAlert] = useState("");
   useEffect(() => {
     if (!review.length) {
       setPlans({});
@@ -184,23 +199,57 @@ export function Board({
     }
     let active = true;
     for (const id of review) {
+      const retry = retries.current.get(id);
+      const selected = retry?.context === checked[id] ? retry.selected : undefined;
       const save = (choices: Choice[] | null) => {
         if (active) setPlans(prev => ({ ...prev, [id]: choices }));
       };
       if (demo) save([]);
       else libraryStore(id)
-        .then(lib => save(planAssignment(lib, drafts[id])))
+        .then(lib => save(planAssignment(lib, drafts[id], selected)))
         .catch(() => save(null));
     }
     return () => { active = false; };
     // Match once per review. A different account's failed send may restore its draft.
   }, [review]);
+  useEffect(() => {
+    if (!verifying || !open || !review.length) return;
+    let active = true;
+    const updates: Record<string, Choice[] | null> = {};
+    // A batch must stay together if any of its previews needs another look.
+    async function verify(id: string) {
+      const choices = plans[id];
+      if (!choices?.some(c => c.selected)) return;
+      try {
+        const lib = await libraryStore(id);
+        if (!assignmentCurrent(lib, choices))
+          updates[id] = planAssignment(lib, drafts[id], selectedChoices(choices));
+      } catch {
+        updates[id] = null;
+      }
+    }
+    void Promise.all(review.map(verify)).then(() => {
+      if (!active) return;
+      setVerifying(false);
+      if (Object.keys(updates).length) {
+        setPlans(prev => ({ ...prev, ...updates }));
+        setReviewAlert(Object.values(updates).includes(null)
+          ? "部分资料无法读取，本批未派发。请重新核对或仅发送任务。"
+          : "所选资料已更新或删除，本批未派发。请重新核对最新预览。");
+        return;
+      }
+      send();
+    });
+    // Closing the dialog or returning to edit cancels an outstanding read.
+    return () => { active = false; };
+  }, [verifying, review, open]);
   const [notice, notify] = useState(""),
-    [, tick] = useState(0),
+    [revision, tick] = useState(0),
     [refreshing, refresh] = useState(false);
   // An explicit session shortcut selects its destination once, preserving later edits.
   useEffect(() => {
     if (!open || !entry) return;
+    setPage("");
     setTeam(false);
     setAccounts(entry.account !== undefined);
     setQuery("");
@@ -221,6 +270,11 @@ export function Board({
   const confirming = review.length > 0,
     modal = batch || confirming;
   useEffect(() => {
+    if (demo) return;
+    try { queue.saveDrafts(drafts); }
+    catch { notify("未能保存本机草稿，请检查可用空间"); }
+  }, [drafts, queue, revision, demo]);
+  useEffect(() => {
     queue.changed = () => tick((v) => v + 1);
     queue.restore = (id, text, original) => setDrafts((d) => ({ ...d, [id]: originalTask(text, original) }));
     return () => {
@@ -228,6 +282,17 @@ export function Board({
       queue.restore = () => {};
     };
   }, [queue]);
+  useEffect(() => {
+    // Keep only the in-flight selection or the draft restored by failure/recall.
+    if (!retries.current.size) return;
+    const rows = new Map(queue.rows().map(r => [idOf(r), r.phase]));
+    for (const [id, retry] of retries.current) {
+      const phase = rows.get(id);
+      if (!phase || queue.contextKey(id) !== retry.context ||
+          (!drafts[id] && phase !== "queued" && phase !== "sending"))
+        retries.current.delete(id);
+    }
+  }, [queue, revision, drafts]);
   useEffect(() => {
     if (!open) {
       setReview([]);
@@ -258,6 +323,7 @@ export function Board({
         search.current?.select();
       }
       if (ev.key === "Escape") {
+        if (page) { setPage(""); return; }
         if (drawer) showDrawer(false);
         else if (query) setQuery("");
         else if (document.activeElement?.matches("textarea,input"))
@@ -267,7 +333,7 @@ export function Board({
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
-  }, [open, modal, drawer, query, demo, close]);
+  }, [open, modal, drawer, query, demo, close, page]);
   if (!open) return null;
   const rows = queue.rows(),
     find = (id: string) => rows.find((r) => idOf(r) === id);
@@ -294,9 +360,10 @@ export function Board({
       drafts[id]?.trim()
     );
   });
-  const activeDetail = !team && current && (compact ? drawer : detail);
+  const activeDetail = !page && !team && current && (compact ? drawer : detail);
   const art = (r: Job) => "mb-art art-" + (rows.indexOf(r) % 6);
   function reset() {
+    setPage("");
     setQuery("");
     setFilter("全部");
     scroll.current?.scrollTo(0, 0);
@@ -313,30 +380,39 @@ export function Board({
     showDrawer(compact);
   }
   function edit(id: string, text: string) {
+    retries.current.delete(id);
     setDrafts((d) => ({ ...d, [id]: text }));
   }
   function retract(r: Job) {
     const restore = queue.canRestore(idOf(r));
-    if (restore) edit(idOf(r), originalTask(r.prompt, queue.originalText(idOf(r))));
+    if (restore) queue.restore(idOf(r), r.prompt, queue.originalText(idOf(r)));
     queue.remove(idOf(r));
     reset();
     notify(restore ? "已撤回，内容保留在草稿中" : "已撤回团队中心请求");
   }
   function check(jobs: Job[]) {
     const ids = jobs.map(idOf);
+    setVerifying(false);
+    setReviewAlert("");
     setPlans({});
     setChecked(Object.fromEntries(ids.map((id) => [id, queue.contextKey(id)])));
     setReview(ids);
   }
   function send() {
+    const available = new Set(queue.rows().filter(eligible).map(idOf));
     if (
       !valid ||
       !prepared ||
       queue.warning ||
-      review.some((id) => queue.contextKey(id) !== checked[id])
+      review.some(id => !available.has(id) || queue.contextKey(id) !== checked[id])
     )
       return;
     const ids = queue.enqueue(outgoing, true, drafts);
+    for (const id of ids)
+      retries.current.set(id, {
+        context: checked[id],
+        selected: selectedChoices(plans[id] ?? []),
+      });
     setDrafts((d) =>
       Object.fromEntries(Object.entries(d).filter(([id]) => !ids.includes(id))),
     );
@@ -656,7 +732,7 @@ export function Board({
           <Button
             variant="link"
             aria-label="任务工作台"
-            aria-pressed={!team && !accounts}
+            aria-pressed={!page && !team && !accounts}
             onClick={() => navigate(false)}
           >
             <LayoutGrid />
@@ -665,16 +741,24 @@ export function Board({
           <Button
             variant="link"
             aria-label="账号管理"
-            aria-pressed={!team && accounts}
+            aria-pressed={!page && !team && accounts}
             onClick={() => navigate(true)}
           >
             <UsersRound />
             <span>账号管理</span>
           </Button>
-          {!demo && <Button variant="link" aria-label="团队中心" aria-pressed={team}
+          {!demo && <Button variant="link" aria-label="团队中心" aria-pressed={!page && team}
             onClick={() => { reset(); setTeam(true); showDrawer(false); }}>
             <BookOpen /><span>团队中心</span>
           </Button>}
+          {!demo && ([
+            ["任务记录", ListChecks], ["素材库", Archive],
+          ] as const).map(([name, Icon]) => (
+            <Button key={name} variant="link" aria-label={name} aria-pressed={page === name}
+              onClick={() => { setPage(name); setTeam(false); showDrawer(false); }}>
+              <Icon/><span>{name}</span>
+            </Button>
+          ))}
           {demo && (
             <Button
               variant="link"
@@ -759,9 +843,9 @@ export function Board({
         <div className="mb-crumb">
           工作空间
           <ChevronRight />
-          <strong>{team ? "团队中心" : accounts ? "账号管理" : "任务工作台"}</strong>
+          <strong>{page || (team ? "团队中心" : accounts ? "账号管理" : "任务工作台")}</strong>
         </div>
-        <label className="mb-search">
+        {page ? <div style={{flex:1}} /> : <label className="mb-search">
           <Search />
           <input
             ref={search}
@@ -781,7 +865,7 @@ export function Board({
           ) : (
             <kbd>{platform === "windows" ? "Ctrl K" : "⌘ K"}</kbd>
           )}
-        </label>
+        </label>}
         <Button
           variant="icon"
           aria-label="刷新状态"
@@ -830,7 +914,7 @@ export function Board({
           </div>
         )}
       </header>
-      {team ? <Team queue={queue} rows={rows} selected={selected} select={select} query={query} clear={reset} notify={notify} add={add} /> :
+      {page === "任务记录" ? <Receipts/> : page === "素材库" ? <Assets/> : team ? <Team queue={queue} rows={rows} selected={selected} select={select} query={query} clear={reset} notify={notify} add={add} /> :
       <main className="mb-main">
         <div className="mb-heading">
           <h1>{accounts ? "账号管理" : "任务工作台"}</h1>
@@ -1022,6 +1106,7 @@ export function Board({
               ? "任务和勾选的资料将发到各自的当前轻量单聊，沿用已有上下文。"
               : "为当前筛选范围内的账号分别填写任务，留空的账号会跳过。"}
           </Dialog.Description>
+          {confirming && reviewAlert && <p role="alert">{reviewAlert}</p>}
           <div className="mb-fields" key={confirming ? "confirm" : "edit"}>
             {confirming
               ? review.map((id) => (
@@ -1029,6 +1114,7 @@ export function Board({
                     <strong>{find(id)?.account.alias || "账号已移除"}</strong>
                     <p>{drafts[id]}</p>
                     <AssignmentReview
+                      disabled={verifying}
                       choices={plans[id]}
                       text={outgoing[id]}
                       update={choices => setPlans(prev => ({ ...prev, [id]: choices }))}
@@ -1063,11 +1149,11 @@ export function Board({
                 <Button onClick={() => setReview([])}>返回修改</Button>
                 <Button
                   variant="primary"
-                  disabled={!valid || !prepared || !!queue.warning}
-                  onClick={send}
+                  disabled={verifying || !valid || !prepared || !!queue.warning}
+                  onClick={() => setVerifying(true)}
                 >
                   <Check />
-                  确认派发
+                  {verifying ? "正在复核资料…" : "确认派发"}
                 </Button>
               </>
             ) : (

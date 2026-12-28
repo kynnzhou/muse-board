@@ -2,6 +2,8 @@
 #[cfg(desktop)]
 mod browser_bridge;
 mod desktop_tools;
+mod workspace;
+mod asset_library;
 mod doc_extract;
 mod extensions;
 mod group_orchestrator;
@@ -653,10 +655,17 @@ async fn send_direct_message(
   uuid: String,
   content: String,
   board_context: Option<[String; 3]>,
+  board_receipt: Option<serde_json::Value>,
   attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以发送单聊消息".to_string());
+  }
+  if let (Some(ctx),Some(receipt))=(board_context.clone(),board_receipt) {
+    if provider_id!="muse" {return Err("工作台仅支持 Muse".into())}
+    let args=serde_json::json!({"prompt":content,"accountId":uuid,"requestId":receipt["requestId"]});
+    let info=serde_json::json!({"prompt":receipt["original"].as_str().unwrap_or(&content),"accountId":uuid,"kind":"direct"});
+    return workspace::dispatch(&app,&mgr,"board",&args,info,Some(ctx),attachments).await.map(|(_,snap)|snap)
   }
   mgr
     .send_direct_message_checked(&app, &provider_id, &uuid, &content, attachments, board_context)
@@ -3228,6 +3237,12 @@ async fn load_chat_history(
 }
 
 #[tauri::command]
+async fn board_workspace(app:AppHandle, mgr: State<'_,Arc<SessionManager>>, webview:tauri::Webview, action:String, args:serde_json::Value) -> Result<serde_json::Value,String> {
+  if webview.label() != "manager" {return Err("仅工作台可用".into())}
+  workspace::run(&app,&mgr,&action,args).await
+}
+
+#[tauri::command]
 async fn load_cached_media(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -4717,6 +4732,7 @@ pub fn run() {
       send_group_message,
       retry_group_message,
       resolve_group_approval,
+      board_workspace,
       load_cached_media,
       load_chat_history,
       save_cached_media_to_downloads,
