@@ -1279,7 +1279,7 @@ impl SessionManager {
     allow_relay_return: Option<bool>,
     max_revisits_per_member: Option<u8>,
   ) -> Result<ManagerSnapshot, String> {
-    let clamped_hops = max_relay_hops.clamp(1, MAX_GROUP_RELAY_HOPS);
+    let clamped_hops = max_relay_hops.clamp(1, if workflow_mode == GroupWorkflowMode::Commander { 3 } else { MAX_GROUP_RELAY_HOPS });
     let mut locked = self.inner.lock().await;
     let idx = locked
       .store
@@ -2423,7 +2423,10 @@ impl SessionManager {
     Ok(())
   }
 
-  fn completed_group_reply_text(group: &GroupChatRecord, message: &GroupChatMessage) -> Option<String> {
+  pub(super) fn completed_group_reply_parts(
+    group: &GroupChatRecord,
+    message: &GroupChatMessage,
+  ) -> Option<(String, Vec<String>)> {
     let mut replies = vec![message];
     let mut seen = HashSet::from([message.id.as_str()]);
     let mut next = 0;
@@ -2469,7 +2472,11 @@ impl SessionManager {
         }
       }
     }
-    let mut joined = text_parts.join("\n\n");
+    Some((text_parts.join("\n\n"), media_names))
+  }
+
+  pub(super) fn completed_group_reply_text(group: &GroupChatRecord, message: &GroupChatMessage) -> Option<String> {
+    let (mut joined, media_names) = Self::completed_group_reply_parts(group, message)?;
     if !media_names.is_empty() {
       let note = format!("[已附带产出文件: {}]", media_names.join(", "));
       if joined.is_empty() {
@@ -2541,7 +2548,8 @@ impl SessionManager {
       if next_round_tasks.any(|task| task.kind == GroupTaskKind::CommanderWorker) {
         Self::commander_worker_results(group, &task.user_msg_id, next_round)?;
       }
-      (task.clone(), member.clone(), message.content.clone(), message.hop_depth, Self::snapshot_from_locked(&locked))
+      let text = project_review::dispatch_text(group, message).to_owned();
+      (task.clone(), member.clone(), text, message.hop_depth, Self::snapshot_from_locked(&locked))
     };
     let manager = Arc::clone(self);
     let app = app.clone();
@@ -2575,7 +2583,7 @@ impl SessionManager {
         completed: Vec<(String, String)>,
         remaining_jobs: Vec<(usize, AccountKey, String, Option<String>, Option<ProviderId>)>,
       },
-      Commander,
+      Commander(String),
     }
     let action = {
       let locked = self.inner.lock().await;
@@ -2586,8 +2594,9 @@ impl SessionManager {
         .find(|group| group.id == group_id)
         .and_then(|group| {
           let message = group.messages.iter().find(|m| m.id == msg_id)?;
-          if message.status != GroupReplyStatus::Done {
-            return Some(ResumeWorkflow::Commander);
+          if message.status != GroupReplyStatus::Done { return None; }
+          if let Some(parent) = project_review::resume_parent(group, message) {
+            return Some(ResumeWorkflow::Commander(parent));
           }
           let task = message.task.as_ref()?;
           if task.kind == GroupTaskKind::A2aRelay {
@@ -2648,7 +2657,9 @@ impl SessionManager {
               remaining_jobs,
             });
           }
-          Some(ResumeWorkflow::Commander)
+          let parent = project_review::project_root(group, message)
+            .map(|root| group.messages[root].id.clone()).unwrap_or_else(|| msg_id.into());
+          Some(ResumeWorkflow::Commander(parent))
         })
     };
     match action {
@@ -2685,10 +2696,54 @@ impl SessionManager {
           remaining_jobs,
         ));
       }
-      _ => {
-        let _ = self.continue_group_commander(app, group_id, msg_id).await;
+      Some(ResumeWorkflow::Commander(parent)) => {
+        let _ = self.continue_group_commander(app, group_id, &parent).await;
       }
+      _ => {}
     }
+  }
+
+  fn retry_resumes_group_workflow(
+    group: &GroupChatRecord,
+    message: &GroupChatMessage,
+  ) -> bool {
+    let Some(task) = message.task.as_deref() else {
+      return false;
+    };
+    if matches!(
+      task.kind,
+      GroupTaskKind::CommanderSummary | GroupTaskKind::CommanderWorker
+    ) {
+      return true;
+    }
+    if task.kind != GroupTaskKind::Reply {
+      return false;
+    }
+    let parent_id = project_review::resume_parent(group, message)
+      .or_else(|| project_review::project_root(group, message).map(|root| group.messages[root].id.clone()));
+    let Some(parent) = parent_id.and_then(|id| group.messages.iter().find(|m| m.id == id)) else {
+      return false;
+    };
+    let Some(parent_task) = parent.task.as_deref() else {
+      return false;
+    };
+    if parent.status != GroupReplyStatus::Done
+      || !parent_task.has_dispatch
+      || parent_task.user_msg_id != task.user_msg_id
+      || !matches!(
+        parent_task.kind,
+        GroupTaskKind::CommanderPlan | GroupTaskKind::CommanderSummary
+      )
+    {
+      return false;
+    }
+    let next_round = parent.hop_depth.checked_add(1);
+    !group.messages.iter().any(|m| {
+      next_round == Some(m.hop_depth)
+        && m.task.as_ref().is_some_and(|t| {
+          t.kind == GroupTaskKind::CommanderSummary && t.user_msg_id == task.user_msg_id
+        })
+    })
   }
 
   async fn recover_unconfirmed_group_reply(
@@ -2788,7 +2843,7 @@ impl SessionManager {
           return Ok(snapshot);
         }
       }
-      let (snap, member_key, task, hop_depth, auto_ch, run_msg_id) = {
+      let (snap, member_key, task, hop_depth, auto_ch, run_msg_id, resume_workflow) = {
         let mut locked = self.inner.lock().await;
         if !locked.conflicts.is_empty() {
           return Err("存在 UUID 归属冲突，请先处理冲突后再重试".to_string());
@@ -2889,20 +2944,16 @@ impl SessionManager {
           task.fallback_instruction = fallback;
           task.attachment = attachment;
         }
+        project_review::check_summary_retry(group, msg_idx)?;
         if summarize_again {
-          if group.messages.iter().any(|message| {
-            message.hop_depth == hop_depth
-              && matches!(message.status, GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming)
-              && message.task.as_ref().is_some_and(|other| {
-                other.kind == GroupTaskKind::CommanderSummary && other.user_msg_id == task.user_msg_id
-              })
-          }) {
-            return Err("该轮已在重新汇总".to_string());
-          }
           let results = Self::commander_worker_results(group, &task.user_msg_id, hop_depth)?;
-          task.instruction = Some(crate::group_orchestrator::build_commander_synthesis_instruction(
-            hop_depth, hop_depth, &task.prompt, &results, member_key.provider_id.is_hark(),
-          ));
+          task.instruction = Some(if member_key.provider_id.is_muse() {
+            project_review::instruction(group, &task.user_msg_id, hop_depth, hop_depth, &task.prompt)?
+          } else {
+            crate::group_orchestrator::build_commander_synthesis_instruction(
+              hop_depth, hop_depth, &task.prompt, &results, member_key.provider_id.is_hark(),
+            )
+          });
           task.await_dispatch = false;
           task.commander_round_limit = Some(hop_depth);
           task.has_dispatch = false;
@@ -2952,6 +3003,14 @@ impl SessionManager {
         msg_id
         };
 
+        let resume_workflow = locked.store.group_chats[g_idx]
+          .messages
+          .iter()
+          .find(|message| message.id == run_msg_id)
+          .is_some_and(|message| {
+            Self::retry_resumes_group_workflow(&locked.store.group_chats[g_idx], message)
+          });
+
         (
           Self::snapshot_from_locked(&locked),
           member_key,
@@ -2959,6 +3018,7 @@ impl SessionManager {
           hop_depth,
           auto_ch,
           run_msg_id,
+          resume_workflow,
         )
       };
 
@@ -2996,8 +3056,8 @@ impl SessionManager {
             auto_ch.as_ref(),
           )
           .await;
-        if reply.is_some() && task.kind == GroupTaskKind::CommanderSummary {
-          let _ = mgr.continue_group_commander(&app_handle, &gid, &mid).await;
+        if reply.is_some() && resume_workflow {
+          mgr.resume_group_workflow_after_recovery(&app_handle, &gid, &mid).await;
         }
       });
 
@@ -3385,16 +3445,20 @@ impl SessionManager {
         return false;
       };
       let message = &group.messages[message_index];
-      let has_dispatch = status == GroupReplyStatus::Done && message.task.as_ref().is_some_and(|task| {
-        matches!(task.kind, GroupTaskKind::CommanderPlan | GroupTaskKind::CommanderSummary)
-          && message.hop_depth < task.commander_round_limit.unwrap_or(group.max_relay_hops.clamp(1, MAX_GROUP_RELAY_HOPS))
-          && message.sender.as_ref().is_some_and(|commander| {
-            let workers = Self::commander_workers(&locked, group_index, commander);
-            matches!(crate::group_orchestrator::parse_commander_plan(
-              content_opt.as_deref().unwrap_or(&message.content), &workers, commander,
-            ), crate::group_orchestrator::CommanderPlan::Dispatch { .. })
-          })
-      });
+      let commander = if status == GroupReplyStatus::Done {
+        project_review::project_root(group, message).and_then(|root| {
+          let parent = &group.messages[root];
+          let key = parent.sender.as_ref()?;
+          if !matches!(parent.task.as_ref()?.kind, GroupTaskKind::CommanderPlan | GroupTaskKind::CommanderSummary)
+            || (root != message_index && (!key.provider_id.is_muse() || parent.status != GroupReplyStatus::Done))
+          {
+            return None;
+          }
+          Some((root, Self::commander_workers(&locked, group_index, key)))
+        })
+      } else {
+        None
+      };
       let m = &mut locked.store.group_chats[group_index].messages[message_index];
       if m.status == GroupReplyStatus::Error && m.error.as_deref() == Some("已手动停止接力") {
         return false;
@@ -3428,10 +3492,10 @@ impl SessionManager {
           task.submission_unconfirmed = false;
           task.dot_receipt = None;
           task.submitted_prompt = None;
-          task.has_dispatch = has_dispatch;
+          task.has_dispatch = false;
         }
       }
-      if !changed && !persist {
+      if !changed && !persist && commander.is_none() {
         return true;
       }
       if text_only && Self::emit_stream_text(app, &format!("group:{group_id}"), msg_id, &m.content) {
@@ -3467,13 +3531,37 @@ impl SessionManager {
       } else {
         None
       };
+      // A tool reply carries the verdict, but recovery resumes from the original commander.
+      // Save both records atomically without replacing the tool transcript or notifying twice.
+      let mut parent_state = None;
+      if let Some((root, workers)) = commander {
+        let dir = locked.app_data_dir.clone();
+        let group = &mut locked.store.group_chats[group_index];
+        if root != message_index {
+          let parent = &group.messages[root];
+          parent_state = Some((root, parent.id.clone(), parent.stage_label.clone(), parent.task.as_ref().unwrap().has_dispatch));
+        }
+        project_review::record_commander_result(group, root, message_index, &workers, &dir);
+      }
+      let m = &locked.store.group_chats[group_index].messages[message_index];
       let group_sync_msg = if persist && status == GroupReplyStatus::Done {
         Some(Self::sanitize_sync_message_for_event(m))
       } else {
         None
       };
       if persist {
-        if let Err(error) = locked.persist_message(msg_id) {
+        let saved = if let Some((_, id, ..)) = &parent_state {
+          let InnerState { storage, store, .. } = &mut *locked;
+          storage.save(store, MessageWrites::Pair(msg_id, id))
+        } else {
+          locked.persist_message(msg_id)
+        };
+        if let Err(error) = saved {
+          if let Some((root, _, label, dispatch)) = parent_state {
+            let parent = &mut locked.store.group_chats[group_index].messages[root];
+            parent.stage_label = label;
+            parent.task.as_mut().unwrap().has_dispatch = dispatch;
+          }
           let message = &mut locked.store.group_chats[group_index].messages[message_index];
           message.status = GroupReplyStatus::Error;
           message.error = Some(error.clone());
@@ -4761,6 +4849,7 @@ impl SessionManager {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use serde_json::json;
 
   #[test]
   fn valid_group_thread_binding_url_accepts_muse_custom_scheme_only_for_muse() {
@@ -4784,5 +4873,58 @@ mod tests {
       &hark_key,
       "https://app.hark.com/chat/conv-1"
     ));
+  }
+
+  #[test]
+  fn retry_resumes_only_project_tool_replies_without_duplicate_dispatch() {
+    let lead = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "lead".into(),
+    };
+    let worker = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "worker".into(),
+    };
+    let mut summary: GroupChatMessage = serde_json::from_value(json!({
+      "id":"summary", "role":"assistant", "sender":lead, "status":"done", "hopDepth":0,
+      "task":{"userMsgId":"goal", "prompt":"goal", "kind":"commander_summary", "hasDispatch":true}
+    }))
+    .unwrap();
+    let worker_msg: GroupChatMessage = serde_json::from_value(json!({
+      "id":"worker", "role":"assistant", "sender":worker, "status":"done", "hopDepth":1,
+      "task":{"userMsgId":"goal", "prompt":"goal", "kind":"commander_worker",
+        "workerBrief":"【文字】写一段导语"}
+    }))
+    .unwrap();
+    let tool: GroupChatMessage = serde_json::from_value(json!({
+      "id":"tool", "role":"assistant", "sender":worker, "status":"done", "hopDepth":1,
+      "replyToId":"worker", "task":{"userMsgId":"goal", "prompt":"工具结果", "kind":"reply"}
+    }))
+    .unwrap();
+    let mut group: GroupChatRecord =
+      serde_json::from_value(json!({"id":"g", "name":"fixture"})).unwrap();
+    group.messages.extend([summary.clone(), worker_msg, tool.clone()]);
+    assert!(SessionManager::retry_resumes_group_workflow(&group, &tool));
+
+    let mut plain = tool.clone();
+    plain.id = "plain".into();
+    plain.reply_to_id = None;
+    assert!(!SessionManager::retry_resumes_group_workflow(&group, &plain));
+
+    let mut a2a = tool.clone();
+    a2a.task.as_mut().unwrap().kind = GroupTaskKind::A2aRelay;
+    assert!(!SessionManager::retry_resumes_group_workflow(&group, &a2a));
+
+    let mut other_request = tool.clone();
+    other_request.task.as_mut().unwrap().user_msg_id = "another".into();
+    assert!(!SessionManager::retry_resumes_group_workflow(
+      &group,
+      &other_request
+    ));
+
+    summary.id = "next-summary".into();
+    summary.hop_depth = 1;
+    group.messages.push(summary);
+    assert!(!SessionManager::retry_resumes_group_workflow(&group, &tool));
   }
 }

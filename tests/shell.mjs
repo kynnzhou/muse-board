@@ -127,6 +127,23 @@ try {
   await page.waitForFunction(() => window.bounds?.width > 200);
   await layoutOK();
   await page.locator("#desktop-search-input").focus();
+  for (const [status, label, hint] of [
+    ["idleCheck", "空闲唤醒中", "30 秒"],
+    ["idleStalled", "空闲等待刷新", "错峰刷新"],
+    ["panelStalled", "批准页等待刷新", "未加载"],
+    ["cooldown", "刷新冷却中", "10 分钟"],
+  ]) {
+    await page.evaluate((value) => { window.report = value; }, status);
+    await page.waitForFunction(([text, help]) => {
+      const row = document.querySelector("[data-muse-watch]");
+      return row?.innerText.includes(text) && row.title.includes(help);
+    }, [label, hint], { timeout: 8000 });
+  }
+  await page.evaluate(() => { window.report = "holdDraft"; });
+  await page.waitForFunction(() => {
+    const row = document.querySelector("[data-muse-watch]");
+    return row?.innerText.includes("有未提交内容") && row.title.includes("保存草稿");
+  }, null, { timeout: 8000 });
   await page.evaluate(() => {
     window.report = "paused";
   });
@@ -208,8 +225,11 @@ try {
   await page.locator('[data-workflow-mode="commander"]').click();
   const commander = page.locator("#group-commander-select");
   await commander.selectOption("muse::row-1");
-  await page.locator('[data-relay-hops="5"]').click();
-  await page.locator('[data-relay-hops="5"].active').waitFor();
+  assert.deepEqual(await page.locator("[data-relay-hops]").allTextContents(), ["1轮", "2轮", "3轮"]);
+  await page.locator('[data-relay-hops="1"]').click();
+  await page.locator('[data-relay-hops="1"].active').waitFor();
+  await page.locator('[data-relay-hops="3"]').click();
+  await page.locator('[data-relay-hops="3"].active').waitFor();
   assert.equal(await commander.inputValue(), "muse::row-1");
   const actions = await page.evaluate(() => window.actions);
   const groups = actions.filter((item) => item.cmd === "create_group_chat");
@@ -217,7 +237,76 @@ try {
   assert.equal(groups[0].args.name, "开发组");
   assert.equal(groups[0].args.members.length, 4);
   assert.deepEqual(actions.at(-1).args.commander, { providerId: "muse", uuid: "row-1" });
+  assert.equal(actions.at(-1).args.maxRelayHops, 3);
+  await page.getByText(/最多返工 2 次/).first().waitFor();
   await snap("group-commander");
+  await page.locator('[data-relay-hops="1"]').click();
+  await page.locator('[data-relay-hops="1"].active').waitFor();
+  const beforeReview = await page.evaluate(() => window.actions);
+  // Snapshot labels are normalized by the backend, including Beta 6 history.
+  const refusal = "抱歉，我暂时无法帮你完成这一请求。还有其他问题需要帮助吗？";
+  const row = (id, n, content, kind = "commander_worker") => ({
+    id, role: "assistant", content, status: "done", targets: [], hopDepth: 1,
+    sender: { providerId: "muse", uuid: "row-" + n }, senderName: "成员" + n,
+    createdAtMs: Date.now(), task: { kind, userMsgId: "goal" },
+    stageLabel: kind === "commander_summary" ? "指挥汇总 · R1 · 指挥官拒答 · 未验收" : "指挥派单 · R1",
+  });
+  const messages = [
+    { ...row("old", 0, "历史任务"), task: { kind: "commander_worker", userMsgId: "old-goal" } },
+    { id: "goal", role: "user", content: "写一份书店开业活动策划", targets: [], createdAtMs: Date.now() },
+    { ...row("poster", 0, "海报以暖色灯光和书店的橱窗为主画面。".repeat(260)),
+      media: Array.from({ length: 6 }, (_, i) => ({ kind: "file", url: "", name: "草稿" + i + ".txt" })) },
+    { ...row("poster-delivery", 0, "最终交付正文：暖色灯光下的书店橱窗。\n```note_action\n{\"secret\":\"hide\"}\n```", "reply"),
+      replyToId: "poster", task: { kind: "reply", userMsgId: "goal" },
+      media: [{ kind: "file", url: "", name: "成稿.txt" }],
+      noteActions: [{ id: "note-1", kind: "append", status: "executed", title: "笔记动作" }] },
+    row("intro", 2, "街角新开了一家书店。周末来读第一本书。"),
+    row("video", 3, "三镜脚本，先从玻璃门上的倒影开始。"),
+    row("first", 1, refusal, "commander_summary"),
+    row("last", 1, refusal, "commander_summary"),
+  ];
+  await page.evaluate((data) => window.setGroupMessages(data), messages);
+  await page.locator(".review-sources").waitFor();
+  assert.equal(await page.locator(".review-warn").count(), 2);
+  assert.equal(await page.getByText(refusal, { exact: true }).count(), 2);
+  assert.equal(await page.getByText("重新汇总", { exact: true }).count(), 1);
+  assert.equal(await page.locator("[data-retry-msg-id]").getAttribute("data-retry-msg-id"), "last");
+  assert.equal(await page.locator(".review-source").count(), 3);
+  assert.equal(await page.locator(".group-round-chip.warn .group-round-badge").textContent(), "汇总未完成");
+  const posterSource = page.locator('[data-review-source="poster-delivery"]');
+  assert.match(await posterSource.textContent(), /最终交付正文/);
+  assert.match(await posterSource.textContent(), /7 个附件/);
+  assert.doesNotMatch(await posterSource.textContent(), /note_action|hide/);
+  await snap("group-refused");
+  await page.setViewportSize({ width: 760, height: 570 });
+  await page.locator('[data-retry-msg-id="last"]').evaluate((el) => el.scrollIntoView({ block: "end" }));
+  await snap("group-refused-small");
+  assert.ok(await page.locator(".review-sources").evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+  await posterSource.click();
+  await page.locator('[data-msg-id="poster-delivery"].is-search-hit').waitFor();
+  assert.deepEqual(await page.evaluate(() => window.actions), beforeReview);
+  await page.setViewportSize({ width: 1360, height: 860 });
+  const tool = { ...row("tool", 1, "", "reply"), replyToId: "last", stageLabel: "读取笔记" };
+  await page.evaluate((data) => window.setGroupMessages(data), [
+    ...messages, { ...tool, status: "waiting_approval" },
+  ]);
+  await page.locator(".review-sources").waitFor({ state: "detached" });
+  assert.equal(await page.locator("[data-retry-msg-id]").count(), 0);
+  await page.evaluate((data) => window.setGroupMessages(data), [
+    ...messages, { ...tool, content: refusal },
+  ]);
+  await page.locator(".review-sources").waitFor();
+  assert.equal(await page.locator(".group-round-chip.warn .group-round-badge").textContent(), "汇总未完成");
+  assert.equal(await page.locator("[data-retry-msg-id]").count(), 1);
+  await page.evaluate((data) => window.setGroupMessages(data), [
+    ...messages, { ...row("pending", 1, "", "commander_summary"), status: "waiting_approval", stageLabel: "重新汇总 · R1" },
+  ]);
+  await page.locator(".review-sources").waitFor({ state: "detached" });
+  assert.equal(await page.locator("[data-retry-msg-id]").count(), 0);
+  await page.evaluate(() => window.setGroupMessages([]));
+  await page.locator('[data-workflow-mode="a2a_relay"]').click();
+  await page.locator('[data-relay-hops="5"]').click();
+  await page.locator('[data-relay-hops="5"].active').waitFor();
   assert.deepEqual(errors, []);
   console.log("SHELL PASS");
 } catch (e) {

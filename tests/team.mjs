@@ -1,3 +1,4 @@
+import { testAssignments } from "./assignment-ui.mjs";
 import { setupDesktop } from "./desktop-fixture.mjs";
 import { mkdirSync } from "node:fs";
 const shots = process.env.MUSE_SHOTS || "../board-shots";
@@ -60,7 +61,7 @@ try {
   await member(3);
   const paths =
     process.env.TEAM_FILES?.split("|") ||
-    ["camera", "direction", "planning"].map((name) => ({
+    ["camera-video", "cinematic-direction", "video-planning"].map((name) => ({
       name: name + ".md",
       mimeType: "text/markdown",
       buffer: Buffer.from("# " + name + "\n\nA test brief."),
@@ -245,6 +246,7 @@ try {
   assert.equal(await page.locator(".team-index button").count(), 11);
   await member(1);
   await check("还没有专业技能");
+  await testAssignments({ page, click, member, group, dialog, shots });
   assert.deepEqual(errors, []);
   console.log("Team library and simulated sync passed");
 } catch (e) {

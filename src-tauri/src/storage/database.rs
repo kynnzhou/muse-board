@@ -22,6 +22,7 @@ type Fingerprint = (usize, [u8; 32]);
 pub enum MessageWrites<'a> {
   All,
   Only(&'a str),
+  Pair(&'a str, &'a str),
   Unchanged,
 }
 
@@ -164,6 +165,7 @@ impl Writer<'_> {
       let unchanged = match self.messages {
         MessageWrites::All => false,
         MessageWrites::Only(id) => message.id != id,
+        MessageWrites::Pair(a, b) => message.id != a && message.id != b,
         MessageWrites::Unchanged => true,
       };
       if unchanged && position >= start {
@@ -781,6 +783,29 @@ mod tests {
     assert!(notice2.is_none());
     assert!(reopened.error().is_none());
     assert_eq!(restored, store);
+  }
+
+  #[test]
+  fn tool_reply_and_commander_dispatch_survive_reopen_together() {
+    let dir = TempDir::new("pair");
+    let legacy = dir.0.join("accounts.json");
+    let (mut storage, mut store, _) = AccountStorage::open(&legacy);
+    let mut parent = make_msg("summary", "assistant", "读取笔记", GroupReplyStatus::Done);
+    parent.task = Some(Box::new(GroupReplyTask::new("goal", "写稿", GroupTaskKind::CommanderSummary)));
+    let mut reply = make_msg("tool", "assistant", "", GroupReplyStatus::Streaming);
+    reply.reply_to_id = Some(parent.id.clone());
+    store.group_chats.push(make_group("g1", vec![parent, reply]));
+    storage.save(&mut store, MessageWrites::All).unwrap();
+    let messages = &mut store.group_chats[0].messages;
+    messages[0].task.as_mut().unwrap().has_dispatch = true;
+    messages[0].stage_label = Some("返工 1 项".into());
+    messages[1].content = "A|返工|补充第二段".into();
+    messages[1].status = GroupReplyStatus::Done;
+    storage.save(&mut store, MessageWrites::Pair("tool", "summary")).unwrap();
+    drop(storage);
+    let (_, restored, notice) = AccountStorage::open(&legacy);
+    assert!(notice.is_none());
+    assert_eq!(restored.group_chats[0].messages, store.group_chats[0].messages);
   }
 
   #[test]

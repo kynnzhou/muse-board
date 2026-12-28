@@ -7,6 +7,9 @@ import {
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Tabs from "@radix-ui/react-tabs";
 import { Team } from "./Team";
+import { AssignmentReview } from "./AssignmentReview";
+import { assignmentText, originalTask, planAssignment, type Choice } from "./assignment";
+import { libraryStore } from "./library";
 import { Button } from "./Button";
 import { reviewMessages } from "./review";
 import {
@@ -45,7 +48,7 @@ import {
   UsersRound,
   X,
 } from "lucide-react";
-import { BoardQueue, busy, type Job, type Phase } from "./queue";
+import { BoardQueue, busy, executing, type Job, type Phase } from "./queue";
 import logo from "./art/mark.png";
 import "./board.css";
 
@@ -173,6 +176,25 @@ export function Board({
     [review, setReview] = useState<string[]>([]),
     [batch, setBatch] = useState(false);
   const [savingApproval, setSavingApproval] = useState(false);
+  const [plans, setPlans] = useState<Record<string, Choice[] | null>>({});
+  useEffect(() => {
+    if (!review.length) {
+      setPlans({});
+      return;
+    }
+    let active = true;
+    for (const id of review) {
+      const save = (choices: Choice[] | null) => {
+        if (active) setPlans(prev => ({ ...prev, [id]: choices }));
+      };
+      if (demo) save([]);
+      else libraryStore(id)
+        .then(lib => save(planAssignment(lib, drafts[id])))
+        .catch(() => save(null));
+    }
+    return () => { active = false; };
+    // Match once per review. A different account's failed send may restore its draft.
+  }, [review]);
   const [notice, notify] = useState(""),
     [, tick] = useState(0),
     [refreshing, refresh] = useState(false);
@@ -200,7 +222,7 @@ export function Board({
     modal = batch || confirming;
   useEffect(() => {
     queue.changed = () => tick((v) => v + 1);
-    queue.restore = (id, text) => setDrafts((d) => ({ ...d, [id]: text }));
+    queue.restore = (id, text, original) => setDrafts((d) => ({ ...d, [id]: originalTask(text, original) }));
     return () => {
       queue.changed = () => {};
       queue.restore = () => {};
@@ -259,9 +281,10 @@ export function Board({
   );
   const current = visible.find((r) => idOf(r) === selected) ?? visible[0];
   const ready = visible.filter((r) => eligible(r) && drafts[idOf(r)]?.trim());
-  const running = rows.filter((r) =>
-    ["running", "review", "sending"].includes(r.phase),
-  ).length;
+  const running = rows.filter((r) => executing(r.phase)).length;
+  const approvals = rows.filter((r) => r.phase === "review");
+  const outgoing = Object.fromEntries(review.map(id => [id, assignmentText(drafts[id] ?? "", plans[id] ?? [])]));
+  const prepared = review.every(id => plans[id] && outgoing[id].length <= 60000);
   const valid = review.every((id) => {
     const r = find(id);
     return (
@@ -294,26 +317,26 @@ export function Board({
   }
   function retract(r: Job) {
     const restore = queue.canRestore(idOf(r));
-    if (restore) edit(idOf(r), r.prompt);
+    if (restore) edit(idOf(r), originalTask(r.prompt, queue.originalText(idOf(r))));
     queue.remove(idOf(r));
     reset();
     notify(restore ? "已撤回，内容保留在草稿中" : "已撤回团队中心请求");
   }
   function check(jobs: Job[]) {
     const ids = jobs.map(idOf);
+    setPlans({});
     setChecked(Object.fromEntries(ids.map((id) => [id, queue.contextKey(id)])));
     setReview(ids);
   }
   function send() {
     if (
       !valid ||
+      !prepared ||
       queue.warning ||
       review.some((id) => queue.contextKey(id) !== checked[id])
     )
       return;
-    const ids = queue.enqueue(
-      Object.fromEntries(review.map((id) => [id, drafts[id]])),
-    );
+    const ids = queue.enqueue(outgoing, true, drafts);
     setDrafts((d) =>
       Object.fromEntries(Object.entries(d).filter(([id]) => !ids.includes(id))),
     );
@@ -573,7 +596,7 @@ export function Board({
                 </div>
               )}
               {phase === "error" && eligible(r) && prompt && !drafts[id] && (
-                <Button onClick={() => edit(id, prompt)}>填入草稿</Button>
+                <Button onClick={() => edit(id, originalTask(prompt))}>填入草稿</Button>
               )}
             </section>
           )}
@@ -923,6 +946,16 @@ export function Board({
         <Layers3 />
         <strong>任务队列</strong>
         <span>{queue.stopped ? "已暂停" : running + " 运行中"}</span>
+        {!!approvals.length && (
+          <Button variant="link" title="查看等待审批的单聊，等待期间不占并发名额"
+            onClick={() => {
+              navigate(false);
+              setFilter("待处理");
+              inspect(approvals[0]);
+            }}>
+            {approvals.length} 待审批
+          </Button>
+        )}
         <span>{queue.count} 排队</span>
         <Button
           variant="icon"
@@ -935,7 +968,7 @@ export function Board({
         >
           {queue.stopped ? <Play /> : <Pause />}
         </Button>
-        <label>
+        <label title="仅限制新派发。审批通过后原任务可恢复，运行数可能暂时超过上限。">
           并发上限
           <select
             aria-label="并发上限"
@@ -986,7 +1019,7 @@ export function Board({
           </div>
           <Dialog.Description>
             {confirming
-              ? "每条任务将发送到对应账号的当前轻量单聊，沿用已有上下文。"
+              ? "任务和勾选的资料将发到各自的当前轻量单聊，沿用已有上下文。"
               : "为当前筛选范围内的账号分别填写任务，留空的账号会跳过。"}
           </Dialog.Description>
           <div className="mb-fields" key={confirming ? "confirm" : "edit"}>
@@ -995,6 +1028,11 @@ export function Board({
                   <section key={id}>
                     <strong>{find(id)?.account.alias || "账号已移除"}</strong>
                     <p>{drafts[id]}</p>
+                    <AssignmentReview
+                      choices={plans[id]}
+                      text={outgoing[id]}
+                      update={choices => setPlans(prev => ({ ...prev, [id]: choices }))}
+                    />
                   </section>
                 ))
               : visible.map((r) => (
@@ -1025,7 +1063,7 @@ export function Board({
                 <Button onClick={() => setReview([])}>返回修改</Button>
                 <Button
                   variant="primary"
-                  disabled={!valid || !!queue.warning}
+                  disabled={!valid || !prepared || !!queue.warning}
                   onClick={send}
                 >
                   <Check />

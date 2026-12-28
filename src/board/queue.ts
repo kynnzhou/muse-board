@@ -44,11 +44,13 @@ export interface Transport {
 const pending = new Set(["sending", "streaming", "waiting_approval", "queued"]);
 export const busy = (phase: Phase) =>
   ["running", "sending", "review", "queued"].includes(phase);
+export const executing = (phase: Phase) => phase === "running" || phase === "sending";
 
 function jobFor(account: AccountRecord, chat?: CueDirectChatRecord): Job {
   const messages = chat?.messages ?? [];
   const replies = messages.filter((m) => m.role === "assistant");
-  const message = replies.find((m) => pending.has(m.status)) ?? replies.at(-1);
+  const message = replies.find((m) => pending.has(m.status) && m.status !== "waiting_approval")
+    ?? replies.find((m) => m.status === "waiting_approval") ?? replies.at(-1);
   const prompt = message
     ? (messages
         .slice(0, messages.indexOf(message))
@@ -76,9 +78,9 @@ export class BoardQueue {
   private state?: BoardState;
   private waiting = new Map<
     string,
-    { text: string; context: Context; restoreDraft: boolean }
+    { text: string; original?: string; context: Context; restoreDraft: boolean }
   >();
-  private sending = new Map<string, string>();
+  private sending = new Map<string, { text: string; original?: string }>();
   private errors = new Map<string, string>();
   private paused = false;
   private reading = false;
@@ -148,7 +150,7 @@ export class BoardQueue {
   rows(): Job[] {
     return this.base().map((row) => {
       const id = row.account.uuid;
-      const prompt = this.sending.get(id) ?? this.waiting.get(id)?.text;
+      const prompt = this.sending.get(id)?.text ?? this.waiting.get(id)?.text;
       if (prompt)
         return {
           ...row,
@@ -165,7 +167,14 @@ export class BoardQueue {
   contextKey(id: string) {
     return JSON.stringify(contextOf(this.state, id));
   }
-  enqueue(drafts: Record<string, string>, restoreDraft = true) {
+  originalText(id: string) {
+    return this.waiting.get(id)?.original;
+  }
+  enqueue(
+    drafts: Record<string, string>,
+    restoreDraft = true,
+    originals?: Record<string, string>,
+  ) {
     const accepted: string[] = [];
     for (const row of this.rows()) {
       const id = row.account.uuid;
@@ -180,6 +189,7 @@ export class BoardQueue {
       this.errors.delete(id);
       this.waiting.set(id, {
         text,
+        original: originals?.[id],
         context: contextOf(this.state, id),
         restoreDraft,
       });
@@ -202,33 +212,35 @@ export class BoardQueue {
       this.reading = false;
     }
   }
-  restore: (id: string, text: string) => void = () => {};
+  restore: (id: string, text: string, original?: string) => void = () => {};
   private advance() {
     if (!this.paused && !this.warning && this.waiting.size) {
       const rows = this.base();
       const occupied = new Set([
         ...this.sending.keys(),
-        ...rows.filter((r) => busy(r.phase)).map((r) => r.account.uuid),
+        ...rows.filter((r) => executing(r.phase)).map((r) => r.account.uuid),
       ]);
-      for (const [id, { text, context, restoreDraft }] of this.waiting) {
+      for (const [id, { text, original, context, restoreDraft }] of this.waiting) {
         const current = contextOf(this.state, id);
         const row = rows.find((r) => r.account.uuid === id);
         if (
           !row ||
           row.account.authState !== "authenticated" ||
+          // A pending approval still owns this account, but not a dispatch slot.
+          busy(row.phase) ||
           occupied.has(id) ||
           current.some((item, i) => item !== context[i])
         ) {
           this.waiting.delete(id);
-          if (restoreDraft) this.restore(id, text);
+          if (restoreDraft) this.restore(id, text, original);
           this.errors.set(id, "账号或对话已变，未派发。请检查后再试。");
           continue;
         }
         if (occupied.size >= this.limit) break;
         occupied.add(id);
         this.waiting.delete(id);
-        this.sending.set(id, text);
-        void this.dispatch(id, text, context, restoreDraft);
+        this.sending.set(id, { text, original });
+        void this.dispatch(id, text, original, context, restoreDraft);
       }
     }
     this.changed();
@@ -236,6 +248,7 @@ export class BoardQueue {
   private async dispatch(
     id: string,
     text: string,
+    original: string | undefined,
     context: Context,
     restoreDraft: boolean,
   ) {
@@ -246,7 +259,7 @@ export class BoardQueue {
     } catch (err) {
       this.sending.delete(id);
       this.errors.set(id, String(err));
-      if (restoreDraft) this.restore(id, text);
+      if (restoreDraft) this.restore(id, text, original);
     }
     this.advance();
   }

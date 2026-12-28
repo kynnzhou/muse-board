@@ -722,3 +722,42 @@
 .mb-update footer .btn { background:var(--mb-bg); color:var(--mb-fg); border:1px solid var(--mb-stroke); border-radius:9px; padding:8px 16px; font:inherit; font-weight:500; cursor:pointer }
 .mb-update footer .primary { background:var(--mb-accent); border-color:var(--mb-accent); color:white }
 .mb-update footer .btn:hover { filter:brightness(.95) }
+
+/* Commander review and local source messages */
+.group-msg-head .group-stage-pill.review-warn {
+  background: #fff2d8;
+  color: #914500;
+  white-space: normal;
+}
+:root[data-theme="dark"] .group-msg-head .group-stage-pill.review-warn {
+  background: #46331d;
+  color: #ffcf84;
+}
+.review-sources {
+  margin-top: 10px;
+  border-top: 1px solid var(--border);
+  padding-top: 9px;
+  font-size: 12px;
+}
+.review-sources > strong { font-weight: 600; }
+.review-sources > p { margin: 2px 0 6px; color: var(--text-sub); }
+.review-source {
+  display: grid;
+  grid-template-columns: minmax(0, auto) minmax(40px, 1fr) auto;
+  width: 100%;
+  align-items: center;
+  text-align: left;
+  gap: 10px;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 7px;
+  color: inherit;
+  font: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+.review-source:hover, .review-source:focus-visible { background: var(--primary-soft); }
+.review-source span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.review-source span:first-child { max-width: 110px; font-weight: 600; }
+.review-source span:nth-child(2) { color: var(--text-sub); }
+.review-source span:last-child { color: var(--primary); }

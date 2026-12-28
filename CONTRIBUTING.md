@@ -20,7 +20,7 @@ npm ci
 使用 Node.js 22.18+ 的 22.x 版本。完整桌面环境见[构建说明](MUSE-BOARD.md)。
 
 ~~~sh
-node --experimental-strip-types --test tests/board.test.mjs tests/library.test.mjs
+node --experimental-strip-types --test tests/*.test.mjs
 npm run build
 git status --short
 ~~~

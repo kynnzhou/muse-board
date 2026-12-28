@@ -95,6 +95,7 @@ mod direct_chat;
 pub(crate) use direct_chat::ResolvedBrainTarget;
 mod group_chat;
 mod group_execution;
+mod project_review;
 mod media_cache;
 mod notes_desktop_tools;
 mod webview_lifecycle;
@@ -1081,10 +1082,66 @@ pub(crate) async fn auto_resolve_protocol_approvals(
   }
 }
 
+// The startup allowance belongs to the native view. Losing a previously
+// mounted panel or seeing a stale idle page must still be recoverable later.
+#[cfg(desktop)]
+#[derive(Default)]
+struct ReviewRecovery {
+  startup_done: bool,
+  reload_after: u64,
+}
+
+#[cfg(desktop)]
+impl ReviewRecovery {
+  fn request(&mut self, status: &str, background: bool, now: u64) -> Option<bool> {
+    let startup = match status {
+      "stalled" if !self.startup_done => true,
+      "disconnected" | "panelStalled" | "idleStalled" if background => false,
+      "waiting" | "submitted" | "manual" | "choices" | "unmatched" | "idleCheck" => {
+        self.startup_done = true;
+        return None;
+      }
+      _ => return None,
+    };
+    (now >= self.reload_after).then_some(startup)
+  }
+
+  fn finish(&mut self, now: u64, navigated: bool) {
+    self.startup_done |= navigated;
+    self.reload_after = now + if navigated { 600_000 } else { 12_000 };
+  }
+}
+
+// One notification per continuous period of pending web approvals. Ignore
+// brief redraws, missing callbacks and transient mismatches during mounting.
+#[cfg(desktop)]
+#[derive(Default)]
+struct ReviewNotice {
+  sent: bool,
+  unmatched: bool,
+  clear: bool,
+}
+
+#[cfg(desktop)]
+impl ReviewNotice {
+  fn observe(&mut self, status: &str) -> bool {
+    let settled = matches!(status, "waiting" | "submitted" | "idleCheck" | "idleStalled");
+    if settled && self.clear { self.sent = false; }
+    self.clear = settled;
+    let pending = matches!(status, "manual" | "choices") || (self.unmatched && status == "unmatched");
+    self.unmatched = status == "unmatched";
+    if !pending || self.sent { return false; }
+    self.sent = true;
+    true
+  }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NotificationClickTarget {
   pub kind: String,
+  pub message_id: Option<String>,
+  pub approval_id: Option<String>,
   pub provider_id: Option<String>,
   pub account_uuid: Option<String>,
   pub group_id: Option<String>,
@@ -2295,10 +2352,32 @@ impl SessionManager {
     account_uuid: Option<String>,
     group_id: Option<String>,
   ) {
+    self.notify_ai_reply_to(app, title, body, NotificationClickTarget {
+      kind: kind.into(), provider_id, account_uuid, group_id, message_id: None, approval_id: None,
+    }).await;
+  }
+
+  async fn notify_ai_reply_to(&self, app: &AppHandle, title: String, body: String, target: NotificationClickTarget) {
+    let kind = target.kind.as_str();
+    let NotificationClickTarget { provider_id, account_uuid, group_id, message_id, .. } = &target;
     let (show_popup, play_sound, only_when_background, is_same_chat) = {
       let locked = self.inner.lock().await;
       let settings = &locked.store.settings;
       let same_chat = match kind {
+        "muse-web-review" | "muse-direct-review" => {
+          !locked.modal_active && locked.active_group_id.is_none()
+            && message_id.as_ref().is_none_or(|id| locked.store.cue_direct_chats.iter().any(|chat| {
+              chat.provider_id.as_ref().is_some_and(|p| p.is_muse())
+                && Some(&chat.account_uuid) == account_uuid.as_ref()
+                && chat.messages.iter().any(|m| &m.id == id)
+            }))
+            && locked.active_slot.as_ref().is_some_and(|slot| {
+              slot.committed && slot.account_key.provider_id.is_muse()
+                && Some(slot.account_key.uuid.as_str()) == account_uuid.as_deref()
+                && locked.store.accounts.iter().any(|a| a.provider_id.is_muse()
+                  && a.uuid == slot.account_key.uuid && a.lightweight_chat == (kind == "muse-direct-review"))
+            })
+        }
         "direct" => {
           locked.active_group_id.is_none()
             && locked.active_slot.as_ref().is_some_and(|slot| {
@@ -2383,15 +2462,7 @@ impl SessionManager {
             map.remove(&oldest_key);
           }
         }
-        map.insert(
-          notif_id,
-          NotificationClickTarget {
-            kind: kind.to_string(),
-            provider_id,
-            account_uuid,
-            group_id,
-          },
-        );
+        map.insert(notif_id, target);
       }
       let app_h = app.clone();
       let title_owned = title;
@@ -2708,7 +2779,11 @@ impl SessionManager {
       settings: locked.store.settings.clone(),
       global_shortcut_active: locked.global_shortcut_active,
       global_shortcut_error: locked.global_shortcut_error.clone(),
-      group_chats: locked.store.group_chats.clone(),
+      group_chats: {
+        let mut groups = locked.store.group_chats.clone();
+        project_review::annotate_snapshot(&mut groups);
+        groups
+      },
       history_starts: locked.storage.history_starts(),
       active_group_id: locked.active_group_id.clone(),
       external_agents: locked.store.external_agents.clone(),
@@ -3225,10 +3300,40 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  fn review_in_background(locked: &InnerState, key: &AccountKey) -> bool {
+    locked.active_slot.as_ref().is_none_or(|slot| &slot.account_key != key && slot.committed)
+      && !locked.desktop_extra_webviews.iter().any(|(shown, ..)| shown == key)
+  }
+
+  #[cfg(desktop)]
+  fn review_can_reload(&self, locked: &InnerState, key: &AccountKey, view: u64, now: u64, startup: bool) -> bool {
+    let background = Self::review_in_background(locked, key);
+    let selected = locked.active_slot.as_ref().is_some_and(|slot| slot.committed
+      && &slot.account_key == key && slot.view_instance_id == view);
+    (background || (startup && selected && !locked.desktop_extra_webviews.iter().any(|(k, ..)| k == key)))
+      && !locked.modal_active
+      && locked.warm_pool.get(key).is_some_and(|e| e.view_instance_id == view && e.paint_ready
+        && e.popup_label.is_none() && now.saturating_sub(e.last_used_ms) >= if startup { 20_000 } else { 60_000 })
+      && locked.store.accounts.iter().any(|a| a.provider_id == key.provider_id && a.uuid == key.uuid
+        && a.muse_auto_approval.enabled() && a.auth_state == AuthState::Authenticated)
+      && !locked.store.pending_cleanup.contains(key) && locked.conflicts.is_empty()
+      && !locked.in_flight_group_members.contains_key(key)
+      && !locked.pending_open_urls.contains_key(key)
+      && locked.recent_muse_activity_ms.get(key).is_none_or(|t| now.saturating_sub(*t) >= 60_000)
+      && self.in_flight_protocol_muse.lock().is_ok_and(|jobs| !jobs.contains_key(key))
+  }
+
+  #[cfg(desktop)]
   fn start_muse_review_loop(self: &Arc<Self>, app: AppHandle) {
     let manager = Arc::clone(self);
     tauri::async_runtime::spawn(async move {
       let mut retry_after = HashMap::new();
+      #[derive(Default)]
+      struct Probe { missed: bool, recovery: ReviewRecovery, notice: ReviewNotice }
+      // Keep a single startup retry per native view across document reloads.
+      // Space reloads out when several profiles get stuck together.
+      let next_reload = Arc::new(AtomicU64::new(0));
+      let mut probes = HashMap::<u64, Arc<Mutex<Probe>>>::new();
       loop {
         let (cold, ready) = {
           let mut locked = manager.inner.lock().await;
@@ -3237,7 +3342,8 @@ impl SessionManager {
           for (key, entry) in &locked.warm_pool {
             if entry.paint_ready && Self::has_muse_web_approval(&locked, key) {
               Self::resume_warm_entry_if_needed(&app, entry, locked.store.settings.auto_approve);
-              ready.push((key.uuid.clone(), entry.webview_label.clone()));
+              ready.push((key.clone(), entry.webview_label.clone(), entry.view_instance_id,
+                Self::review_in_background(&locked, key)));
             }
           }
           let failed = locked.prewarm_failed.iter()
@@ -3252,15 +3358,62 @@ impl SessionManager {
           (Self::next_cold_review(&locked), ready)
         };
         // Run independent checks so a stalled WebView cannot delay another account.
-        for (uuid, label) in ready {
+        probes.retain(|id, _| ready.iter().any(|(_, _, view, _)| view == id));
+        for (key, label, view, background) in ready {
           let Some(wv) = app.get_webview(&label) else { continue };
+          // A WebView callback can take longer than one loop iteration.
+          let Ok(mut probe) = probes.entry(view).or_default().clone().try_lock_owned() else { continue };
           let mgr = Arc::clone(&manager);
           let handle = app.clone();
+          let next_reload = Arc::clone(&next_reload);
           tauri::async_runtime::spawn(async move {
-            let js = r#"(() => JSON.stringify(window.__museBoardReview?.pulse?.() === true))()"#;
-            if Self::eval_json_callback(&wv, js).await == Some(serde_json::Value::Bool(false)) {
-              let _ = mgr.sync_muse_web_approval(&handle, &uuid).await;
+            let missed = probe.missed;
+            let allow_startup = !probe.recovery.startup_done;
+            let cooling = now_ms() < probe.recovery.reload_after;
+            let js = format!(r#"(() => {{
+              const s = window.__museBoardReview;
+              if (!s?.pulse?.({background}, {missed}, {allow_startup}, {cooling})) return JSON.stringify(false);
+              return JSON.stringify([s.status, s.revision]);
+            }})()"#);
+            let response = Self::eval_json_callback(&wv, &js).await;
+            probe.missed = response.is_none();
+            if response == Some(serde_json::Value::Bool(false)) {
+              let _ = mgr.sync_muse_web_approval(&handle, &key.uuid).await;
+              return;
             }
+            let Some(report) = response else { return };
+            if probe.notice.observe(report[0].as_str().unwrap_or_default()) {
+              let alias = {
+                let locked = mgr.inner.lock().await;
+                if !locked.warm_pool.get(&key).is_some_and(|entry| entry.view_instance_id == view) { return; }
+                locked.store.accounts.iter().find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid
+                  && a.auth_state == AuthState::Authenticated && a.muse_auto_approval.enabled())
+                  .map(|a| a.alias.clone())
+              };
+              if let Some(alias) = alias {
+                mgr.notify_ai_reply(&handle, "muse-web-review", format!("Muse · {alias} · 需核对"),
+                  "网页有待核对的授权请求，点击打开该账号。".to_string(),
+                  Some("muse".to_string()), Some(key.uuid.clone()), None).await;
+              }
+            }
+            let Some(startup) = probe.recovery.request(report[0].as_str().unwrap_or_default(), background, now_ms()) else {
+              return;
+            };
+            let Some(revision) = report[1].as_u64() else { return };
+            let locked = mgr.inner.lock().await;
+            let now = now_ms();
+            if !mgr.review_can_reload(&locked, &key, view, now, startup) { return; }
+            if Self::review_in_background(&locked, &key) != background { return; }
+            let foreground = !background;
+            // All reservations happen under the manager lock. A protected page
+            // must not monopolize the next slot while another account waits.
+            if now < next_reload.load(Ordering::Relaxed) { return; }
+            next_reload.store(now + 3500, Ordering::Relaxed);
+            let js = format!("JSON.stringify(window.__museBoardReview?.recover?.({revision}, {}, {startup}, {foreground}) === true)", now + 2000);
+            drop(locked);
+            // Navigation may destroy the callback before it responds.
+            let navigated = Self::eval_json_callback(&wv, &js).await != Some(serde_json::Value::Bool(false));
+            probe.recovery.finish(now, navigated);
           });
         }
         if let Some(account) = cold {
@@ -3290,14 +3443,20 @@ impl SessionManager {
     let Some(wv) = app.get_webview(&label) else { return ("absent".into(), 0) };
     let js = r#"(() => {
       const s = window.__museBoardReview;
-      return JSON.stringify([String(s?.status || 'missing').slice(0, 20), Number(s?.clicks || 0)]);
+      const status = s?.status === 'manual' && s.paymentMention === true ? 'manualPayment' : s?.status;
+      return JSON.stringify([String(status || 'missing').slice(0, 20), Number(s?.clicks || 0)]);
     })()"#;
     let Some(result) = Self::eval_json_callback(&wv, js).await else {
       return ("timeout".into(), 0);
     };
     let status = match result[0].as_str() {
       Some(s @ ("starting" | "off" | "paused" | "waiting" | "expanding" | "unmatched" |
-        "opening" | "choices" | "manual" | "submitted" | "missing" | "error")) => s,
+        "opening" | "waking" | "disconnected" | "notReady" | "browsing" |
+        "loadingPanel" | "stalled" | "refreshing" | "refreshFailed" |
+        "idleCheck" | "idleStalled" | "panelStalled" | "cooldown" |
+        "holdForeground" | "holdRecent" | "holdDialog" | "holdTask" | "holdUpload" |
+        "holdDraft" | "holdRequest" | "holdProgress" |
+        "choices" | "manual" | "manualPayment" | "submitted" | "missing" | "error")) => s,
       _ => "missing",
     };
     (status.into(), result[1].as_u64().unwrap_or(0))

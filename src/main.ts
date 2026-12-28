@@ -56,6 +56,7 @@ if (typeof window !== "undefined") {
 }
 import "./styles.css";
 import "./board/shell.css";
+import { reviewStatus, currentSummary, reviewSources, reviewRoot, reviewDelivery } from "./board/group-review";
 import { refreshReviewRows } from "./board/review";
 import {
   attachLiquidLens,
@@ -10191,15 +10192,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const notificationsTabHtml = `
       <div class="setting-field">
         <div class="setting-field-head">
-          <span class="modal-desc">${tHtml("消息提醒与提示音（协议直聊 / 群聊回复）")}</span>
+          <span class="modal-desc">${tHtml("消息与审批提醒")}</span>
           <button id="modal-test-notify-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("测试通知")}</button>
         </div>
         <label class="setting-row" for="modal-reply-notification-checkbox">
-          <span class="setting-label">${tHtml("AI 回复时弹出系统通知")}</span>
+          <span class="setting-label">${tHtml("AI 回复或待审批时弹出系统通知")}</span>
           <input id="modal-reply-notification-checkbox" class="setting-checkbox" type="checkbox" ${modal.replyNotificationEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
         </label>
         <label class="setting-row" for="modal-reply-sound-checkbox">
-          <span class="setting-label">${tHtml("AI 回复时播放提示音")}</span>
+          <span class="setting-label">${tHtml("AI 回复或待审批时播放提示音")}</span>
           <input id="modal-reply-sound-checkbox" class="setting-checkbox" type="checkbox" ${modal.replySoundEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
         </label>
         <div class="notify-sound-panel">
@@ -10244,7 +10245,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <span class="setting-label">${tHtml("仅窗口后台或非当前会话时提醒")}</span>
           <input id="modal-notify-background-only-checkbox" class="setting-checkbox" type="checkbox" ${modal.notifyOnlyWhenBackground ? "checked" : ""} ${saving ? "disabled" : ""} />
         </label>
-        <div class="modal-hint">${tHtml("覆盖协议直聊与群聊 AI 回复，可随时关闭通知或声音；网页模式不触发。")}</div>
+        <div class="modal-hint">${tHtml("包含单聊和群聊回复、Muse 轻量单聊待审批，以及开启网页审批后需要人工核对的请求。点击审批提醒只打开账号。")}</div>
       </div>
     `;
 
@@ -17357,7 +17358,8 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
   const latestByMember = new Map<string, GroupChatMessage>();
   for (const m of roundMsgs) {
     const key = m.sender ? `${m.sender.providerId}::${m.sender.uuid}` : m.id;
-    latestByMember.set(key, m);
+    const root = m.status === "done" ? reviewRoot(roundMsgs, m) : m;
+    latestByMember.set(key, reviewStatus(root) ? root : m);
   }
   const entries = Array.from(latestByMember.values());
   const visible = entries.slice(0, 8);
@@ -17365,6 +17367,7 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
   const chipsHtml = visible
     .map((m) => {
       const name = resolveGroupMessageSenderName(state, m);
+      const review = reviewStatus(m);
       let cls = "done";
       let badge = t("已说完");
       if (m.status === "queued") {
@@ -17387,6 +17390,10 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
         cls = "warn";
         badge = t("已拦截空转");
       }
+      if (review) {
+        cls = review.warn ? "warn" : "done";
+        badge = t(review.badge);
+      }
       return `<span class="group-round-chip ${cls}"><span class="group-round-name">${escapeHtml(name)}</span><span class="group-round-badge">${escapeHtml(badge)}</span></span>`;
     })
     .join("");
@@ -17395,9 +17402,11 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
     const activeN = entries.filter((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued").length;
     const warnN = entries.filter((m) => m.status === "waiting_approval" || m.status === "needs_auth" || m.stageLabel === "已拦截空转").length;
     const errN = entries.filter((m) => m.status === "error").length;
-    const doneN = entries.length - activeN - warnN - errN;
+    const pendingReview = entries.filter((m) => reviewStatus(m)?.warn).length;
+    const doneN = entries.length - activeN - warnN - errN - pendingReview;
     const parts = [
       activeN > 0 ? `<span class="group-round-sum active">${escapeHtml(t("{0} 进行中", activeN))}</span>` : "",
+      pendingReview > 0 ? `<span class="group-round-sum warn">${tHtml("{0} 未验收", pendingReview)}</span>` : "",
       warnN > 0 ? `<span class="group-round-sum warn">${escapeHtml(t("{0} 待确认", warnN))}</span>` : "",
       errN > 0 ? `<span class="group-round-sum err">${escapeHtml(t("{0} 受阻", errN))}</span>` : "",
     ].join("");
@@ -17427,6 +17436,62 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
 
 function renderGroupLiveStatusSlotHtml(state: ManagerSnapshot, group: GroupChatRecord): string {
   return renderGroupTaskSummaryBarHtml(state, group) + renderGroupRoundStatusBarHtml(state, group);
+}
+
+function renderReviewSources(state: ManagerSnapshot, group: GroupChatRecord, summary: GroupChatMessage): string {
+  const sources = reviewSources(group.messages, summary);
+  const rows = sources.map((root) => {
+    const name = resolveGroupMessageSenderName(state, root);
+    const parts = reviewDelivery(group.messages, root).map((message) => ({
+      message,
+      content: message.noteActions?.length
+        ? stripNoteActionBlocksForDisplay(message.content)
+        : message.content,
+    }));
+    const media = parts.length
+      ? parts.reduce((count, part) => count + (part.message.media?.length ?? 0), 0)
+      : root.media?.length ?? 0;
+    const body = parts
+      .map((part) => part.content.trim())
+      .filter(Boolean)
+      .reverse()
+      .join("\n\n");
+    const target = [...parts]
+      .reverse()
+      .find((part) => part.content.trim() || (part.message.media?.length ?? 0))
+      ?.message ?? root;
+    const unconfirmed = root.task?.submissionUnconfirmed
+      || parts.some((part) => part.message.task?.submissionUnconfirmed);
+    const preview = !parts.length ? t("提交受阻") : unconfirmed ? t("提交待确认")
+      : body.slice(0, 100).replace(/\s+/g, " ") || (media ? t("附件") : t("无正文"));
+    return `<button type="button" class="review-source" data-review-source="${escapeHtml(target.id)}">
+      <span>${escapeHtml(name)}</span><span>${escapeHtml(preview)}</span>
+      <span>${media ? tHtml("{0} 个附件", media) + " · " : ""}${tHtml("看原文")} ↗</span></button>`;
+  });
+  return `<section class="review-sources">
+    <strong>${tHtml("成员回复 · 本地整理")}</strong>
+    <p>${sources.length ? tHtml("尚未通过验收。查看原文不会重新派单。") : tHtml("当前记录未找到成员回复，请查看更早的消息。")}</p>
+    ${rows.join("")}</section>`;
+}
+
+function bindReviewSources(root: ParentNode) {
+  root.querySelectorAll<HTMLButtonElement>("[data-review-source]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.reviewSource;
+      if (!id || !snapshot || modal.kind !== "none") return;
+      const group = resolveEffectiveActiveGroup(snapshot);
+      if (!group?.messages.some((m) => m.id === id)) return;
+      if (groupSearchQuery) {
+        groupSearchQuery = "";
+        render();
+      }
+      const row = document.querySelector<HTMLElement>(`.group-msg[data-msg-id="${CSS.escape(id)}"]`);
+      if (!row) return;
+      row.scrollIntoView({ block: "start" });
+      row.classList.add("is-search-hit");
+      window.setTimeout(() => row.classList.remove("is-search-hit"), 2200);
+    });
+  });
 }
 
 function renderGroupMessagesHtml(
@@ -17544,11 +17609,11 @@ function renderGroupMessagesHtml(
                 (other.hopDepth ?? 0) === (msg.hopDepth ?? 0) + 1 &&
                 (other.task?.kind === "commander_summary" || isRunning(other))
               );
-            const canSummarizeAgain = msg.status === "done" && isCommanderSummary &&
-              !activeGroup.messages.some((other) =>
-                other.task?.userMsgId === msg.task?.userMsgId &&
-                other.hopDepth === msg.hopDepth && isRunning(other)
-              );
+            const review = reviewStatus(msg);
+            const latestSummary = isCommanderSummary && currentSummary(activeGroup.messages, msg);
+            const canSummarizeAgain = msg.status === "done" && latestSummary && !msg.task?.hasDispatch;
+            const sourceList = latestSummary && (review?.warn || msg.status === "error")
+              ? renderReviewSources(state, activeGroup, msg) : "";
             const jumpAttrs = senderKey
               ? meta?.isExternal
                 ? `data-open-ext-agent-id="${escapeHtml(senderKey.uuid)}"`
@@ -17569,7 +17634,7 @@ function renderGroupMessagesHtml(
                           ? `<span class="group-status-pill err">${unconfirmed ? tHtml("提交待确认") : tHtml("发送受阻")}</span>`
                           : "";
             const stagePill = msg.stageLabel
-              ? `<span class="group-stage-pill">${escapeHtml(msg.stageLabel)}</span>`
+              ? `<span class="group-stage-pill${review?.warn ? " review-warn" : ""}">${escapeHtml(msg.stageLabel)}</span>`
               : "";
 
             const mediaItems = msg.media ?? [];
@@ -17667,7 +17732,7 @@ function renderGroupMessagesHtml(
                   <div class="group-auth-card">
                     <span>${escapeHtml(msg.error ? tBackend(msg.error) : t("检测到安全授权弹窗，请切到该账号确认后重试"))}</span>
                     <div class="group-error-ops">
-                      <button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}"${unconfirmed ? " data-force-retry" : ""} type="button">${tHtml("重试")}</button>
+                      <button class="mini-btn primary-text" ${isCommanderSummary && !latestSummary ? "hidden disabled" : ""} data-retry-msg-id="${escapeHtml(msg.id)}"${unconfirmed ? " data-force-retry" : ""} type="button">${tHtml("重试")}</button>
                       ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
                       ${senderKey ? `<button class="mini-btn warn-btn" type="button" ${jumpAttrs}>${tHtml("前往该账号授权 →")}</button>` : ""}
                     </div>
@@ -17678,7 +17743,7 @@ function renderGroupMessagesHtml(
                     <div class="group-error-box">
                       <span>${escapeHtml(tBackend(msg.error))}</span>
                       <div class="group-error-ops">
-                        <button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}"${unconfirmed ? " data-force-retry" : ""} type="button">${tHtml("重试")}</button>
+                        <button class="mini-btn primary-text" ${isCommanderSummary && !latestSummary ? "hidden disabled" : ""} data-retry-msg-id="${escapeHtml(msg.id)}"${unconfirmed ? " data-force-retry" : ""} type="button">${tHtml("重试")}</button>
                         ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
                         ${senderKey ? `<button class="mini-btn" type="button" ${jumpAttrs}>${meta?.isExternal ? t("检查配置") : t("前往查看")}</button>` : ""}
                       </div>
@@ -17706,9 +17771,10 @@ function renderGroupMessagesHtml(
                     ${renderChatWorkflowActionsHtml(msg.content)}
                     ${groupApprovalCard}
                     ${authCard}
+                    ${sourceList}
                     ${canContinueCommander || canSummarizeAgain ? `<div class="group-error-ops">
                       ${canContinueCommander ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" data-continue-commander type="button">${tHtml("继续指挥")}</button>` : ""}
-                      ${canSummarizeAgain ? `<button class="mini-btn" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重新汇总")}</button>` : ""}
+                      ${canSummarizeAgain ? `<button class="mini-btn" data-retry-msg-id="${escapeHtml(msg.id)}" title="${tHtml("仅向指挥官重新提交本轮汇总，不重新派单")}" type="button">${tHtml("重新汇总")}</button>` : ""}
                     </div>` : ""}
                     ${pinHoverAction}
                   </div>
@@ -17746,7 +17812,14 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   }
 
   const workflowMode: GroupWorkflowMode = activeGroup.workflowMode ?? "parallel";
-  const maxRelayHops = activeGroup.maxRelayHops ?? 2;
+  const maxRelayHops = Math.min(workflowMode === "commander" ? 3 : 15, activeGroup.maxRelayHops ?? 2);
+  const roundControls = workflowMode === "commander"
+    ? [1, 2, 3].map((n) => {
+        const hint = n === 1 ? t("只验收，不返工") : t("含首轮，最多返工 {0} 次", n - 1);
+        return `<button class="workflow-hop-btn ${maxRelayHops === n ? "active" : ""}" data-relay-hops="${n}" title="${escapeHtml(hint)}" type="button">${tHtml("{0}轮", n)}</button>`;
+      }).join("")
+    : [2, 5, 8].map((n) => `<button class="workflow-hop-btn ${maxRelayHops === n ? "active" : ""}" data-relay-hops="${n}" type="button">${tHtml("{0}跳", n)}</button>`).join("") +
+      `<input id="group-max-hops-input" class="group-hops-input" type="number" min="1" max="15" value="${maxRelayHops}" aria-label="${tHtml("接力上限")}" />`;
   const allowRelayReturn = activeGroup.allowRelayReturn !== false;
   const relayTemplates = activeGroup.relayTemplates ?? [];
   const selectedTplId = groupSelectedTemplateIds[activeGroup.id] ?? "";
@@ -17979,14 +18052,16 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         </select>`
       : "";
 
-  const harkWorkflowHint =
-    workflowMode === "commander" && commanderMember?.providerId === "hark"
+  const workflowHint =
+    workflowMode === "commander" && commanderMember?.providerId === "muse"
+      ? t("按岗位拆单 · AI 验收 · 最多返工 {0} 次 · 证据不足时标为待核验", maxRelayHops - 1)
+      : workflowMode === "commander" && commanderMember?.providerId === "hark"
       ? t("提示：Hark 对多角色/指挥指令较敏感，偶发拒答；建议优先选 Muse / Cue / API 做指挥官，如遇拒答可点「新话题」或切换指挥官。")
       : workflowMode === "a2a_relay" && activeGroup.members.some((m) => m.providerId === "hark")
         ? t("提示：当前群含 Hark 成员，接力模式已自动跳过向 Hark 注入接力指令以避免拒答（Hark 仍可作为终点回复）。")
         : "";
-  const harkWorkflowHintHtml = harkWorkflowHint
-    ? `<div class="workflow-hark-hint">${escapeHtml(harkWorkflowHint)}</div>`
+  const workflowHintHtml = workflowHint
+    ? `<div class="workflow-hark-hint">${escapeHtml(workflowHint)}</div>`
     : "";
 
   const mobileHeaderHtml = `
@@ -18100,10 +18175,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               ${
                 workflowMode === "a2a_relay" || workflowMode === "commander"
                   ? `<div class="workflow-hops-group compact">
-                      <button class="workflow-hop-btn ${maxRelayHops === 2 ? "active" : ""}" data-relay-hops="2" type="button">${workflowMode === "commander" ? tHtml("2轮") : tHtml("2跳")}</button>
-                      <button class="workflow-hop-btn ${maxRelayHops === 5 ? "active" : ""}" data-relay-hops="5" type="button">${workflowMode === "commander" ? tHtml("5轮") : tHtml("5跳")}</button>
-                      <button class="workflow-hop-btn ${maxRelayHops === 8 ? "active" : ""}" data-relay-hops="8" type="button">${workflowMode === "commander" ? tHtml("8轮") : tHtml("8跳")}</button>
-                      <input id="group-max-hops-input" class="group-hops-input" type="number" min="1" max="15" value="${maxRelayHops}" title="${tHtml("自定义上限 (1~15)")}" aria-label="${tHtml("接力上限")}" />
+                      ${roundControls}
                     </div>`
                   : ""
               }
@@ -18131,7 +18203,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               }
             </div>
           </div>
-          ${harkWorkflowHintHtml}
+          ${workflowHintHtml}
           ${
             groupTargetPopoverOpen
               ? `<div class="wx-target-popover">
@@ -18160,10 +18232,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           ${workflowMode === "a2a_relay" || workflowMode === "commander" ? `
             <div class="workflow-hops-group">
               <span class="workflow-label">${workflowMode === "commander" ? tHtml("轮次上限") : tHtml("接力上限")}</span>
-              <button class="workflow-hop-btn ${maxRelayHops === 2 ? "active" : ""}" data-relay-hops="2" type="button">${workflowMode === "commander" ? tHtml("2轮") : tHtml("2跳")}</button>
-              <button class="workflow-hop-btn ${maxRelayHops === 5 ? "active" : ""}" data-relay-hops="5" type="button">${workflowMode === "commander" ? tHtml("5轮") : tHtml("5跳")}</button>
-              <button class="workflow-hop-btn ${maxRelayHops === 8 ? "active" : ""}" data-relay-hops="8" type="button">${workflowMode === "commander" ? tHtml("8轮") : tHtml("8跳")}</button>
-              <input id="group-max-hops-input" class="group-hops-input" type="number" min="1" max="15" value="${maxRelayHops}" aria-label="${tHtml("接力上限")}" />
+              ${roundControls}
             </div>
           ` : ""}
           ${
@@ -18175,7 +18244,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           ${relayTemplateSelectHtml}
           <button class="workflow-mode-btn ${crossMemberContext ? "active" : ""}" data-toggle-cross-ctx="1" type="button" title="${tHtml("开启后成员可互看未读回复；盲测对比时可关闭")}">${tHtml("成员互看")}</button>
         </div>
-        ${harkWorkflowHintHtml}
+        ${workflowHintHtml}
         <div class="group-target-chips grouped">
           <button class="group-target-chip ${selectedTargets.length === 0 && selectedAutoIds.length === 0 ? "active" : ""}" data-group-target="all" type="button">${tHtml("全体成员")}</button>
           ${targetCategories
@@ -18784,6 +18853,7 @@ function bindGroupMessageRegionEvents(
     });
   });
 
+  bindReviewSources(scopeRoot);
   scopeRoot.querySelectorAll<HTMLButtonElement>("[data-retry-msg-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const effectiveGroupId = resolveEffectiveActiveGroup(state)?.id ?? null;
@@ -19229,6 +19299,87 @@ function bindGroupMessageRegionEvents(
   });
 }
 
+async function visitMuseAccount(uuid: string, web: boolean) {
+  const a = snapshot?.accounts.find(item => item.providerId === "muse" && item.uuid === uuid);
+  if (!a) throw new Error("账号已移除");
+  if (a.authState === "authenticated" && Boolean(a.lightweightChat) === web) {
+    acceptSnapshot(await invoke<ManagerSnapshot>("set_account_lightweight_chat", {
+      providerId: "muse", uuid, enabled: !web
+    }));
+  }
+  changeDesktopTab("chats");
+  directTopicsOpen = false;
+  viewMode = "provider";
+  desktopSearchQuery = "";
+  if (!matchesAccountGroupFilter(a, selectedAccountGroupFilter)) selectedAccountGroupFilter = ACCOUNT_GROUP_ALL;
+  if (chatPlatformFilter !== "muse" && chatPlatformFilter !== "all") setChatPlatformFilter("all");
+  await setModal({kind:"none"});
+  await callCommand("switch_account", {providerId:"muse",uuid});
+}
+
+// Only a notification click navigates. A stale alert must not change the account's mode.
+async function visitMuseReview(target: NotificationClickTarget) {
+  const { accountUuid: uuid, messageId, approvalId } = target;
+  if (!uuid || target.providerId !== "muse") return;
+  const web = target.kind === "muse-web-review";
+  try {
+    const current = await invoke<ManagerSnapshot>("get_manager_state");
+    acceptSnapshot(current);
+    const account = snapshot?.accounts.find(a => a.providerId === "muse" && a.uuid === uuid);
+    if (!account || account.authState !== "authenticated") return;
+    // The topic may have been archived since the notification was delivered.
+    const chat = snapshot?.cueDirectChats?.find(c => c.providerId === "muse" && c.accountUuid === uuid);
+    const matches = (m: GroupChatMessage) => m.role === "assistant" && m.status === "waiting_approval"
+      && (messageId == null || m.id === messageId)
+      && (approvalId == null || m.pendingApproval?.approvalId === approvalId);
+    const topic = !web && messageId ? chat?.archivedTopics?.find(t => t.messages.some(matches)) : undefined;
+    const pending = web
+      ? ["manual", "manualPayment", "choices", "unmatched"].includes(
+          (await invoke<[string, number]>("muse_review_status", { uuid }))[0])
+      : topic || chat?.messages.some(matches);
+    if (!pending) {
+      window.alert("这条提醒对应的待审批状态已变化，请查看账号当前状态。");
+      return;
+    }
+    if (document.querySelector(".mb-dialog .mb-assignment")) {
+      window.alert("请先完成或返回当前派单核对，再到「" + account.alias + "」核对授权。");
+      return;
+    }
+    if ((modal.kind !== "none" && modal.kind !== "muse-board") || document.querySelector(".team-dialog") || snapshot?.conflicts.length) {
+      window.alert("请先保存并关闭当前窗口，再到「" + account.alias + "」核对授权。");
+      return;
+    }
+    if (topic) {
+      const draftKey = `muse:${uuid}`;
+      const currentInput = snapshot?.activeAccount?.providerId === "muse"
+        && snapshot.activeAccount.uuid === uuid
+        ? document.querySelector<HTMLTextAreaElement>("#cue-direct-input")?.value ?? ""
+        : "";
+      if (
+        (cueDirectDrafts[draftKey] ?? "").trim()
+        || currentInput.trim()
+        || (directAttachedFiles[draftKey]?.length ?? 0) > 0
+      ) {
+        window.alert("当前账号还有未发送的草稿或附件，请先处理后再查看历史审批。");
+        return;
+      }
+    }
+    if (topic) {
+      acceptSnapshot(await invoke<ManagerSnapshot>("switch_direct_chat_topic", {
+        providerId: "muse", uuid, topicId: topic.id,
+      }));
+    }
+    if (!web && messageId) {
+      directSearchOpen = false;
+      directSearchQuery = "";
+      pendingScrollMessageId = messageId;
+    }
+    await visitMuseAccount(uuid, web);
+  } catch {
+    window.alert("暂时无法打开待审批账号，请在会话中心核对。");
+  }
+}
+
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   const openAccountModal = async () => {
     if (modal.kind !== "none") return;
@@ -19448,22 +19599,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       void setModal({kind:"none"});
     },
     add: () => { void openAddModalForProvider("muse"); },
-    visit: async (uuid, web) => {
-      const a = snapshot?.accounts.find(item => item.providerId === "muse" && item.uuid === uuid);
-      if (!a) throw new Error("账号已移除");
-      if (a.authState === "authenticated" && Boolean(a.lightweightChat) === web) {
-        acceptSnapshot(await invoke<ManagerSnapshot>("set_account_lightweight_chat", {
-          providerId: "muse", uuid, enabled: !web
-        }));
-      }
-      desktopTab = "chats";
-      viewMode = "provider";
-      desktopSearchQuery = "";
-      if (!matchesAccountGroupFilter(a, selectedAccountGroupFilter)) selectedAccountGroupFilter = ACCOUNT_GROUP_ALL;
-      if (chatPlatformFilter !== "muse" && chatPlatformFilter !== "all") setChatPlatformFilter("all");
-      await setModal({kind:"none"});
-      await callCommand("switch_account", {providerId:"muse",uuid});
-    },
+    visit: visitMuseAccount,
   });
   refreshReviewRows();
   const openAccountSession = async (targetPid: ProviderId, uuid: string) => {
@@ -21053,6 +21189,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  bindReviewSources(document);
   document.querySelectorAll<HTMLButtonElement>("[data-retry-msg-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (modal.kind !== "none" || !state.activeGroupId) return;
@@ -22212,7 +22349,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       categoryId: resolveMemberCategory(state, m).id,
     }));
     const activeWorkflowMode: GroupWorkflowMode = activeGroup?.workflowMode ?? "parallel";
-    const activeRelayHops = activeGroup?.maxRelayHops ?? 2;
+    const activeRelayHops = Math.min(activeWorkflowMode === "commander" ? 3 : 15, activeGroup?.maxRelayHops ?? 2);
     const composerCategories = activeGroup
       ? groupByMemberCategory(
           state,
@@ -32054,6 +32191,10 @@ async function bootstrap(): Promise<void> {
 
   const navigateNotificationTarget = async (target: NotificationClickTarget) => {
     if (!target) return;
+    if (target.kind === "muse-web-review" || target.kind === "muse-direct-review") {
+      await visitMuseReview(target);
+      return;
+    }
     if (modal.kind !== "none") {
       await setModal({ kind: "none" });
     }

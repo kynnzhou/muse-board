@@ -947,14 +947,15 @@ impl SessionManager {
         .is_some_and(|s| s.trim().starts_with("本地大文件路径："))
   }
 
-  fn collect_message_chain_media(
+  pub(super) const MAX_CHAIN_MEDIA: usize = 6;
+
+  pub(super) fn collect_message_chain_media(
     group: &GroupChatRecord,
     root_msg_id: &str,
     out: &mut Vec<GroupMediaAttachment>,
     seen: &mut HashSet<String>,
   ) {
-    const MAX_CHAIN_MEDIA: usize = 6;
-    if out.len() >= MAX_CHAIN_MEDIA {
+    if out.len() >= Self::MAX_CHAIN_MEDIA {
       return;
     }
     let mut queue: Vec<&str> = vec![root_msg_id];
@@ -966,7 +967,7 @@ impl SessionManager {
         continue;
       };
       for m in &msg.media {
-        if out.len() >= MAX_CHAIN_MEDIA {
+        if out.len() >= Self::MAX_CHAIN_MEDIA {
           return;
         }
         if !Self::is_attachable_media(m) {
@@ -1234,6 +1235,9 @@ impl SessionManager {
         }
       } else {
         match task_kind {
+          Some(GroupTaskKind::CommanderWorker) if effective_hop > 1 && msg_opt.is_some_and(|m| m.task.as_ref().is_some_and(|t| t.worker_brief.is_some())) => {
+            out = project_review::revision_media(grp, msg_opt.and_then(|m| m.sender.as_ref()), user_msg_id, effective_hop);
+          }
           Some(GroupTaskKind::CommanderWorker) => {
             if effective_hop == 1 {
               Self::collect_message_chain_media(grp, user_msg_id, &mut out, &mut seen);
@@ -1270,6 +1274,13 @@ impl SessionManager {
                 if let Some(rid) = user_reply_to_id {
                   Self::collect_message_chain_media(grp, rid, &mut out, &mut seen);
                 }
+              }
+            }
+          }
+          Some(GroupTaskKind::CommanderSummary) if msg_opt.is_some_and(|m| m.sender.as_ref().is_some_and(|k| k.provider_id.is_muse())) => {
+            for m in project_review::latest(grp, user_msg_id, effective_hop) {
+              if m.status == GroupReplyStatus::Done {
+                Self::collect_message_chain_media(grp, &m.id, &mut out, &mut seen);
               }
             }
           }
