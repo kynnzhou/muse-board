@@ -267,6 +267,18 @@ try {
   await page.locator('[data-msg-id="poster"].is-search-hit').waitFor();
   assert.deepEqual(await page.evaluate(() => window.actions), beforeReview);
   await page.setViewportSize({ width: 1360, height: 860 });
+  const tool = { ...row("tool", 1, "", "reply"), replyToId: "last", stageLabel: "读取笔记" };
+  await page.evaluate((data) => window.setGroupMessages(data), [
+    ...messages, { ...tool, status: "waiting_approval" },
+  ]);
+  await page.locator(".review-sources").waitFor({ state: "detached" });
+  assert.equal(await page.locator("[data-retry-msg-id]").count(), 0);
+  await page.evaluate((data) => window.setGroupMessages(data), [
+    ...messages, { ...tool, content: refusal },
+  ]);
+  await page.locator(".review-sources").waitFor();
+  assert.equal(await page.locator(".group-round-chip.warn .group-round-badge").textContent(), "汇总未完成");
+  assert.equal(await page.locator("[data-retry-msg-id]").count(), 1);
   await page.evaluate((data) => window.setGroupMessages(data), [
     ...messages, { ...row("pending", 1, "", "commander_summary"), status: "waiting_approval", stageLabel: "重新汇总 · R1" },
   ]);

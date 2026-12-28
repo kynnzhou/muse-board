@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { reviewStatus, currentSummary, reviewSources } from "../src/board/group-review.ts";
+import { reviewStatus, currentSummary, reviewSources, reviewRoot } from "../src/board/group-review.ts";
 
 const message = (id, uuid, hopDepth = 1, userMsgId = "goal") => ({
   id, role: "assistant", status: "done", hopDepth,
@@ -34,4 +34,18 @@ test("receipt and acceptance are separate states", () => {
     ["达到上限 · 待核验", "待核验", true], ["AI 验收通过", "AI 验收通过", false],
   ]) assert.deepEqual(reviewStatus({ ...m, stageLabel }), { badge, warn });
   assert.equal(reviewStatus({ ...m, status: "sending", stageLabel: "AI 验收通过" }), null);
+});
+
+test("tool replies preserve the original review state and block concurrent retries", () => {
+  const root = { ...message("s", "lead"), stageLabel: "指挥官拒答 · 未验收" };
+  const child = { ...message("child", "lead"), task: { kind: "reply", userMsgId: "goal" }, replyToId: "s" };
+  const nested = { ...child, id: "nested", replyToId: "child" };
+  const messages = [root, child, nested];
+  assert.equal(reviewStatus(reviewRoot(messages, nested)).badge, "汇总未完成");
+  assert.equal(currentSummary(messages, root), true);
+  assert.equal(currentSummary([...messages, { ...nested, id: "wait", status: "waiting_approval" }], root), false);
+  const foreign = { ...nested, sender: { providerId: "muse", uuid: "other" } };
+  assert.equal(reviewRoot(messages, foreign), foreign);
+  const cycle = { ...child, replyToId: "nested" };
+  assert.equal(reviewRoot([cycle, nested], nested), nested);
 });

@@ -588,9 +588,8 @@ impl SessionManager {
       let pinned = {
         let locked = self.inner.lock().await;
         locked.store.group_chats.iter().find(|g| g.id == group_id)
-          .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
-          .and_then(|m| m.task.as_deref())
-          .is_some_and(|t| t.worker_brief.is_some() || matches!(t.kind, GroupTaskKind::CommanderSummary | GroupTaskKind::CommanderPlan))
+          .is_some_and(|g| g.messages.iter().find(|m| m.id == msg_id)
+            .and_then(|m| project_review::project_root(g, m)).is_some())
       };
       let (auto_sw_enabled, max_switches) = if pinned { (false, 0) } else { self.muse_video_switch_config().await };
       let mut tried_uuids: HashSet<String> = HashSet::from([base_key.uuid.clone()]);

@@ -1709,7 +1709,8 @@ impl SessionManager {
         && prev_status != GroupReplyStatus::WaitingApproval && status == GroupReplyStatus::WaitingApproval
       {
         Some((format!("Muse · {display_alias} · 待审批"),
-          "轻量单聊需要确认，点击打开该账号。".to_string()))
+          "轻量单聊需要确认，点击打开该账号。".to_string(),
+          msg.pending_approval.as_ref().map(|approval| approval.approval_id.clone())))
       } else if prev_status != GroupReplyStatus::Done
         && status == GroupReplyStatus::Done
         && msg.role == "assistant"
@@ -1718,7 +1719,7 @@ impl SessionManager {
         let preview = Self::format_notification_preview(
           &msg.content, !msg.media.is_empty(), self.ui_english.load(Ordering::Relaxed),
         );
-        Some((format!("{provider_label} · {display_alias}"), preview))
+        Some((format!("{provider_label} · {display_alias}"), preview, None))
       } else {
         None
       };
@@ -1814,17 +1815,16 @@ impl SessionManager {
       (Self::snapshot_from_locked(&locked), notify_info)
     };
     self.emit_snapshot(app, &snap);
-    if let Some((title, body)) = notify_info {
+    if let Some((title, body, approval_id)) = notify_info {
       self
-        .notify_ai_reply(
-          app,
-          if status == GroupReplyStatus::WaitingApproval { "muse-direct-review" } else { "direct" },
-          title,
-          body,
-          Some(provider_id.as_str().to_string()),
-          Some(account_uuid.to_string()),
-          None,
-        )
+        .notify_ai_reply_to(app, title, body, NotificationClickTarget {
+          kind: if status == GroupReplyStatus::WaitingApproval { "muse-direct-review" } else { "direct" }.into(),
+          provider_id: Some(provider_id.as_str().to_string()),
+          account_uuid: Some(account_uuid.to_string()),
+          group_id: None,
+          message_id: (status == GroupReplyStatus::WaitingApproval).then(|| msg_id.to_string()),
+          approval_id,
+        })
         .await;
     }
   }

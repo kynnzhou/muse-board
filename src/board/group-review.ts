@@ -12,6 +12,21 @@ export function reviewStatus(m: Message) {
   return null;
 }
 
+// Only inherit a review from the same account, request and parent chain.
+export function reviewRoot(messages: Message[], message: Message): Message {
+  if (message.sender?.providerId !== "muse" || message.task?.kind !== "reply") return message;
+  const seen = new Set<string>();
+  let current = message;
+  while (current.task?.kind === "reply" && current.replyToId && !seen.has(current.id)) {
+    seen.add(current.id);
+    const parent = messages.find((m) => m.id === current.replyToId);
+    if (!parent || parent.role !== "assistant" || parent.task?.userMsgId !== message.task.userMsgId ||
+        parent.sender?.providerId !== message.sender.providerId || parent.sender.uuid !== message.sender.uuid) return message;
+    current = parent;
+  }
+  return current.task?.kind === "commander_summary" || current.task?.kind === "commander_worker" ? current : message;
+}
+
 // Older attempts remain readable but cannot initiate another review.
 export function currentSummary(messages: Message[], m: Message) {
   if (m.task?.kind !== "commander_summary") return false;
@@ -22,8 +37,12 @@ export function currentSummary(messages: Message[], m: Message) {
       found = true;
       continue;
     }
-    if (other.task?.userMsgId !== m.task.userMsgId ||
-        (other.task.kind !== "commander_summary" && other.task.kind !== "commander_worker")) continue;
+    if (other.task?.userMsgId !== m.task.userMsgId) continue;
+    if (other.task.kind === "reply" && other.status !== "done" && other.status !== "error") {
+      const root = reviewRoot(messages, other);
+      if (root !== other && (root.hopDepth ?? 0) === round) return false;
+    }
+    if (other.task.kind !== "commander_summary" && other.task.kind !== "commander_worker") continue;
     if ((other.hopDepth ?? 0) > round) return false;
     if ((other.hopDepth ?? 0) !== round) continue;
     if (found && other.task.kind === "commander_summary") return false;

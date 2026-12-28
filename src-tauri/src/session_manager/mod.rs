@@ -1110,6 +1110,8 @@ impl ReviewNotice {
 #[serde(rename_all = "camelCase")]
 pub struct NotificationClickTarget {
   pub kind: String,
+  pub message_id: Option<String>,
+  pub approval_id: Option<String>,
   pub provider_id: Option<String>,
   pub account_uuid: Option<String>,
   pub group_id: Option<String>,
@@ -2320,12 +2322,25 @@ impl SessionManager {
     account_uuid: Option<String>,
     group_id: Option<String>,
   ) {
+    self.notify_ai_reply_to(app, title, body, NotificationClickTarget {
+      kind: kind.into(), provider_id, account_uuid, group_id, message_id: None, approval_id: None,
+    }).await;
+  }
+
+  async fn notify_ai_reply_to(&self, app: &AppHandle, title: String, body: String, target: NotificationClickTarget) {
+    let kind = target.kind.as_str();
+    let NotificationClickTarget { provider_id, account_uuid, group_id, message_id, .. } = &target;
     let (show_popup, play_sound, only_when_background, is_same_chat) = {
       let locked = self.inner.lock().await;
       let settings = &locked.store.settings;
       let same_chat = match kind {
         "muse-web-review" | "muse-direct-review" => {
           !locked.modal_active && locked.active_group_id.is_none()
+            && message_id.as_ref().is_none_or(|id| locked.store.cue_direct_chats.iter().any(|chat| {
+              chat.provider_id.as_ref().is_some_and(|p| p.is_muse())
+                && Some(&chat.account_uuid) == account_uuid.as_ref()
+                && chat.messages.iter().any(|m| &m.id == id)
+            }))
             && locked.active_slot.as_ref().is_some_and(|slot| {
               slot.committed && slot.account_key.provider_id.is_muse()
                 && Some(slot.account_key.uuid.as_str()) == account_uuid.as_deref()
@@ -2417,15 +2432,7 @@ impl SessionManager {
             map.remove(&oldest_key);
           }
         }
-        map.insert(
-          notif_id,
-          NotificationClickTarget {
-            kind: kind.to_string(),
-            provider_id,
-            account_uuid,
-            group_id,
-          },
-        );
+        map.insert(notif_id, target);
       }
       let app_h = app.clone();
       let title_owned = title;
