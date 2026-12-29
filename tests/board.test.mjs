@@ -36,6 +36,20 @@ function harness() {
   q.update(data);
   return { data, q, calls, update };
 }
+test("idle reservation polls do not invalidate every board row", () => {
+  const { q } = harness();
+  let count = 0;
+  q.changed = () => count++;
+  q.updateReservations({ running:0, accounts:[] });
+  assert.equal(count, 0);
+  q.updateReservations({ running:1, accounts:["0"] });
+  q.updateReservations({ running:1, accounts:["0"] });
+  assert.equal(count, 1);
+  q.updateReservations({ running:1, accounts:["1"] });
+  assert.equal(count, 2);
+  assert.throws(() => q.updateReservations({ running:-1, accounts:[] }));
+});
+
 const tasks = {
   0: "one",
   1: "two",

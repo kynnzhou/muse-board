@@ -108,6 +108,31 @@ function elapsed(time: number) {
   const s = Math.max(0, Math.floor((Date.now() - time) / 1000));
   return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
 }
+function Elapsed({ since }: { since: number }) {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const update = () => { if (!document.hidden) tick(n => n + 1); };
+    const timer = window.setInterval(update, 1000);
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", update);
+    };
+  }, []);
+  return <>{elapsed(since)}</>;
+}
+
+function Cooldown({ until }: { until: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const remaining = until - Date.now();
+    if (remaining <= 0) return;
+    const timer = window.setTimeout(() => setNow(Date.now()), Math.min(remaining, 2_147_483_647));
+    return () => window.clearTimeout(timer);
+  }, [until, now]);
+  return until > Date.now() ? <small>{tr("视频冷却至")} {new Date(until).toLocaleString(getLanguage())}</small> : null;
+}
+
 function quotaText(value: string) {
   if (getLanguage() !== "en") return value;
   // Muse also sends spaced dates such as “12 月 27 日重置”.
@@ -337,6 +362,10 @@ export function Board({
     let stopped = false;
     let timer: number;
     async function sync() {
+      if (document.hidden && !queue.count && !queue.active) {
+        timer = window.setTimeout(sync, 5000);
+        return;
+      }
       try {
         const next = await invoke<typeof queue.reservations>("board_workspace", { action: "task_reservations", args: {} });
         if (!stopped) queue.updateReservations(next);
@@ -437,10 +466,8 @@ export function Board({
       return;
     }
     const redraw = () => tick((v) => v + 1);
-    const timer = setInterval(redraw, 1000);
     window.addEventListener("resize", redraw);
     return () => {
-      clearInterval(timer);
       window.removeEventListener("resize", redraw);
     };
   }, [open]);
@@ -600,7 +627,7 @@ export function Board({
         {r.phase === "running" ? (
           <>
             <Clock3 />
-            {elapsed(m.createdAtMs)}
+            <Elapsed since={m.createdAtMs}/>
           </>
         ) : (
           new Date(m.createdAtMs).toLocaleTimeString(getLanguage(), {
@@ -705,8 +732,7 @@ export function Board({
             </div>
           )}
           {a.quotaDetail?.planSubtext && <small>{quotaText(a.quotaDetail.planSubtext)}</small>}
-          {!!a.videoQuotaCooldownUntilMs && a.videoQuotaCooldownUntilMs > Date.now() &&
-            <small>{tr("视频冷却至")} {new Date(a.videoQuotaCooldownUntilMs).toLocaleString(getLanguage())}</small>}
+          {!!a.videoQuotaCooldownUntilMs && <Cooldown until={a.videoQuotaCooldownUntilMs}/>}
           {r.hold && <strong role="status">{tr(r.hold)}</strong>}
           {!demo && phase === "review" && m && queue.policy.perAccount === 2 && !r.hold && (
             <section className="tc-schedule">

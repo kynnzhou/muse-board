@@ -97,6 +97,9 @@ export class BoardQueue {
   updateReservations(next: typeof this.reservations) {
     if (!Array.isArray(next?.accounts) || !Number.isInteger(next.running) || next.running < 0)
       throw Error("无法核对独立任务占用，请刷新后重试");
+    if (!this.waiting.size && this.reservations.running === next.running &&
+        this.reservations.accounts.length === next.accounts.length &&
+        next.accounts.every((id, i) => this.reservations.accounts[i] === id)) return;
     this.reservations = next;
     this.advance();
   }

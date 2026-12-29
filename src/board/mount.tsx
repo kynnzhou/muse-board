@@ -40,9 +40,12 @@ export function mountBoard(
     const container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
-    window.setInterval(() => {
-      if (active || queue.count || queue.active) void queue.refresh();
-    }, 5000);
+    // Background dispatch still needs fresh state even when the board is hidden.
+    const refresh = () => {
+      if ((active && !document.hidden) || queue.count || queue.active) void queue.refresh();
+    };
+    window.setInterval(refresh, 5000);
+    document.addEventListener("visibilitychange", refresh);
   }
   if (open && !active) void queue.refresh();
   const app = document.getElementById("app");

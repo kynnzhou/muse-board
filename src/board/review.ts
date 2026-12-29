@@ -107,8 +107,20 @@ function paint(node: HTMLElement, id: string) {
   const summary =
     status === "submitted" && clicks > 0 ? `本页已点击 ${clicks} 次` : text;
   if (node.textContent !== summary) node.textContent = summary;
-  node.dataset.tone = tone;
-  node.title = (reviewMessages[status] ?? labels.unavailable[0]) + count;
+  if (node.dataset.tone !== tone) node.dataset.tone = tone;
+  const title = (reviewMessages[status] ?? labels.unavailable[0]) + count;
+  if (node.title !== title) node.title = title;
+}
+// Status requests can settle together. Scan the current DOM once per frame,
+// including replacements mounted while a request was in flight.
+let paintFrame = 0;
+function schedulePaint() {
+  if (paintFrame) return;
+  paintFrame = requestAnimationFrame(() => {
+    paintFrame = 0;
+    if (document.hidden || document.getElementById("app")?.inert) return;
+    document.querySelectorAll<HTMLElement>(selector).forEach(el => paint(el, el.dataset.museWatch!));
+  });
 }
 // Only read status for opted-in rows. Never switch accounts or refresh the shell.
 export function refreshReviewRows() {
@@ -135,9 +147,7 @@ export function refreshReviewRows() {
       })
       .finally(() => {
         pending.delete(uuid);
-        document.querySelectorAll<HTMLElement>(selector).forEach((el) => {
-          if (el.dataset.museWatch === uuid) paint(el, uuid);
-        });
+        schedulePaint();
       });
   });
 }
