@@ -162,6 +162,9 @@ export async function testAssignments({
   });
   await checkRetry();
   await click("确认派发");
+  // The draft already exists while asynchronous material verification is pending.
+  // Observe the send attempt before checking that failure restored the draft.
+  await page.waitForFunction(() => window.__sendAttempts === 1);
   await page.waitForFunction(
     (draft) =>
       document.querySelector(".mb-composer textarea")?.value === draft,
