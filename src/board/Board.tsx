@@ -9,14 +9,9 @@ import {
 } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Tabs from "@radix-ui/react-tabs";
-import { Team } from "./Team";
 import { GettingStarted } from "./GettingStarted";
-import { AgentAccess } from "./AgentAccess";
-import { Studio } from "./Studio";
+import { deferredPage } from "./deferredPage";
 import { Archive, ListChecks, KeyRound, Clapperboard } from "lucide-react";
-import { Assets } from "./Assets";
-import { TaskCenter } from "./TaskCenter";
-import { Employees } from "./Employees";
 import { invoke } from "@tauri-apps/api/core";
 import { readDrafts } from "./queue";
 import { quotaLabel, type Policy } from "./taskScheduler";
@@ -74,6 +69,13 @@ import logo from "./art/mark.png";
 import "./board.css";
 import { text } from "./productionLanguage";
 import { LakeShell, preference, remember, type LakeHost } from "./LakeShell";
+
+const Team = deferredPage(() => import("./Team").then(module => module.Team));
+const AgentAccess = deferredPage<NonNullable<Parameters<typeof import("./AgentAccess").AgentAccess>[0]>>(() => import("./AgentAccess").then(module => module.AgentAccess));
+const Studio = deferredPage(() => import("./Studio").then(module => module.Studio));
+const Assets = deferredPage<NonNullable<Parameters<typeof import("./Assets").Assets>[0]>>(() => import("./Assets").then(module => module.Assets));
+const TaskCenter = deferredPage<NonNullable<Parameters<typeof import("./TaskCenter").TaskCenter>[0]>>(() => import("./TaskCenter").then(module => module.TaskCenter));
+const Employees = deferredPage(() => import("./Employees").then(module => module.Employees));
 
 const phases = {
   idle: ["空闲", Circle],
