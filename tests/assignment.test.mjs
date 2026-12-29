@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { append, empty } from "../src/board/library.ts";
 import {
   planAssignment,
+  selectedChoices,
+  assignmentCurrent,
   assignmentText,
   originalTask,
 } from "../src/board/assignment.ts";
@@ -73,4 +75,35 @@ test("ambiguous roles stay unselected, explicit default wins", () => {
   assert.deepEqual(selected(lib, "交给编辑"), ["编辑"]);
   lib.items[0].dispatch = { mode: "always", keywords: "" };
   assert.deepEqual(selected(lib, "交给编辑"), ["导演"]);
+});
+
+test("retry keeps only the checked documents, including an explicit empty selection", () => {
+  let lib = add(add(empty(), "role", "编辑"), "skill", "编辑");
+  lib.items[0].dispatch = { mode: "manual", keywords: "" };
+  const draft = "交给编辑";
+  const choices = planAssignment(lib, draft);
+  assert.deepEqual(choices.map(c => c.selected), [true, false]);
+  const retry = selectedChoices(choices.map(c => ({ ...c, selected: !c.selected })));
+  lib = add(lib, "skill", "编辑", "新版规则");
+  lib = add(lib, "skill", "交给编辑");
+  const restored = planAssignment(lib, draft, retry);
+  assert.deepEqual(restored.filter(c => c.selected).map(c => [c.kind, c.name, c.body]), [
+    ["skill", "编辑", "新版规则"],
+  ]);
+  assert.equal(assignmentText(draft, planAssignment(lib, draft, selectedChoices([]))), draft);
+  assert.deepEqual(selected(lib, draft), ["编辑", "交给编辑"]);
+});
+
+test("confirmation checks selected kind, name, version and body independently of library revision", () => {
+  const lib = add(add(empty(), "role", "编辑"), "skill", "编辑");
+  const choices = planAssignment(lib, "编辑").map(c => ({ ...c, selected: c.kind === "skill" }));
+  const unrelated = add(lib, "role", "编辑", "更新岗位");
+  assert.equal(assignmentCurrent(unrelated, choices), true);
+  assert.equal(assignmentCurrent(add(lib, "skill", "编辑", "新版"), choices), false);
+  const reverted = add(add(lib, "skill", "编辑", "新版"), "skill", "编辑", "编辑");
+  assert.equal(assignmentCurrent(reverted, choices), false);
+  const removed = add(empty(), "role", "编辑");
+  assert.equal(assignmentCurrent(removed, choices), false);
+  assert.equal(assignmentCurrent(add(removed, "skill", "编辑", "同版本新内容"), choices), false);
+  assert.equal(assignmentCurrent(empty(), []), true);
 });

@@ -88,9 +88,12 @@ use webview_scripts::*;
 
 mod accounts_proxy;
 mod auth_providers;
+mod board_snapshot;
+pub(crate) use board_snapshot::BoardSnapshot;
 mod bridges_im;
 mod cloud_sync;
 mod direct_chat;
+mod employee_profile;
 #[cfg(has_local_extensions)]
 pub(crate) use direct_chat::ResolvedBrainTarget;
 mod group_chat;
@@ -1088,6 +1091,7 @@ pub(crate) async fn auto_resolve_protocol_approvals(
 #[derive(Default)]
 struct ReviewRecovery {
   startup_done: bool,
+  selected_reload_used: bool,
   reload_after: u64,
   attempts: u8,
   requested_document: Option<u64>,
@@ -1098,8 +1102,11 @@ struct ReviewRecovery {
 #[cfg(desktop)]
 impl ReviewRecovery {
   fn request(&mut self, status: &str, background: bool, now: u64) -> Option<bool> {
+    // One guarded foreground reload per selection, even across navigation.
+    if background { self.selected_reload_used = false; }
     let startup = match status {
-      "stalled" if !self.startup_done => true,
+      "stalled" if !self.startup_done && !self.selected_reload_used => true,
+      "viewStalled" if !background && !self.selected_reload_used => true,
       "disconnected" | "panelStalled" | "idleStalled" if background => false,
       "waiting" | "submitted" | "manual" | "choices" | "unmatched" | "idleCheck" => {
         self.startup_done = true;
@@ -1112,11 +1119,12 @@ impl ReviewRecovery {
 
   // Even a true callback only means reload() was called. It can be cancelled,
   // or the callback itself can disappear during a successful navigation.
-  fn attempted(&mut self, now: u64, document: u64, refused: bool) {
+  fn attempted(&mut self, now: u64, document: u64, refused: bool, foreground: bool) {
     if refused {
       self.reload_after = now + 12_000;
       return;
     }
+    self.selected_reload_used = foreground;
     self.requested_document = Some(document);
     self.connected_since = None;
     self.attempts = self.attempts.saturating_add(1).min(3);
@@ -2385,6 +2393,21 @@ impl SessionManager {
     }
   }
 
+  // Studio and isolated topics do not pass through the direct-chat reply watcher.
+  // Read the committed result so cancellations and in-flight retries stay silent.
+  pub(crate) async fn notify_workspace_result(&self, app: &AppHandle, id: &str) {
+    let Ok(task) = crate::workspace::get(&self.app_data_dir().await, id) else { return };
+    let body = match crate::workspace::field(&task, "status") {
+      "done" => self.notification_text("任务已完成", "Task completed"),
+      "failed" => self.notification_text("任务失败，请查看任务记录", "Task failed. Check Task history."),
+      "waiting_approval" => self.notification_text("任务等待审批", "Task needs approval"),
+      "needs_review" => self.notification_text("请核对任务结果", "Check the task result"),
+      _ => return,
+    };
+    let title = format!("Muse Board · {}", &id[id.len().saturating_sub(8)..]);
+    self.notify_ai_reply(app, "workspace", title, body.into(), None, None, None).await;
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub(crate) async fn notify_ai_reply(
     &self,
@@ -2408,6 +2431,7 @@ impl SessionManager {
       let locked = self.inner.lock().await;
       let settings = &locked.store.settings;
       let same_chat = match kind {
+        "workspace" => locked.modal_active,
         "muse-web-review" | "muse-direct-review" => {
           !locked.modal_active && locked.active_group_id.is_none()
             && message_id.as_ref().is_none_or(|id| locked.store.cue_direct_chats.iter().any(|chat| {
@@ -2763,6 +2787,11 @@ impl SessionManager {
     .map_err(|e| format!("应用全局快捷键中断: {e}"))?
   }
 
+  fn next_snapshot_version() -> u64 {
+    static VERSION: AtomicU64 = AtomicU64::new(1);
+    VERSION.fetch_add(1, Ordering::SeqCst)
+  }
+
   pub(crate) fn snapshot_from_locked(locked: &InnerState) -> ManagerSnapshot {
     let (active_account, switching_account) = match &locked.active_slot {
       Some(slot) if slot.committed => (Some(slot.account_key.clone()), None),
@@ -2803,11 +2832,8 @@ impl SessionManager {
       })
       .collect::<Vec<_>>();
 
-    static SNAPSHOT_STATE_VERSION: std::sync::atomic::AtomicU64 =
-      std::sync::atomic::AtomicU64::new(1);
-
     ManagerSnapshot {
-      state_version: SNAPSHOT_STATE_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+      state_version: Self::next_snapshot_version(),
       platform: current_platform_name(),
       providers,
       accounts: locked.store.accounts.clone(),
@@ -3413,13 +3439,14 @@ impl SessionManager {
           let next_reload = Arc::clone(&next_reload);
           tauri::async_runtime::spawn(async move {
             let missed = probe.missed;
-            let allow_startup = !probe.recovery.startup_done;
+            let allow_selected = !probe.recovery.selected_reload_used;
+            let allow_startup = !probe.recovery.startup_done && (background || allow_selected);
             let now = now_ms();
             let cooling = now < probe.recovery.reload_after;
             let phase = probe.recovery.phase(now);
             let js = format!(r#"(() => {{
               const s = window.__museBoardReview;
-              if (!s?.pulse?.({background}, {missed}, {allow_startup}, {cooling}, '{phase}', {allow_idle_panel})) return JSON.stringify(false);
+              if (!s?.pulse?.({background}, {missed}, {allow_startup}, {cooling}, '{phase}', {allow_idle_panel}, {allow_selected})) return JSON.stringify(false);
               return JSON.stringify([s.status, s.revision, s.documentStart, s.connected === true]);
             }})()"#);
             let response = Self::eval_json_callback(&wv, &js).await;
@@ -3464,7 +3491,7 @@ impl SessionManager {
             let js = format!("JSON.stringify(window.__museBoardReview?.recover?.({revision}, {}, {startup}, {foreground}) === true)", now + 2000);
             drop(locked);
             let refused = Self::eval_json_callback(&wv, &js).await == Some(serde_json::Value::Bool(false));
-            probe.recovery.attempted(now, document, refused);
+            probe.recovery.attempted(now, document, refused, foreground);
           });
         }
         if let Some(account) = cold {
@@ -3503,8 +3530,8 @@ impl SessionManager {
     let status = match result[0].as_str() {
       Some(s @ ("starting" | "off" | "paused" | "waiting" | "expanding" | "unmatched" |
         "opening" | "waking" | "disconnected" | "notReady" | "browsing" |
-        "loadingPanel" | "stalled" | "refreshing" | "refreshFailed" |
-        "idleCheck" | "idleStalled" | "panelStalled" | "cooldown" | "verifyingReload" | "checkingConnection" |
+        "loadingPanel" | "stalled" | "viewStalled" | "refreshing" | "refreshFailed" |
+        "idleWatching" | "idleCheck" | "idleStalled" | "panelStalled" | "cooldown" | "verifyingReload" | "checkingConnection" |
         "holdForeground" | "holdRecent" | "holdDialog" | "holdTask" | "holdUpload" |
         "holdDraft" | "holdRequest" | "holdProgress" |
         "choices" | "manual" | "manualPayment" | "submitted" | "missing" | "error")) => s,
@@ -3565,6 +3592,7 @@ impl SessionManager {
     if self.storage_error().await.is_some() {
       return;
     }
+    employee_profile::register(app);
     #[cfg(desktop)]
     {
       let initial_shortcut = {

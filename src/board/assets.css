@@ -1,0 +1,105 @@
+.mb-main.mb-assets {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.mb-assets .mb-heading,
+.mb-asset-filters,
+.mb-asset-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.mb-asset-filters {
+  margin: 0 var(--pad) 12px;
+}
+.mb-assets .mb-asset-filters :is(input, select) {
+  border: 1px solid var(--mb-stroke);
+  border-radius: 7px;
+  background: var(--mb-bg);
+  color: var(--mb-fg);
+  font-size: 13px;
+  max-width: 180px;
+  padding: 0 9px;
+  height: 34px;
+}
+.mb-assets .mb-asset-filters input[type="search"] {
+  flex: 1 0 190px;
+  max-width: 100%;
+}
+.mb-assets .mb-asset-filters :focus-visible {
+  outline: 2px solid var(--mb-blue);
+}
+.mb-asset-actions {
+  gap: 3px;
+}
+.mb-asset-actions .mb-icon svg {
+  width: 16px;
+  height: 16px;
+}
+.mb-assets .mb-asset-preview {
+  grid-column: 1 / -1;
+  background: var(--mb-pane);
+  border-radius: 8px;
+  padding: 10px;
+  text-align: center;
+}
+.mb-asset-preview :is(img, audio, video) {
+  max-width: 100%;
+  max-height: 48vh;
+}
+.mb-assets > p,
+.mb-assets > ul {
+  margin: 0 var(--pad) 14px;
+  padding: 0;
+  list-style: none;
+}
+.mb-assets > ul {
+  overflow: auto;
+}
+.mb-assets li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+  padding: 15px 0;
+  border-top: 1px solid var(--mb-stroke);
+}
+@container (max-width: 640px) {
+  .mb-assets li {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+}
+.mb-asset-info em {
+  font-size: 12px;
+  color: var(--mb-red);
+}
+.mb-asset-info strong,
+.mb-asset-info span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mb-asset-info span,
+.mb-assets > p,
+.mb-assets-empty {
+  color: var(--mb-muted);
+  font-size: 13px;
+}
+.mb-asset-info span {
+  margin-top: 3px;
+  font-size: 12px;
+}
+.mb-assets > [role="alert"] {
+  color: var(--mb-red);
+}
+.mb-assets-empty {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  margin: auto var(--pad);
+  text-align: center;
+}

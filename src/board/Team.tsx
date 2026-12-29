@@ -1,3 +1,4 @@
+import { boardError, boardLocale, tr, type BoardNotice } from "./boardMessages";
 import { useEffect, useRef, useState, useMemo } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { invoke } from "@tauri-apps/api/core";
@@ -61,8 +62,9 @@ type Props = {
   selected: string;
   select: (s: string) => void;
   query: string;
+  search?: (value: string) => void;
   clear: () => void;
-  notify: (s: string) => void;
+  notify: (s: BoardNotice) => void;
   add: () => void;
 };
 type Modal =
@@ -89,7 +91,14 @@ const titles = {
   apply: "将规则加入资料",
 };
 const date = (n: number) =>
-  new Date(n).toLocaleString("zh-CN", { hour12: false });
+  new Date(n).toLocaleString(boardLocale(), { hour12: false });
+function versionReason(reason: string) {
+  if (/^恢复自 v\d+$/.test(reason)) return tr("恢复自 v{0}", reason.slice(5));
+  if (reason.startsWith("源自复盘 ")) return tr("源自复盘 {0}", reason.slice(5));
+  // Preserve free-form notes even when they happen to match another UI label.
+  return ["新建", "编辑", "从 Muse 读取", "从上次 Muse 回复保存", "Markdown 导入", "团队分配"].includes(reason)
+    ? tr(reason) : reason;
+}
 const alias = (row: Job) => row.account.alias || "Muse";
 function DocumentText({ body }: { body: string }) {
   const header = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.exec(body)?.[0];
@@ -99,7 +108,7 @@ function DocumentText({ body }: { body: string }) {
     <div className="team-reader">
       {header && (
         <details>
-          <summary>文件信息与许可</summary>
+          <summary>{tr("文件信息与许可")}</summary>
           <pre>{header}</pre>
         </details>
       )}
@@ -121,12 +130,13 @@ export function Team(props: Props) {
   return (
     <main className="mb-main mb-team">
       <div className="mb-heading">
-        <h1>团队中心</h1>
+        <h1>{tr("团队中心")}</h1>
+        {props.search && <label className="lake-local"><input type="search" placeholder={tr("搜索当前资料")} aria-label={tr("搜索当前资料")} value={props.query} onChange={e => props.search?.(e.target.value)}/></label>}
         {row && (
           <label className="team-selector">
             <span className={"mb-art art-" + (rows.indexOf(row) % 6)} />
             <select
-              aria-label="选择团队成员"
+              aria-label={tr("选择团队成员")}
               value={row.account.uuid}
               onChange={(e) => {
                 clear();
@@ -147,8 +157,8 @@ export function Team(props: Props) {
       ) : (
         <div className="team-empty">
           <UsersRound />
-          <b>还没有团队成员</b>
-          <Button onClick={add}>添加 Muse 账号</Button>
+          <b>{tr("还没有团队成员")}</b>
+          <Button onClick={add}>{tr("添加 Muse 账号")}</Button>
         </div>
       )}
     </main>
@@ -202,7 +212,7 @@ function Member({
       active = false;
     };
   }, [uuid]);
-  if (!lib) return <p role="status">{error || "正在读取本机资料…"}</p>;
+  if (!lib) return <p role="status">{boardError(error) || tr("正在读取本机资料…")}</p>;
   const data = lib;
   const docs = data.items.filter(
     (d) =>
@@ -221,7 +231,7 @@ function Member({
     if (m === "dispatch")
       configure(doc.dispatch ?? { mode: "auto", keywords: "" });
     setName(m === "edit" ? doc.name : "");
-    setBody(m === "edit" ? latest(doc).body : blank[kind]);
+    setBody(m === "edit" ? latest(doc).body : tr(blank[kind]));
     setReason("");
     setRule("");
     setTarget(m === "copy" ? (others[0]?.account.uuid ?? "") : "0");
@@ -263,7 +273,7 @@ function Member({
       setLoading(false);
     }
   }
-  async function commit(next: Library, message = "已保存本机版本") {
+  async function commit(next: Library, message: BoardNotice = "已保存本机版本") {
     const saved = await storeAndCheck(next);
     clear();
     show(undefined);
@@ -312,7 +322,7 @@ function Member({
               }}
             >
               <TabIcon />
-              {sections[k]}
+              {tr(sections[k])}
               <span>{data.items.filter((d) => d.kind === k).length}</span>
             </button>
           );
@@ -320,8 +330,8 @@ function Member({
       </div>
       <div className="team-tools">
         <small>
-          本机档案 · {alias(row)}
-          {row.account.authState !== "authenticated" ? "（未登录）" : ""}
+          {tr("本机档案 ·")} {alias(row)}
+          {row.account.authState !== "authenticated" ? tr("（未登录）") : ""}
         </small>
         <input
           hidden
@@ -329,7 +339,7 @@ function Member({
           multiple
           accept=".md"
           ref={file}
-          aria-label="选择 Markdown 文件"
+          aria-label={tr("选择 Markdown 文件")}
           onChange={(e) => {
             const files = Array.from(e.target.files ?? []);
             e.target.value = "";
@@ -338,21 +348,21 @@ function Member({
         />
         <Button onClick={() => file.current?.click()}>
           <Upload />
-          导入
+          {tr("导入")}
         </Button>
         {isRemote(kind) && (
           <Button onClick={() => open("index")}>
-            <ArrowLeftRight />从 Muse 读取
+            <ArrowLeftRight />{tr("从 Muse 读取")}
           </Button>
         )}
         <Button variant="primary" onClick={() => open("new")}>
           <Plus />
-          新建{sections[kind].slice(2)}
+          {tr("新建" + sections[kind].slice(2))}
         </Button>
       </div>
       {recovered && !findEntry(data, kind, recovered.name) && !modal && (
         <div className="team-recover">
-          <span>上次读取的「{recovered.name}」尚未导入</span>
+          <span>{tr("上次读取的「{0}」尚未导入", recovered.name)}</span>
           <Button
             variant="primary"
             disabled={loading}
@@ -361,20 +371,20 @@ function Member({
             }
           >
             <Download />
-            保存到本机
+            {tr("保存到本机")}
           </Button>
         </div>
       )}
       {!doc ? (
         <div className="team-empty">
           <Icon />
-          <b>{query ? "未找到匹配的资料" : "还没有" + sections[kind]}</b>
-          <p>{query ? "换个关键词，或清空搜索。" : guide[kind]}</p>
+          <b>{query ? tr("未找到匹配的资料") : tr("还没有" + sections[kind])}</b>
+          <p>{query ? tr("换个关键词，或清空搜索。") : tr(guide[kind])}</p>
           {query ? (
-            <Button onClick={clear}>清空筛选</Button>
+            <Button onClick={clear}>{tr("清空筛选")}</Button>
           ) : (
             <Button onClick={() => open("new")}>
-              新建第一份{sections[kind]}
+              {tr("新建第一份" + sections[kind])}
               <ArrowRight />
             </Button>
           )}
@@ -392,13 +402,13 @@ function Member({
                 <span>
                   <b>{d.name}</b>
                   <small>
-                    v{d.versions.length} · {latest(d).reason}
+                    v{d.versions.length} · {versionReason(latest(d).reason)}
                   </small>
                 </span>
               </button>
             ))}
           </div>
-          <article className="team-doc">
+          <article className="team-doc" key={doc.name}>
             <div className="team-line">
               <div>
                 <h2>{doc.name}</h2>
@@ -408,7 +418,7 @@ function Member({
               </div>
               <Button
                 variant="outline"
-                aria-label="导出 Markdown"
+                aria-label={tr("导出 Markdown")}
                 onClick={() =>
                   void run(async () => {
                     const res = await invoke<{ savedPath: string | null }>(
@@ -416,23 +426,23 @@ function Member({
                       { filename: doc.name + ".md", content: current.body },
                     );
                     if (!res?.savedPath) throw Error("无法保存文件");
-                    notify("已保存至 " + res.savedPath);
+                    notify({ message: "已保存至 {0}", value: res.savedPath });
                   })
                 }
               >
                 <Download />
-                导出 .md
+                {tr("导出 .md")}
               </Button>
               <Button
                 variant="icon"
-                aria-label="删除本机资料"
+                aria-label={tr("删除本机资料")}
                 onClick={() => open("delete")}
               >
                 <Trash2 />
               </Button>
               <Button onClick={() => open("edit")}>
                 <Pencil />
-                编辑
+                {tr("编辑")}
               </Button>
             </div>
             <DocumentText
@@ -443,28 +453,28 @@ function Member({
               {(kind === "role" || kind === "skill") && (
                 <Button onClick={() => open("dispatch")}>
                   <Settings2 />
-                  派发设置
+                  {tr("派发设置")}
                 </Button>
               )}
               <Button onClick={() => open("history")}>
                 <History />
-                版本记录
+                {tr("版本记录")}
               </Button>
               {kind === "skill" && (
                 <Button disabled={!others.length} onClick={() => open("copy")}>
                   <UsersRound />
-                  分配
+                  {tr("分配")}
                 </Button>
               )}
               {isRemote(kind) && (
                 <Button onClick={() => open("sync")}>
                   <ArrowLeftRight />
-                  核对与写回
+                  {tr("核对与写回")}
                 </Button>
               )}
               {kind === "review" && (
                 <Button onClick={() => open("apply")}>
-                  提炼规则
+                  {tr("提炼规则")}
                   <ArrowRight />
                 </Button>
               )}
@@ -472,7 +482,7 @@ function Member({
           </article>
         </div>
       )}
-      {error && !modal && <p role="alert">{error}</p>}
+      {error && !modal && <p role="alert">{boardError(error)}</p>}
       <Dialog.Root
         open={!!modal}
         onOpenChange={(v) => {
@@ -488,24 +498,24 @@ function Member({
           onPointerDownOutside={(ev) => ev.preventDefault()}
         >
           <div className="mb-heading">
-            <Dialog.Title>{modal && titles[modal]}</Dialog.Title>
+            <Dialog.Title>{modal && tr(titles[modal])}</Dialog.Title>
             <Dialog.Close asChild>
               <Button
                 disabled={loading}
                 variant="icon"
-                aria-label="关闭资料窗口"
+                aria-label={tr("关闭资料窗口")}
               >
                 <X />
               </Button>
             </Dialog.Close>
           </div>
           <Dialog.Description>
-            {alias(row)} · {uuid.slice(-6)} / {sections[kind]}
+            {alias(row)} · {uuid.slice(-6)} / {tr(sections[kind])}
           </Dialog.Description>
           {modal === "dispatch" && doc && (
             <>
               <label>
-                「{doc.name}」随任务发送的方式
+                {tr("「{0}」随任务发送的方式", doc.name)}
                 <select
                   value={dispatch.mode}
                   onChange={(e) =>
@@ -515,34 +525,34 @@ function Member({
                     })
                   }
                 >
-                  <option value="auto">自动匹配</option>
-                  <option value="always">每次带上</option>
-                  <option value="manual">手动选择</option>
+                  <option value="auto">{tr("自动匹配")}</option>
+                  <option value="always">{tr("每次带上")}</option>
+                  <option value="manual">{tr("手动选择")}</option>
                 </select>
               </label>
               {kind === "skill" && dispatch.mode === "auto" && (
                 <label>
-                  触发词（可选，用逗号分隔）
+                  {tr("触发词（可选，用逗号分隔）")}
                   <input
                     value={dispatch.keywords}
                     maxLength={240}
-                    placeholder="例如 分镜，短视频，拍片"
+                    placeholder={tr("例如 分镜，短视频，拍片")}
                     onChange={(e) =>
                       configure({ ...dispatch, keywords: e.target.value })
                     }
                   />
                   <small>
-                    留空时按名称、标题和简介匹配。填写后仅匹配触发词或完整技能名。
+                    {tr("留空时按名称、标题和简介匹配。填写后仅匹配触发词或完整技能名。")}
                   </small>
                 </label>
               )}
               {kind === "role" && (
                 <p>
-                  每个任务只选一个岗位。设为「每次带上」会替换原默认岗位。自动匹配时，单岗位自动选中，多岗位按任务里的岗位名匹配。
+                  {tr("每个任务只选一个岗位。设为「每次带上」会替换原默认岗位。自动匹配时，单岗位自动选中，多岗位按任务里的岗位名匹配。")}
                 </p>
               )}
               <p>
-                仅对这个账号的工作台派发有效。核对时可调整，确认后所选正文将进入该账号的轻量单聊。
+                {tr("仅对这个账号的工作台派发有效。核对时可调整，确认后所选正文将进入该账号的轻量单聊。")}
               </p>
               <div className="team-actions">
                 <Button
@@ -572,7 +582,7 @@ function Member({
                     })
                   }
                 >
-                  保存设置
+                  {tr("保存设置")}
                 </Button>
               </div>
             </>
@@ -580,35 +590,35 @@ function Member({
           {(modal === "edit" || modal === "new") && (
             <>
               <label>
-                名称
+                {tr("名称")}
                 <input
                   disabled={modal === "edit"}
                   maxLength={80}
-                  placeholder="例如 视频导演 或 video-director"
+                  placeholder={tr("例如 视频导演 或 video-director")}
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                 />
               </label>
               <label>
-                正文
+                {tr("正文")}
                 <textarea
                   rows={10}
                   value={body}
                   onChange={(e) => setBody(e.target.value)}
-                  placeholder={guide[kind]}
+                  placeholder={tr(guide[kind])}
                 />
               </label>
               <label>
-                修改说明
+                {tr("修改说明")}
                 <input
                   maxLength={120}
                   value={reason}
                   onChange={(e) => setReason(e.target.value)}
-                  placeholder="可选，便于回顾修改原因"
+                  placeholder={tr("可选，便于回顾修改原因")}
                 />
               </label>
               <div className="team-actions">
-                <small>仅保存到本机</small>
+                <small>{tr("仅保存到本机")}</small>
                 <Button
                   variant="primary"
                   disabled={loading || !name.trim() || !body.trim()}
@@ -622,23 +632,23 @@ function Member({
                     );
                   }}
                 >
-                  保存版本
+                  {tr("保存版本")}
                 </Button>
               </div>
             </>
           )}
           {modal === "import" && (
             <>
-              <p>同名资料保留历史版本。请核对来源，不会发送给 Muse。</p>
+              <p>{tr("同名资料保留历史版本。请核对来源，不会发送给 Muse。")}</p>
               {files.map((f) => (
                 <details key={f.name}>
                   <summary>
                     {f.name} ·{" "}
                     {incoming.includes(f)
                       ? findEntry(data, kind, f.name)
-                        ? "新版本"
-                        : "新增"
-                      : "无变化"}
+                        ? tr("新版本")
+                        : tr("新增")
+                      : tr("无变化")}
                   </summary>
                   <pre>{f.body}</pre>
                 </details>
@@ -654,19 +664,19 @@ function Member({
                           append(l, kind, f.name, f.body, "Markdown 导入"),
                         data,
                       ),
-                      "已导入 " + incoming.length + " 份资料",
+                      { message: "已导入 {0} 份资料", value: incoming.length },
                     ),
                   )
                 }
               >
-                导入本机 ({incoming.length})
+                {tr("导入本机 ({0})", incoming.length)}
               </Button>
             </>
           )}
           {modal === "history" && doc && (
             <>
               <label>
-                选择版本
+                {tr("选择版本")}
                 <select
                   value={version}
                   onChange={(e) => setVersion(Number(e.target.value))}
@@ -674,7 +684,7 @@ function Member({
                   {doc.versions
                     .map((v, i) => (
                       <option key={i} value={i}>
-                        v{i + 1} · {date(v.at)} · {v.reason}
+                        v{i + 1} · {date(v.at)} · {versionReason(v.reason)}
                       </option>
                     ))
                     .reverse()}
@@ -682,10 +692,10 @@ function Member({
               </label>
               <div className="team-compare">
                 <div>
-                  选中版本<pre>{doc.versions[version].body}</pre>
+                  {tr("选中版本")}<pre>{doc.versions[version].body}</pre>
                 </div>
                 <div>
-                  当前版本<pre>{current.body}</pre>
+                  {tr("当前版本")}<pre>{current.body}</pre>
                 </div>
               </div>
               <Button
@@ -701,14 +711,14 @@ function Member({
                 }
               >
                 <RotateCcw />
-                恢复为新版本
+                {tr("恢复为新版本")}
               </Button>
             </>
           )}
           {modal === "copy" && doc && (
             <>
               <label>
-                目标账号
+                {tr("目标账号")}
                 <select
                   value={target}
                   onChange={(e) => setTarget(e.target.value)}
@@ -721,8 +731,7 @@ function Member({
                 </select>
               </label>
               <p>
-                复制「{doc.name}
-                」到目标账号的本机资料库。同名资料会新增版本，需在目标账号另行确认写回。
+                {tr("复制「{0}」到目标账号的本机资料库。同名资料会新增版本，需在目标账号另行确认写回。", doc.name)}
               </p>
               <Button
                 disabled={
@@ -746,15 +755,14 @@ function Member({
                   })
                 }
               >
-                确认分配
+                {tr("确认分配")}
               </Button>
             </>
           )}
           {modal === "delete" && doc && (
             <>
               <p>
-                将删除「{doc.name}」和本机的 {doc.versions.length}{" "}
-                个版本，无法恢复。Muse 文件不受影响。
+                {tr("将删除「{0}」和本机的 {1} 个版本，无法恢复。Muse 文件不受影响。", doc.name, doc.versions.length)}
               </p>
               <Button
                 disabled={loading}
@@ -770,7 +778,7 @@ function Member({
                   )
                 }
               >
-                确认删除
+                {tr("确认删除")}
               </Button>
             </>
           )}
@@ -779,28 +787,28 @@ function Member({
             (dest ? (
               <>
                 <label>
-                  加入到
+                  {tr("加入到")}
                   <select
                     value={target}
                     onChange={(e) => setTarget(e.target.value)}
                   >
                     {candidates.map((d, i) => (
                       <option value={i} key={i}>
-                        {sections[d.kind]} · {d.name}
+                        {tr(sections[d.kind])} · {d.name}
                       </option>
                     ))}
                   </select>
                 </label>
                 <details>
-                  <summary>查看复盘原文</summary>
+                  <summary>{tr("查看复盘原文")}</summary>
                   <pre>{current.body}</pre>
                 </details>
                 <label>
-                  确认要追加的规则
+                  {tr("确认要追加的规则")}
                   <textarea
                     value={rule}
                     onChange={(e) => setRule(e.target.value)}
-                    placeholder="写出适用场景、改进动作和验收方法"
+                    placeholder={tr("写出适用场景、改进动作和验收方法")}
                   />
                 </label>
                 <Button
@@ -809,7 +817,7 @@ function Member({
                     put(
                       dest.name,
                       latest(dest).body +
-                        "\n\n## 复盘规则 · " +
+                        "\n\n## " + tr("复盘规则") + " · " +
                         doc.name +
                         "\n" +
                         rule.trim(),
@@ -818,11 +826,11 @@ function Member({
                     )
                   }
                 >
-                  追加为本机新版本
+                  {tr("追加为本机新版本")}
                 </Button>
               </>
             ) : (
-              <p>请先创建或导入技能、专题记忆，再追加规则。</p>
+              <p>{tr("请先创建或导入技能、专题记忆，再追加规则。")}</p>
             ))}
           {(modal === "sync" || modal === "index") && isRemote(kind) && (
             <TeamSync
@@ -837,13 +845,13 @@ function Member({
                 void run(() =>
                   commit(
                     append(data, kind, n, b, "从 Muse 读取"),
-                    "已保存并核对「" + n + "」",
+                    { message: "已保存并核对「{0}」", value: n },
                   ),
                 )
               }
             />
           )}
-          {error && <p role="alert">{error}</p>}
+          {error && <p role="alert">{boardError(error)}</p>}
         </Dialog.Content>
       </Dialog.Root>
     </>

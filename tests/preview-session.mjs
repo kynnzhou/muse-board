@@ -42,6 +42,7 @@ function preview() {
     }
     if (
       cmd === "get_manager_state" ||
+      cmd === "get_board_state" ||
       cmd === "switch_account" ||
       cmd === "set_muse_auto_approval" ||
       cmd === "set_account_lightweight_chat"

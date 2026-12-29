@@ -155,7 +155,7 @@ try {
         ];
         return answer;
       }
-      if (cmd === "get_manager_state" && answer) return answer;
+      if ((cmd === "get_manager_state" || cmd === "get_board_state") && answer) return answer;
       return raw(cmd, args);
     };
   });

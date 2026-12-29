@@ -1,6 +1,6 @@
 [package]
 name = "multi-agent-account-manager"
-version = "0.12.5"
+version = "0.12.6"
 edition = "2021"
 rust-version = "1.90"
 
@@ -18,7 +18,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 serde_yaml = "0.9"
-tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros", "time", "net", "io-util"] }
+tokio = { version = "1", features = ["fs", "sync", "rt", "rt-multi-thread", "macros", "time", "net", "io-util"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
@@ -52,7 +52,7 @@ tauri-plugin-single-instance = "2"
 open = "5"
 xcap = "0.8"
 enigo = "0.6"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 rustls-native-certs = "0.8"
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 arboard = { version = "3.6.1", default-features = false, features = ["image-data"] }

@@ -1,5 +1,8 @@
+import { loadMediaUrl, rememberSize } from "./mediaResources";
+import { chatWindow } from "./chatWindow";
 /// <reference types="vite/client" />
 // Modified for Muse Board, 2026-12-26.
+import { planUsage, quotaPercent } from "./board/quota";
 import boardLogo from "./board/art/mark.png";
 import { version as appVersion } from "../package.json";
 import { mountBoard, updateBoard, boardHasPendingWork } from "./board/mount";
@@ -56,6 +59,12 @@ if (typeof window !== "undefined") {
 }
 import "./styles.css";
 import "./board/shell.css";
+import { updateChatMotion, updateOverlayMotion } from "./board/lakeMotion";
+import { applyLakeOptions, lakeOptionsHtml, preference, remember } from "./board/LakeShell";
+let lakeLayout = preference("layout") === "lake";
+applyLakeOptions();
+let lakeOverlay = false;
+const editedSettings = new WeakSet<object>();
 import { reviewStatus, currentSummary, reviewSources, reviewRoot, reviewDelivery } from "./board/group-review";
 import { refreshReviewRows } from "./board/review";
 import {
@@ -592,7 +601,7 @@ const museNetDraftState: {
 };
 
 type ModalMode =
-  | { kind: "muse-board"; entry?: { account?: string } }
+  | { kind: "muse-board"; entry?: { account?: string; history?: boolean; studio?: string } }
   | { kind: "none" }
   | ({ kind: "add"; providerId: ProviderId } & AccountDraft)
   | ({ kind: "rename"; account: AccountRecord } & AccountDraft)
@@ -1026,7 +1035,7 @@ function isSafeExternalHttpUrl(raw: string): boolean {
   return /^https?:\/\//i.test(raw.trim());
 }
 
-function base64ToUint8Array(dataBase64: string): Uint8Array {
+function base64ToUint8Array(dataBase64: string): Uint8Array<ArrayBuffer> {
   const binStr = atob(dataBase64);
   const bytes = new Uint8Array(binStr.length);
   for (let i = 0; i < binStr.length; i += 1) {
@@ -1340,22 +1349,8 @@ function setPdfPreviewCached(
   }
 }
 
-async function getOrCreateMediaBlobUrl(cacheFile: string): Promise<string> {
-  const cached = mediaObjectUrlCache.get(cacheFile);
-  if (cached) {
-    setMediaObjectUrlCached(cacheFile, cached);
-    return cached;
-  }
-  const payload = await fetchCachedMediaPayload(cacheFile);
-  const binStr = atob(payload.dataBase64);
-  const bytes = new Uint8Array(binStr.length);
-  for (let i = 0; i < binStr.length; i += 1) {
-    bytes[i] = binStr.charCodeAt(i);
-  }
-  const blob = new Blob([bytes], { type: payload.mimeType || "application/octet-stream" });
-  const blobUrl = URL.createObjectURL(blob);
-  setMediaObjectUrlCached(cacheFile, blobUrl);
-  return blobUrl;
+function getOrCreateMediaBlobUrl(cacheFile: string): Promise<string> {
+  return loadMediaUrl(cacheFile, mediaObjectUrlCache, fetchCachedMediaPayload, setMediaObjectUrlCached, base64ToUint8Array);
 }
 
 function pumpMediaHydrateQueue(): void {
@@ -1409,7 +1404,12 @@ function enqueueMediaHydrate(el: HTMLElement, cacheFile: string): void {
 }
 
 function hydrateCachedMediaElements(): void {
-  const useObserver = isMobileRuntimeHint() && typeof IntersectionObserver !== "undefined";
+  // Re-rendering replaces the chat DOM while older reads may still be in flight.
+  mediaHydrateObserver?.disconnect();
+  for (let i = mediaHydrateQueue.length - 1; i >= 0; i--) {
+    if (!mediaHydrateQueue[i].el.isConnected) mediaHydrateQueue.splice(i, 1);
+  }
+  const useObserver = typeof IntersectionObserver !== "undefined";
   if (useObserver && !mediaHydrateObserver) {
     mediaHydrateObserver = new IntersectionObserver(
       (entries) => {
@@ -1733,6 +1733,11 @@ function utf8ToBase64(text: string): string {
 
 function autoResizeComposerTextarea(el: HTMLTextAreaElement | null): void {
   if (!el) return;
+  // Let supported WebViews size during layout instead of forcing it on each render.
+  if (CSS.supports("field-sizing", "content")) {
+    el.style.height = "";
+    return;
+  }
   el.style.height = "auto";
   const next = Math.min(Math.max(el.scrollHeight, 36), 132);
   el.style.height = `${next}px`;
@@ -1786,6 +1791,69 @@ function renderComposerAttachTray(files: DirectDraftAttachment[], removeAttr: st
   return `<div class="composer-attach-tray">${cards}</div>`;
 }
 
+const archiving = new Set<string>();
+let failedArchive = "";
+
+function archiveButton(owner: string, messageId: string, cacheFile?: string | null, cls = "mini-btn"): string {
+  if (!cacheFile || !/^[\w-][\w.-]*$/.test(cacheFile) || cacheFile.includes("..") || isMobilePlatform(snapshot?.platform)) return "";
+  const key = JSON.stringify([owner, messageId, cacheFile]);
+  const pending = archiving.has(key);
+  const label = pending ? tHtml("保存中…") : failedArchive === key ? tHtml("重试归档") : tHtml("归档");
+  const create = lakeLayout && cls === "mini-link-btn" && modal.kind === "none"
+    ? `<button class="${cls}" type="button" data-asset-archive="${escapeHtml(key)}" data-create-from-image ${pending ? "disabled" : ""}>${getLanguage() === "en" ? "Archive & create" : "归档并创作"}</button>` : "";
+  return `<button class="${cls}" type="button" data-asset-archive="${escapeHtml(key)}" ${pending ? "disabled" : ""}>${label}</button>${create}`;
+}
+
+async function archiveAttachment(button: HTMLButtonElement): Promise<void> {
+  const key = button.dataset.assetArchive;
+  if (!snapshot || !key || archiving.has(key)) return;
+  // Resolve the original message again so an account switch cannot relabel a cached attachment.
+  const [owner, messageId, cacheFile] = JSON.parse(key) as [string, string, string];
+  const message = getRecentMessagesForOwner(snapshot, owner).find((m) => m.id === messageId)
+    ?? (earlierMessages?.owner === owner ? earlierMessages.messages.find((m) => m.id === messageId) : undefined);
+  const media = message?.media?.find((m) => m.localPath === cacheFile);
+  if (!message || !media) {
+    showInlineNotice(t("附件已变更，请重新打开会话。"));
+    return;
+  }
+  const [sourceKind, provider, uuid] = owner.split(":");
+  const sourceId = owner.slice(sourceKind.length + 1);
+  const group = sourceKind === "group" ? snapshot.groupChats.find((g) => g.id === sourceId) : undefined;
+  const rootId = message.role === "user" ? message.id : message.task?.userMsgId;
+  const taskId = rootId ? group?.taskCards?.find((card) => card.rootUserMsgId === rootId)?.id : undefined;
+  archiving.add(key);
+  button.disabled = true;
+  button.textContent = t("保存中…");
+  let notice: string;
+  try {
+    const saved = await invoke<{id: string; mimeType: string; sizeBytes: number}>("board_workspace", {
+      action: "asset_archive",
+      args: {
+        sourceKind, sourceId, sourceMessageId: message.id, taskId, cacheFile,
+        providerId: sourceKind === "direct" ? provider : message.sender?.providerId ?? null,
+        accountUuid: sourceKind === "direct" ? uuid : message.sender?.uuid ?? null,
+        originalName: media.name?.trim() || t("附件"),
+        mimeType: media.mimeType || "application/octet-stream",
+      },
+    });
+    if (failedArchive === key) failedArchive = "";
+    notice = t("已保存到本机附件归档。");
+    if (button.hasAttribute("data-create-from-image") && modal.kind === "none" && button.isConnected) {
+      if (["image/jpeg","image/png","image/webp"].includes(saved.mimeType) && saved.sizeBytes <= 20*1024*1024) {
+        await setModal({kind:"muse-board",entry:{studio:saved.id}});
+        return;
+      }
+      notice = getLanguage() === "en" ? "Archived. This image cannot be used as a reference." : "已归档，图片格式或大小不支持作为参考。";
+    }
+  } catch {
+    failedArchive = key;
+    notice = t("归档失败，请检查本机缓存和磁盘空间后重试。无需重发消息。");
+  } finally {
+    archiving.delete(key);
+  }
+  showInlineNotice(notice);
+}
+
 function renderMessageMediaHtml(
   mediaItems: Array<{
     kind: string;
@@ -1796,6 +1864,8 @@ function renderMessageMediaHtml(
     textPreview?: string | null;
     sizeBytes?: number | null;
   }>,
+  owner: string,
+  messageId: string,
   ctx?: { providerId?: string | null; accountUuid?: string | null; groupId?: string | null }
 ): string {
   if (!mediaItems || mediaItems.length === 0) return "";
@@ -1854,7 +1924,7 @@ function renderMessageMediaHtml(
             >${imgTag}</button>
             ${
               m.localPath
-                ? `<div class="group-media-doc-ops"><button class="mini-link-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${imgSaveLabel}</button>${imgFwd}</div>`
+                ? `<div class="group-media-doc-ops"><button class="mini-link-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${imgSaveLabel}</button>${archiveButton(owner, messageId, m.localPath, "mini-link-btn")}${imgFwd}</div>`
                 : canSaveRawUrl(m.url) || imgFwd
                   ? `<div class="group-media-doc-ops">${canSaveRawUrl(m.url) ? `<button class="mini-link-btn" ${saveMediaUrlAttrs(safeUrl, safeName, safeMime)} type="button">${imgSaveLabel}</button>` : ""}${imgFwd}</div>`
                   : ""
@@ -1883,6 +1953,7 @@ function renderMessageMediaHtml(
                     ? `<button class="mini-btn" ${saveMediaUrlAttrs(safeUrl, safeName, safeMime)} type="button">${videoSaveLabel}</button>`
                     : ""
               }
+              ${archiveButton(owner, messageId, m.localPath)}
               ${forwardBtnHtml("mini-btn")}
               ${!m.localPath && isSafeExternalHttpUrl(m.url) ? `<a class="mini-btn" href="${safeUrl}" target="_blank" rel="noopener noreferrer">${tHtml("打开链接")}</a>` : ""}
             </div>
@@ -1898,6 +1969,7 @@ function renderMessageMediaHtml(
           <div class="group-media-audio-wrap">
             <audio class="group-media-audio" ${srcAttr} controls preload="metadata"></audio>
             ${m.localPath ? `<button class="mini-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${tHtml("保存")}</button>` : ""}
+            ${archiveButton(owner, messageId, m.localPath)}
             ${forwardBtnHtml("mini-btn")}
           </div>
         `;
@@ -1930,6 +2002,7 @@ function renderMessageMediaHtml(
                 ? `<button class="mini-btn" type="button" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}">${tHtml("保存")}</button>`
                 : ""
             }
+            ${archiveButton(owner, messageId, m.localPath)}
             ${forwardBtnHtml("mini-btn")}
             ${
               !m.localPath && isSafeExternalHttpUrl(m.url)
@@ -1945,6 +2018,7 @@ function renderMessageMediaHtml(
 }
 
 type GroupSharedFileItem = {
+  messageId: string;
   cacheFile: string;
   absPath: string;
   name: string;
@@ -1978,6 +2052,7 @@ function collectGroupSharedFiles(
       if (seen.has(dedupKey)) continue;
       seen.add(dedupKey);
       out.push({
+        messageId: msg.id,
         cacheFile,
         absPath,
         name: m.name?.trim() || cacheFile || t("附件"),
@@ -3385,10 +3460,16 @@ function getEffectiveRailWidth(): number {
   return 0; // Platform filters now live inside the session column.
 }
 
+function desktopContentWidth(): number {
+  if (!document.documentElement.hasAttribute("data-lake")) return window.innerWidth;
+  const style = getComputedStyle(document.documentElement);
+  return window.innerWidth - parseFloat(style.getPropertyValue("--lake-side")) - parseFloat(style.getPropertyValue("--lake-edge"));
+}
+
 function getEffectiveListWidth(): number {
   const raw = desktopSidebarLayout.listVisible ? desktopSidebarLayout.listWidth : 0;
   if (raw <= 0) return 0;
-  const vw = window.innerWidth;
+  const vw = desktopContentWidth();
   if (Number.isFinite(vw) && vw > 320) {
     const rw = getEffectiveRailWidth();
     const maxList = Math.max(0, Math.floor(vw - rw - 260));
@@ -3527,7 +3608,7 @@ function topbarLeftPadding(zoomPercent?: number): number {
   return Math.max(92, Math.ceil(28 + (54 + 10) / zoom));
 }
 
-function applyDesktopSidebarDom(animate = false): void {
+function applyDesktopSidebarDom(animate = false, listWidth = getEffectiveListWidth()): void {
   const shell = document.querySelector<HTMLElement>(".desktop-shell.wx-desktop");
   if (!shell) return;
   if (desktopLayoutAnimTimer !== null) {
@@ -3547,7 +3628,7 @@ function applyDesktopSidebarDom(animate = false): void {
   }
 
   const rw = getEffectiveRailWidth();
-  const lw = getEffectiveListWidth();
+  const lw = listWidth;
   const topbarPl = topbarLeftPadding(
     modal.kind === "settings" ? modal.uiZoomPercent : snapshot?.settings.uiZoomPercent,
   );
@@ -3853,10 +3934,10 @@ function computeDesktopSplitLayout(): {
   const leftVisible = isDesktopSplitLeftVisible();
   const leftW = leftVisible ? getDesktopLeftPaneWidth() : 0;
   const minStageW = leftVisible ? 280 : 0;
-  const availWithList = window.innerWidth - leftW - minStageW - rightRailSpace - 230;
+  const availWithList = desktopContentWidth() - leftW - minStageW - rightRailSpace - 230;
   const effectiveListVisible = desktopSplitSocialListVisible && availWithList >= 260;
   const rightExtra = rightRailSpace + (effectiveListVisible ? 230 : 0);
-  const avail = window.innerWidth - leftW - minStageW - rightExtra;
+  const avail = desktopContentWidth() - leftW - minStageW - rightExtra;
   const maxAllowed = Math.max(220, Math.min(960, avail));
   const minPaneW = Math.min(260, maxAllowed);
   const splitWidth = Math.max(minPaneW, Math.min(desktopSplitSocialWidth, maxAllowed));
@@ -4032,7 +4113,7 @@ function waitNextFramePainted(): Promise<void> {
 }
 
 function computeDesktopOverlayShouldHide(): boolean {
-  return (
+  return (lakeOverlay ||
     modal.kind !== "none" ||
     hasActiveExtensionModal() ||
     Boolean(findDesktopExtensionTab(desktopTab)?.hidesNativeWebview) ||
@@ -4196,7 +4277,7 @@ function canShowDesktopDrawer(): boolean {
         })()
       : 76
     : 0;
-  return desktopDrawerOpen && window.innerWidth - getDesktopLeftPaneWidth() - splitExtra >= 605;
+  return desktopDrawerOpen && desktopContentWidth() - getDesktopLeftPaneWidth() - splitExtra >= 605;
 }
 
 async function setDesktopDrawerOpen(open: boolean): Promise<void> {
@@ -4498,7 +4579,6 @@ interface SidebarQuotaSummary {
   wideText: string;
   narrowText: string;
   resetText: string;
-  title: string;
 }
 
 function formatCompactSidebarReset(raw: string | null): string {
@@ -4542,7 +4622,6 @@ function buildSidebarQuotaSummary(
       wideText: limitedLabel,
       narrowText: t("已限额"),
       resetText,
-      title: [acc.quotaText ? tBackend(acc.quotaText) : limitedLabel, d?.planSubtext ? tBackend(d.planSubtext) : ""].filter(Boolean).join(" · "),
     };
   }
 
@@ -4571,7 +4650,6 @@ function buildSidebarQuotaSummary(
         wideText,
         narrowText,
         resetText,
-        title: [acc.quotaText ? tBackend(acc.quotaText) : wideText, d.planSubtext ? tBackend(d.planSubtext) : ""].filter(Boolean).join(" · "),
       };
     }
 
@@ -4587,17 +4665,11 @@ function buildSidebarQuotaSummary(
         wideText: shortExtra,
         narrowText: extraPct !== null ? t("额外 {0}%", extraPct) : t("用额外"),
         resetText: formatCompactSidebarReset(d.extraSubtext ?? d.planSubtext ?? null),
-        title:
-          [
-            d.extraLabel ? tBackend(d.extraLabel) : "",
-            d.extraValue ? tBackend(d.extraValue) : "",
-            d.extraSubtext ? tBackend(d.extraSubtext) : "",
-          ].filter(Boolean).join(" · ") || shortExtra,
       };
     }
 
-    if (typeof d.planUsedPercent === "number") {
-      const usedPct = Math.max(0, Math.min(100, d.planUsedPercent));
+    const usedPct = planUsage(acc);
+    if (usedPct !== null) {
       const hasUsableExtra =
         Boolean(d.extraLabel || d.extraValue || d.extraUsedPercent !== null) &&
         !quotaState.extraDepleted;
@@ -4609,30 +4681,21 @@ function buildSidebarQuotaSummary(
         wideText,
         narrowText: `${usedPct}%`,
         resetText,
-        title: [acc.quotaText ? tBackend(acc.quotaText) : wideText, d.planSubtext ? tBackend(d.planSubtext) : ""].filter(Boolean).join(" · "),
       };
     }
 
     const parsedMain = tBackend(splitQuotaValue(d.planValue).main || acc.quotaText || "");
-    const pct =
-      typeof acc.quotaPercent === "number"
-        ? Math.max(0, Math.min(100, acc.quotaPercent))
-        : null;
+    const pct = acc.providerId === "muse" ? null : quotaPercent(acc.quotaPercent);
     return {
       tone,
       barPct: pct,
       wideText: parsedMain,
       narrowText: parsedMain,
       resetText,
-      title: [acc.quotaText ? tBackend(acc.quotaText) : parsedMain, d.planSubtext ? tBackend(d.planSubtext) : ""].filter(Boolean).join(" · "),
     };
   }
 
-  const remPct =
-    typeof acc.quotaPercent === "number"
-      ? Math.max(0, Math.min(100, acc.quotaPercent))
-      : null;
-  const usedBar = remPct !== null ? Math.max(0, Math.min(100, 100 - remPct)) : null;
+  const usedBar = planUsage(acc);
   const text =
     (acc.quotaText ? tBackend(acc.quotaText.trim()) : "") || (usedBar !== null ? t("已用 {0}%", usedBar) : "");
   if (!text) return null;
@@ -4642,7 +4705,6 @@ function buildSidebarQuotaSummary(
     wideText: text,
     narrowText: usedBar !== null ? `${usedBar}%` : text,
     resetText: "",
-    title: text,
   };
 }
 
@@ -4650,13 +4712,14 @@ function renderSidebarQuotaStrip(acc: AccountRecord, summary: SidebarQuotaSummar
   if (!summary) return "";
   const barHtml =
     summary.barPct !== null
-      ? `<span class="wx-quota-bar ${summary.tone}"><i style="width:${summary.barPct}%"></i></span>`
+      ? `<svg class="wx-quota-bar ${summary.tone}" aria-hidden="true" width="38" height="4"><rect width="${summary.barPct}%" height="100%" rx="2" /></svg>`
       : "";
   const resetHtml = summary.resetText
     ? `<span class="wx-quota-reset">${escapeHtml(summary.resetText)}</span>`
     : "";
+  const hoverAttrs = acc.providerId === "muse" ? "" : ` data-quota-hover-provider="${escapeHtml(acc.providerId)}" data-quota-hover-uuid="${escapeHtml(acc.uuid)}"`;
   return `
-    <div class="wx-quota-strip ${summary.tone}" data-quota-hover-provider="${escapeHtml(acc.providerId)}" data-quota-hover-uuid="${escapeHtml(acc.uuid)}">
+    <div class="wx-quota-strip ${summary.tone}"${hoverAttrs}>
       ${barHtml}
       <span class="wx-quota-text wx-quota-text-wide">${escapeHtml(summary.wideText)}</span>
       <span class="wx-quota-text wx-quota-text-narrow">${escapeHtml(summary.narrowText)}</span>
@@ -5333,7 +5396,7 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
               : `<span class="computer-control-dot" aria-hidden="true"></span>`;
           return `<button id="topbar-computer-control-btn" class="glass-icon-pill computer-control-pill ${activeClass}" title="${escapeHtml(tip)}" type="button">${ICON_COMPUTER_CONTROL}${badgeHtml}</button>`;
         })()}
-        <button type="button" data-mb-update class="glass-icon-pill mb-release-action" title="${updateLabel() || "检查更新"}" aria-label="检查更新">${ICON_REFRESH}${updateLabel() ? '<i class="mb-release-dot"></i>' : ""}</button>
+        <button type="button" data-mb-update class="glass-icon-pill mb-release-action" title="${escapeHtml(updateLabel() || t("检查更新"))}" aria-label="${tHtml("检查更新")}">${ICON_REFRESH}${updateLabel() ? '<i class="mb-release-dot"></i>' : ""}</button>
         <button id="glass-cmd-palette-btn" class="glass-cmd-pill" title="${tHtml("打开快速命令与搜索")}" type="button">
           <span>${tHtml("命令")}</span>
           <span class="glass-cmd-kbd">${kbdText}</span>
@@ -5941,7 +6004,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       const q = sidebarQuota;
       const used = q?.tone === "limited" ? "已限额" : q?.tone === "extra" ? q.narrowText :
         q?.barPct != null ? `已用 ${Math.round(q.barPct)}%` : q?.narrowText.split(" · ")[0];
-      const hint = [acc.alias, acc.groupName, lightweight ? "协议对话" : "网页会话", presence.label, pageErrInfo.text, ipRisk?.tooltip].filter(Boolean).join(" · ");
+      const hint = [pageErrInfo.text, ipRisk?.tooltip].filter(Boolean).join(" · ");
       entries.push({ id, pinned, active, orderRank: 1, timeMs, activityMs,
         html: `<div class="wx-chat-row mb-session ${active ? 'active' : ''} ${isSelected ? 'is-selected' : ''} ${pinned ? 'pinned' : ''} ${switching ? 'switching' : ''}" data-provider-id="muse" data-switch-uuid="${uuid}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? '1' : '0'}" ${canDragChatRow(pinned) ? 'draggable="true"' : ''}>
           <button class="wx-row-select-check ${isSelected ? 'checked' : ''}" data-chat-select-key="${escapeHtml(selKey)}" type="button" aria-label="选择账号" aria-pressed="${isSelected}"></button>
@@ -5951,7 +6014,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
               <span class="mb-name-line"><b>${alias}</b>${pinned ? pinIcon : ''}</span>
               <span class="mb-signal" data-tone="${issue ? 'error' : ''}" ${watch ? `data-muse-watch="${uuid}"` : ''}>${status}</span>
             </span>
-            ${used ? `<span class="mb-usage ${q?.tone}" data-quota-hover-provider="muse" data-quota-hover-uuid="${uuid}" title="${escapeHtml(q?.title ?? '')}">${escapeHtml(used)}</span>` : ''}
+            ${used ? `<span class="mb-usage ${q?.tone}">${escapeHtml(used)}</span>` : ''}
           </button>
           <span class="mb-tools">
             <button type="button" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? '取消置顶' : '置顶会话'}">${pinIcon}</button>
@@ -6895,8 +6958,11 @@ function renderDesktopDetailDrawer(
         (acc.authState === "authenticated" || Boolean(acc.lightweightChat));
 
   const accountEmail = resolveAccountEmail(acc);
+  const muse = acc.providerId === "muse";
+  const statusReset = !muse && presence.resetText ? " (" + presence.resetText + ")" : "";
+  const usage = planUsage(acc);
   return `
-    <aside class="wx-detail-drawer">
+    <aside class="wx-detail-drawer${muse ? " mb-account-drawer" : ""}">
       ${closeHeader}
       <div class="wx-drawer-body">
         <div class="wx-drawer-card">
@@ -6905,14 +6971,16 @@ function renderDesktopDetailDrawer(
             <span class="wx-brand-tag">${escapeHtml(prov ? localizeProviderShortName(prov) : acc.providerId)}</span>
           </div>
           ${accountEmail ? `<div class="wx-drawer-kv"><span>${tHtml("账号邮箱")}</span><strong title="${escapeHtml(accountEmail)}">${escapeHtml(accountEmail)}</strong></div>` : ""}
-          <div class="wx-drawer-kv"><span>${tHtml("运行模式")}</span><strong>${acc.providerId === "cue" || acc.providerId === "dot" || acc.providerId === "gemini" ? t("⚡ 纯原生协议") : lightweight ? t("⚡ 轻量原生协议") : t("网页隔离模式")}</strong></div>
-          <div class="wx-drawer-kv"><span>${tHtml("账号状态")}</span><strong class="${presence.state === "offline" || presence.state === "limited" ? "text-warn" : ""}" title="${escapeHtml(`${presence.label}${presence.resetText ? ` (${presence.resetText})` : ""}`)}">${escapeHtml(presence.label)}${presence.resetText ? ` (${escapeHtml(presence.resetText)})` : ""}</strong></div>
+          ${muse ? "" : `<div class="wx-drawer-kv"><span>${tHtml("运行模式")}</span><strong>${acc.providerId === "cue" || acc.providerId === "dot" || acc.providerId === "gemini" ? t("⚡ 纯原生协议") : lightweight ? t("⚡ 轻量原生协议") : t("网页隔离模式")}</strong></div>`}
+          <div class="wx-drawer-kv"><span>${tHtml("账号状态")}</span><strong class="${presence.state === "offline" || presence.state === "limited" ? "text-warn" : ""}" title="${escapeHtml(presence.label + statusReset)}">${escapeHtml(presence.label + statusReset)}</strong></div>
           ${isAccountVideoCooled(acc) && acc.videoQuotaCooldownUntilMs ? `<div class="wx-drawer-kv"><span>${tHtml("视频额度状态")}</span><strong class="text-warn">${escapeHtml(t("冷却至 {0}", formatVideoCooldownUntil(acc.videoQuotaCooldownUntilMs)))}</strong></div>` : ""}
           ${cookieExp ? `<div class="wx-drawer-kv"><span>Cookie</span><strong class="${cookieExp.tone === "critical" || cookieExp.tone === "expired" ? "text-warn" : ""}" title="${escapeHtml(cookieExp.tooltip)}">${escapeHtml(cookieExp.shortText)}</strong></div>` : ""}
         </div>
 
         ${
-          acc.quotaDetail
+          muse && (acc.quotaDetail || usage !== null)
+            ? renderMuseQuotaCard(acc, quotaState.status, usage)
+            : acc.quotaDetail
             ? `<div class="wx-drawer-section-title">${tHtml("额度与套餐")}</div>
                <div class="wx-drawer-card">${renderQuotaDetailPanel(acc.quotaDetail, quotaState.status, quotaState.extraDepleted)}</div>`
             : acc.quotaText
@@ -6927,12 +6995,12 @@ function renderDesktopDetailDrawer(
           <div class="wx-drawer-kv"><span>${tHtml("伪装时区")}</span><strong title="${escapeHtml(acc.timezone || t("跟随系统"))}">${escapeHtml(acc.timezone || t("跟随系统"))}</strong></div>
         </div>
 
-        <div class="wx-drawer-section-title">${tHtml("快捷操作")}</div>
+        <div class="wx-drawer-section-title">${tHtml(muse ? "账号设置" : "快捷操作")}</div>
         <div class="wx-drawer-actions">
-          <button class="wx-drawer-btn" data-desktop-pin-id="${escapeHtml(pinId)}" type="button">${desktopPinnedIds.has(pinId) ? t("取消置顶") : t("置顶该账号")}</button>
+          ${muse ? "" : `<button class="wx-drawer-btn" data-desktop-pin-id="${escapeHtml(pinId)}" type="button">${desktopPinnedIds.has(pinId) ? t("取消置顶") : t("置顶该账号")}</button>`}
           <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("编辑名称 / 代理 / Cookie")}</button>
           ${
-            canToggleLightweight
+            !muse && canToggleLightweight
               ? `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-toggle-lightweight-uuid="${escapeHtml(acc.uuid)}" data-lightweight-enabled="${lightweight ? "1" : "0"}" type="button">${lightweight ? t("切换网页隔离模式") : t("切换轻量原生对话")}</button>`
               : ""
           }
@@ -6942,7 +7010,7 @@ function renderDesktopDetailDrawer(
               ? `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-copy-cookie-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("复制 Cookie")}</button>`
               : ""
           }
-          <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("刷新账号页面")}</button>
+          ${muse && !lightweight ? "" : `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("刷新账号页面")}</button>`}
           <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-relogin-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("清理会话并重登")}</button>
           ${isAccountVideoCooled(acc) ? `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-clear-video-cooldown="${escapeHtml(acc.uuid)}" type="button">${tHtml("解除视频冷却")}</button>` : ""}
           ${
@@ -8338,23 +8406,49 @@ function formatCookieExpiry(acc: AccountRecord): CookieExpiryDisplay | null {
   return null;
 }
 
+// SVG geometry stays proportional when the packaged WebView blocks inline styles.
+function renderQuotaMeter(used: number, status: QuotaStatus, label: string): string {
+  return `<svg class="quota-bar-track ${status}" role="meter" aria-label="${escapeHtml(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${used}" width="100%" height="6">
+    <rect class="quota-bar-fill ${status}" width="${used}%" height="100%" />
+  </svg>`;
+}
+
+function renderMuseQuotaCard(acc: AccountRecord, status: QuotaStatus, used: number | null): string {
+  const d = acc.quotaDetail;
+  const plan = tBackend(d?.planLabel || t("套餐额度"));
+  const reset = formatShortResetText(d?.planSubtext ?? null);
+  const extra = quotaPercent(d?.extraUsedPercent);
+  const extraValue = splitQuotaValue(d?.extraValue ?? "");
+  const extraText = extra === null ? tBackend(extraValue.main) : t("已用 {0}%", extra);
+  // Keep any balance note with the top-up, independent of the main plan.
+  const balance = extraValue.note || (extra !== null && /剩余|remaining|left/i.test(extraValue.main) ? extraValue.main : "");
+  return `<div class="wx-drawer-section-title">${tHtml("额度与套餐")}</div>
+    <div class="wx-drawer-card mb-plan">
+      <div class="mb-plan-line"><strong>${escapeHtml(plan)}</strong>
+        <span class="quota-val ${status}">${used === null ? escapeHtml(tBackend(d?.planValue || acc.quotaText || "")) : tHtml("已用 {0}%", used)}</span>
+      </div>
+      ${used === null ? "" : renderQuotaMeter(used, status, plan)}
+      ${used !== null || reset ? `<div class="mb-plan-line mb-plan-meta">
+        ${used !== null ? `<span>${tHtml("剩余 {0}%", 100 - used)}</span>` : ""}
+        ${reset ? `<span>${escapeHtml(reset)}</span>` : ""}
+      </div>` : ""}
+      ${extraText || balance ? `<div class="mb-plan-extra">
+        <div class="mb-plan-line"><strong title="${escapeHtml(tBackend(d?.extraLabel || ""))}">${tHtml("额外额度")}</strong><span>${escapeHtml(extraText)}</span></div>
+        ${balance ? `<div class="mb-plan-meta">${escapeHtml(tBackend(balance))}</div>` : ""}
+      </div>` : ""}
+    </div>`;
+}
+
 function renderQuotaDetailPanel(
   detail: QuotaDetail,
   status: QuotaStatus,
   extraDepleted: boolean
 ): string {
-  const shortVal =
-    typeof detail.planUsedPercent === "number"
-      ? `${detail.planUsedPercent}%`
-      : tBackend(splitQuotaValue(detail.planValue).main);
-  const clamped =
-    typeof detail.planUsedPercent === "number"
-      ? Math.max(0, Math.min(100, detail.planUsedPercent))
-      : null;
-  const barHtml =
-    clamped !== null
-      ? `<div class="quota-bar-track ${status}"><div class="quota-bar-fill ${status} ${clamped > 0 ? "has-fill" : ""}" style="width:${clamped}%"></div></div>`
-      : `<div class="quota-compact-spacer"></div>`;
+  const clamped = quotaPercent(detail.planUsedPercent);
+  const shortVal = clamped === null ? tBackend(splitQuotaValue(detail.planValue).main) : t("已用 {0}%", clamped);
+  const barHtml = clamped === null
+    ? '<div class="quota-compact-spacer"></div>'
+    : renderQuotaMeter(clamped, status, tBackend(detail.planLabel));
 
   const rawReset = tBackend(detail.planSubtext ?? "");
   const shortReset = formatShortResetText(detail.planSubtext ?? null);
@@ -8421,7 +8515,9 @@ function reconcileChatScrollAfterMediaLoad(imgEl: HTMLElement): void {
 function bindChatMessageScrollTracking(): void {
   document.querySelectorAll<HTMLElement>(".group-messages[data-chat-scroll-key]").forEach((msgEl) => {
     const key = msgEl.dataset.chatScrollKey;
-    if (!key) return;
+    // A focused group composer replaces the messages but keeps their scroll container.
+    if (!key || msgEl.dataset.scrollBound) return;
+    msgEl.dataset.scrollBound = "1";
     const markUserIntent = () => {
       msgEl.dataset.userInteracted = "1";
     };
@@ -8459,12 +8555,14 @@ function bindChatMessageScrollTracking(): void {
   });
 
   document.querySelectorAll<HTMLImageElement>(".group-messages img.group-media-img").forEach((img) => {
+    if (img.dataset.dimBound) return;
+    img.dataset.dimBound = "1";
     const recordDimAndReconcile = () => {
       if (img.naturalWidth > 0 && img.naturalHeight > 0) {
         const size = computeMediaImgDisplaySize(img.naturalWidth, img.naturalHeight);
         const dimKey = img.dataset.dimKey;
         if (dimKey) {
-          mediaImageDimensions.set(dimKey, size);
+          rememberSize(mediaImageDimensions, dimKey, size);
         }
         if (!img.style.width || !img.style.height) {
           img.style.width = `${size.width}px`;
@@ -8491,7 +8589,7 @@ function bindChatMessageScrollTracking(): void {
         };
         const vk = video.dataset.videoKey;
         if (vk) {
-          mediaVideoDimensions.set(vk, dim);
+          rememberSize(mediaVideoDimensions, vk, dim);
         }
         video.style.width = `${dim.width}px`;
         video.style.height = `${dim.height}px`;
@@ -8696,9 +8794,9 @@ function formatProgressSummary(evt: UpdateProgressEvent): string {
 }
 
 function updateLabel(): string {
-  if (updateState.ready) return "待安装";
-  if (updateState.downloading) return "下载中";
-  return updateState.result?.hasUpdate ? "发现新版本" : "";
+  if (updateState.ready) return t("待安装");
+  if (updateState.downloading) return t("下载中");
+  return updateState.result?.hasUpdate ? t("发现新版本") : "";
 }
 
 async function openUpdates() {
@@ -8728,7 +8826,7 @@ async function runCheckForUpdates(silent: boolean): Promise<void> {
     u.lastFailedAt = 0;
   } catch (err) {
     u.lastFailedAt = Date.now();
-    if (!silent || modal.kind === "update") u.error = String(err);
+    if (!silent || modal.kind === "update") u.error = err instanceof Error ? err.message : String(err);
   } finally {
     u.checking = false;
     if (modal.kind === "update" || oldLabel !== updateLabel()) rerenderPreservingScroll();
@@ -8744,13 +8842,25 @@ async function maybeAutoCheckForUpdates() {
 async function runUpdateAction(action: "download" | "install") {
   const u = updateState;
   if (u.checking || u.installing || u.downloading || !u.result?.hasUpdate || u.ready !== (action === "install")) return;
-  if (u.ready && boardHasPendingWork()) {
-    u.error = "还有任务正在运行、等待审批或排队，请处理完再安装。";
-    rerenderPreservingScroll();
-    return;
-  }
   const version = u.result.latestVersion;
   u.error = "";
+  if (action === "install") {
+    u.checking = true;
+    rerenderPreservingScroll();
+    try {
+      if (await withBootTimeout(boardHasPendingWork(), 10000, "task_reservations")) {
+        u.error = "还有任务正在运行、等待审批或排队。请先处理任务或暂停创作队列，再安装更新。";
+      }
+    } catch {
+      u.error = "无法确认任务状态，请检查工作台和创作队列后重试。";
+    } finally {
+      u.checking = false;
+    }
+    if (u.error) {
+      rerenderPreservingScroll();
+      return;
+    }
+  }
   u.downloading = action === "download";
   u.installing = !u.downloading;
   u.speed = u.lastBytes = 0;
@@ -8768,7 +8878,7 @@ async function runUpdateAction(action: "download" | "install") {
     if (action !== "download" || outcome.status !== "ready") throw new Error(outcome.message || "更新未完成");
     u.ready = true;
   } catch (e) {
-    u.error = String(e);
+    u.error = e instanceof Error ? e.message : String(e);
     u.ready = false;
     u.installing = false;
   } finally {
@@ -8781,7 +8891,7 @@ async function runUpdateAction(action: "download" | "install") {
 function isModalCloseBlocked(m: ModalMode): boolean {
   if (m.kind === "none") return false;
   if (m.kind === "update") {
-    return updateState.installing;
+    return updateState.installing || (updateState.ready && updateState.checking);
   }
   if (
     m.kind === "add" ||
@@ -8850,6 +8960,8 @@ if (typeof document !== "undefined") {
 
 async function closeCurrentModal(): Promise<void> {
   if (closingCurrentModal) return;
+  if (modal.kind === "settings" && editedSettings.has(modal) &&
+      !window.confirm(getLanguage() === "en" ? "Discard unsaved settings?" : "放弃未保存的设置？")) return;
   closingCurrentModal = true;
   try {
     const prev = modalReturnStack.pop();
@@ -9228,8 +9340,9 @@ function updateProgressText(): string {
 }
 function renderUpdateModal(): string {
   const u = updateState, res = u.result;
+  const checkingWork = u.ready && u.checking;
   const working = u.downloading || u.installing || u.checking;
-  const title = u.installing ? "正在安装更新" : u.downloading ? "正在下载新版" : u.checking ? "正在检查更新" : u.ready ? "新版已准备好" : u.error ? "更新未完成" : res?.hasUpdate ? "发现新版本" : res ? "已是最新版本" : "软件更新";
+  const title = u.installing ? "正在安装更新" : u.downloading ? "正在下载新版" : checkingWork ? "正在检查任务状态" : u.checking ? "正在检查更新" : u.ready ? "新版已准备好" : u.error ? "更新未完成" : res?.hasUpdate ? "发现新版本" : res ? "已是最新版本" : "软件更新";
   const date = res?.pubDate?.slice(0,10);
   const details = [date, res?.size ? formatBytes(res.size) : null].filter(Boolean).join(" · ");
   const progress = u.progress;
@@ -9238,16 +9351,16 @@ function renderUpdateModal(): string {
   const auto = localStorage.getItem("muse.autoUpdates") !== "off";
   return `<div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-labelledby="mb-update-title">
     <section class="modal-card mb-update">
-      <header><img src="${boardLogo}" alt=""/><div><small>Muse Board · 软件更新</small>
-        <h2 id="mb-update-title" aria-live="polite">${title}</h2></div></header>
+      <header><img src="${boardLogo}" alt=""/><div><small>Muse Board · ${tHtml("软件更新")}</small>
+        <h2 id="mb-update-title" aria-live="polite">${tHtml(title)}</h2></div></header>
       <div class="mb-release-version"><span>v${version}</span>${res?.hasUpdate ? `<b>→</b><strong>v${escapeHtml(res.latestVersion)}</strong>` : ""}<small>${escapeHtml(details)}</small></div>
       ${res?.hasUpdate && res.releaseNotes ? `<div class="mb-release-notes">${escapeHtml(res.releaseNotes)}</div>` : ""}
-      ${working ? `<div class="mb-release-progress"><progress max="100" ${progress?.percent != null ? `value="${progress.percent}"` : ""}></progress><div><span id="update-progress-text">${escapeHtml(progress?.message || (u.checking ? "正在连接 GitHub" : u.installing ? "即将退出当前版本" : "正在确认版本"))}</span><span id="update-progress-pct">${escapeHtml(updateProgressText())}</span></div></div>` : ""}
-      ${u.ready && !u.installing ? `<p class="mb-ready">签名和版本已验证。安装将退出应用，请先保存草稿并确认网页任务已结束。${snapshot?.platform === "windows" ? "免安装版将转为安装版。" : ""}</p>` : ""}
-      ${u.error ? `<p role="alert" class="mb-update-error">${escapeHtml(u.error)}</p>` : ""}
-      <div class="mb-release-prefs"><label><input type="checkbox" id="mb-auto-check" ${auto ? "checked" : ""}/> 自动检查更新</label><button id="update-open-page-btn" type="button">GitHub 发布页 ↗</button></div>
-      <footer><button id="modal-cancel-btn" class="btn" type="button" ${u.installing ? "disabled" : ""}>${u.downloading ? "后台下载" : res?.hasUpdate ? "稍后" : "关闭"}</button>
-      ${!working ? `${res?.hasUpdate && u.error && !u.ready ? '<button id="update-recheck-btn" class="btn" type="button">重新检查</button>' : ""}<button id="${res?.hasUpdate ? "update-install-btn" : "update-recheck-btn"}" class="btn primary" type="button">${label}</button>` : ""}</footer>
+      ${working ? `<div class="mb-release-progress"><progress max="100" ${progress?.percent != null ? `value="${progress.percent}"` : ""}></progress><div><span id="update-progress-text">${escapeHtml(tBackend(progress?.message || (checkingWork ? "正在检查任务状态" : u.checking ? "正在连接 GitHub" : u.installing ? "即将退出当前版本" : "正在确认版本")))}</span><span id="update-progress-pct">${escapeHtml(updateProgressText())}</span></div></div>` : ""}
+      ${u.ready && !working ? `<p class="mb-ready">${tHtml("签名和版本已验证。安装将退出应用，请先保存草稿并确认网页任务已结束。")}${snapshot?.platform === "windows" ? tHtml("免安装版将转为安装版。") : ""}</p>` : ""}
+      ${u.error ? `<p role="alert" class="mb-update-error">${escapeHtml(tBackend(u.error))}</p>` : ""}
+      <div class="mb-release-prefs"><label><input type="checkbox" id="mb-auto-check" ${auto ? "checked" : ""}/> ${tHtml("自动检查更新")}</label><button id="update-open-page-btn" type="button">${tHtml("GitHub 发布页")} ↗</button></div>
+      <footer><button id="modal-cancel-btn" class="btn" type="button" ${u.installing || checkingWork ? "disabled" : ""}>${tHtml(u.downloading ? "后台下载" : res?.hasUpdate ? "稍后" : "关闭")}</button>
+      ${!working ? `${res?.hasUpdate && u.error && !u.ready ? `<button id="update-recheck-btn" class="btn" type="button">${tHtml("重新检查")}</button>` : ""}<button id="${res?.hasUpdate ? "update-install-btn" : "update-recheck-btn"}" class="btn primary" type="button">${tHtml(label)}</button>` : ""}</footer>
     </section></div>`;
 }
 
@@ -10385,6 +10498,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     `;
 
     const appearanceTabHtml = `
+      ${isMobile ? "" : `<div class="appearance-section"><div class="appearance-row-head">
+        <div class="appearance-title">${getLanguage() === "en" ? "Desktop layout" : "桌面布局"}</div>
+        <div class="appearance-seg" role="group">
+          ${[false,true].map(enabled => `<button class="appearance-seg-btn ${enabled === lakeLayout ? "active" : ""}" type="button" data-layout-lake="${enabled}" aria-pressed="${enabled === lakeLayout}">${getLanguage() === "en" ? (enabled ? "Mist Lake" : "Classic") : (enabled ? "雾湖" : "经典")}</button>`).join("")}
+        </div></div></div>`}
+      ${lakeLayout && !isMobile ? lakeOptionsHtml() : ""}
       <div class="appearance-section">
         <div class="appearance-row-head">
           <div>
@@ -11041,7 +11160,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   )
                   .join("")}
                 <div class="settings-nav-footer">
-                  <button type="button" data-mb-update class="settings-nav-link mb-update-entry">${updateLabel() || "检查更新"} · v${appVersion}</button>
+                  <button type="button" data-mb-update class="settings-nav-link mb-update-entry">${escapeHtml(updateLabel() || t("检查更新"))} · v${appVersion}</button>
                 </div>
               </aside>
               <div class="settings-content-col">
@@ -11544,6 +11663,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   </div>
                   <div class="group-files-ops">
                     <button class="mini-btn primary-text" type="button" data-group-file-attach-idx="${idx}">${tHtml("附到输入框")}</button>
+                    ${archiveButton(`group:${fModal.groupId}`, it.messageId, it.cacheFile)}
                     ${it.cacheFile ? `<button class="mini-btn" type="button" data-media-save-cache="${escapeHtml(it.cacheFile)}" data-media-save-name="${escapeHtml(it.name)}">${tHtml("保存")}</button>` : ""}
                   </div>
                 </div>
@@ -15337,6 +15457,7 @@ let earlierMessages: {
   messages: GroupChatMessage[];
   lastRecent: GroupChatMessage[];
 } | null = null;
+let chatBrowse = { owner: "", query: "", page: 0 };
 
 function getRecentMessagesForOwner(state: ManagerSnapshot, owner: string): GroupChatMessage[] {
   if (owner.startsWith("group:")) {
@@ -15398,17 +15519,40 @@ function chatPage(state: ManagerSnapshot, owner: string, recent: GroupChatMessag
     m.content.toLowerCase().includes(query) || (m.senderName ?? "").toLowerCase().includes(query);
   const messages = query ? recent.filter(matches) : recent;
   const history = query ? loaded.filter(matches) : loaded;
+  if (chatBrowse.owner !== owner || chatBrowse.query !== query) {
+    chatBrowse = { owner, query, page: 0 };
+  }
+  const scrollKey = owner.startsWith("direct:") ? owner.split(":").slice(0, 3).join(":") : owner;
+  if (!query && forceChatScrollBottomKeys.has(scrollKey)) chatBrowse.page = 0;
+  if (!query && pendingScrollMessageId && recent.some((message) => message.id === pendingScrollMessageId)) {
+    chatBrowse.page = 0;
+  }
+  const view = chatWindow(history, messages, Boolean(query), chatBrowse.page);
+  chatBrowse.page = view.page;
   return {
-    owner, messages, history, before,
+    owner, messages: view.recent, history: view.history, before,
+    page: view.page, maxPage: view.maxPage, searching: Boolean(query),
     visible: messages.length + history.length, total: recent.length + loaded.length,
   };
 }
 
-function renderHistory({ owner, before, history }: ReturnType<typeof chatPage>): string {
-  const button = before > 0
-    ? `<button class="mini-link-btn" type="button" data-history-owner="${escapeHtml(owner)}" data-history-before="${before}">${tHtml("加载更早的消息")}</button>`
+function renderChatHistoryNav({ owner, before, page, maxPage, searching }: ReturnType<typeof chatPage>): string {
+  const ownerAttr = escapeHtml(owner);
+  const older = page < maxPage
+    ? `<button class="mini-link-btn" type="button" data-chat-page="${page + 1}" data-chat-owner="${ownerAttr}">${tHtml(searching ? "较早的匹配" : "较早的消息")}</button>`
+    : before > 0
+      ? `<button class="mini-link-btn" type="button" data-history-owner="${ownerAttr}" data-history-before="${before}">${tHtml("加载更早的消息")}</button>`
+      : "";
+  const newer = page > 0 ? `<button class="mini-link-btn" type="button" data-chat-page="${page - 1}" data-chat-owner="${ownerAttr}">${tHtml(searching ? "较新的匹配" : "较新的消息")}</button>` : "";
+  const latest = !searching && page > 1
+    ? `<button class="mini-link-btn" type="button" data-chat-page="0" data-chat-owner="${ownerAttr}">${tHtml("回到最新消息")}</button>`
     : "";
-  return button + history.map((message) => {
+  const status = searching && maxPage > 0 ? `<span class="chat-search-count">${tHtml("第 {0} / {1} 页", page + 1, maxPage + 1)}</span>` : "";
+  return older || newer || latest ? `<div class="chat-history-nav">${older}${newer}${latest}${status}</div>` : "";
+}
+
+function renderHistory({ owner, history }: ReturnType<typeof chatPage>): string {
+  return history.map((message) => {
     const name = message.role === "user" ? t("我") : message.senderName;
     const role = message.role === "user" ? "user" : "assistant";
     const content = message.noteActions?.length ? stripNoteActionBlocksForDisplay(message.content) : message.content;
@@ -15417,11 +15561,43 @@ function renderHistory({ owner, before, history }: ReturnType<typeof chatPage>):
         <div class="group-msg-head">${escapeHtml(name)} · ${escapeHtml(formatChatDividerTime(message.createdAtMs))}</div>
         <div class="group-bubble ${role}">
           <div class="group-msg-text md-rendered">${renderMessageTextWithMentions(content || message.error || "", [])}</div>
-          ${renderMessageMediaHtml(message.media ?? [])}
+          ${renderMessageMediaHtml(message.media ?? [], owner, message.id)}
         </div>
       </div>
     </div>`;
   }).join("");
+}
+
+function renderChatPageChange(container: HTMLElement, patchGroup = true): void {
+  const key = container.dataset.chatScrollKey;
+  const group = patchGroup && snapshot && modal.kind === "none" && !imeComposing
+    ? snapshot.groupChats.find((entry) => `group:${entry.id}` === key) : undefined;
+  if (group && snapshot) {
+    const page = chatPage(snapshot, `group:${group.id}`, group.messages, groupSearchQuery.trim().toLowerCase());
+    container.innerHTML = renderGroupMessagesHtml(snapshot, group, computeGroupMemberAliasesForRender(snapshot, group), page);
+    const count = document.querySelector<HTMLElement>("#group-search-input")?.parentElement?.querySelector<HTMLElement>(".chat-search-count");
+    if (count) {
+      count.textContent = t("匹配 {0} / {1}", page.visible, page.total);
+      count.hidden = !groupSearchQuery.trim();
+    }
+    bindGroupMessageRegionEvents(snapshot, container);
+    hydrateCachedMediaElements();
+    bindChatMessageScrollTracking();
+  } else {
+    rerenderPreservingScroll();
+  }
+  if (!key || imeComposing) return;
+  const updated = document.querySelector<HTMLElement>(`[data-chat-scroll-key="${CSS.escape(key)}"]`);
+  if (updated) {
+    const latest = !chatBrowse.query && chatBrowse.page === 0;
+    setChatScrollTopProgrammatically(updated, latest ? updated.scrollHeight : 0, latest);
+  }
+}
+
+function renderChatSearchChange(patchMessages = false): void {
+  const container = document.querySelector<HTMLElement>(".group-messages[data-chat-scroll-key]");
+  if (container) renderChatPageChange(container, patchMessages);
+  else rerenderPreservingScroll();
 }
 
 async function loadHistory(button: HTMLButtonElement): Promise<void> {
@@ -15437,9 +15613,6 @@ async function loadHistory(button: HTMLButtonElement): Promise<void> {
     if (!button.isConnected || !page.length) return;
     const curStart = snapshot?.historyStarts?.[owner] ?? 0;
     const curRecent = snapshot ? getRecentMessagesForOwner(snapshot, owner) : [];
-    const height = container.scrollHeight;
-    const top = container.scrollTop;
-    const key = container.dataset.chatScrollKey!;
     if (earlierMessages?.owner === owner && earlierMessages.from === before) {
       earlierMessages = {
         ...earlierMessages,
@@ -15464,9 +15637,8 @@ async function loadHistory(button: HTMLButtonElement): Promise<void> {
     } else {
       return;
     }
-    rerenderPreservingScroll();
-    const updated = document.querySelector<HTMLElement>(`[data-chat-scroll-key="${CSS.escape(key)}"]`);
-    if (updated) setChatScrollTopProgrammatically(updated, top + updated.scrollHeight - height, false);
+    if (chatBrowse.owner === owner && !chatBrowse.query) chatBrowse.page++;
+    renderChatPageChange(container);
   } catch (error) {
     showInlineNotice(String(error));
   } finally {
@@ -15515,7 +15687,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                 : "";
               if (msg.role === "user") {
                 const userMedia = msg.media ?? [];
-                const userMediaHtml = userMedia.length > 0 ? renderMessageMediaHtml(userMedia, { providerId: cfg.providerId, accountUuid: cfg.uuid }) : "";
+                const userMediaHtml = userMedia.length > 0 ? renderMessageMediaHtml(userMedia, owner, msg.id, { providerId: cfg.providerId, accountUuid: cfg.uuid }) : "";
                 return `
                   ${timeDividerHtml}
                   <div class="group-msg user" data-msg-id="${escapeHtml(msg.id)}">
@@ -15543,7 +15715,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                           ? `<span class="group-status-pill err">${tHtml("发送失败")}</span>`
                           : "";
               const mediaItems = msg.media ?? [];
-              const mediaHtml = renderMessageMediaHtml(mediaItems, { providerId: cfg.providerId, accountUuid: cfg.uuid });
+              const mediaHtml = renderMessageMediaHtml(mediaItems, owner, msg.id, { providerId: cfg.providerId, accountUuid: cfg.uuid });
               const hasNoteActions = (msg.noteActions?.length ?? 0) > 0;
               const displayDirectContent = hasNoteActions
                 ? stripNoteActionBlocksForDisplay(msg.content)
@@ -15735,7 +15907,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       }
       ${cfg.drawerHtml ?? ""}
       ${cueStageError ? `<div class="update-error-box cue-direct-err" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
-      <div class="group-messages" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${renderHistory(page)}${msgsHtml}</div>
+      <div class="group-messages" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${renderChatHistoryNav(page)}${renderHistory(page)}${msgsHtml}</div>
       <div class="group-composer cue-direct-composer">
         <input id="direct-file-input" type="file" multiple hidden />
         <div id="direct-slash-menu" class="group-mention-menu slash-menu" hidden></div>
@@ -17481,8 +17653,9 @@ function bindReviewSources(root: ParentNode) {
       if (!id || !snapshot || modal.kind !== "none") return;
       const group = resolveEffectiveActiveGroup(snapshot);
       if (!group?.messages.some((m) => m.id === id)) return;
-      if (groupSearchQuery) {
+      if (groupSearchQuery || chatBrowse.page > 0) {
         groupSearchQuery = "";
+        chatBrowse.page = 0;
         render();
       }
       const row = document.querySelector<HTMLElement>(`.group-msg[data-msg-id="${CSS.escape(id)}"]`);
@@ -17507,7 +17680,7 @@ function renderGroupMessagesHtml(
     groupAliasCounts.set(k, (groupAliasCounts.get(k) ?? 0) + 1);
   }
   let prevGroupMsgMs: number | null = null;
-  return renderHistory(page) + (activeGroup.messages.length === 0
+  return renderChatHistoryNav(page) + renderHistory(page) + (activeGroup.messages.length === 0
     ? `
       <div class="group-empty-chat">
         <div class="group-empty-title">${tHtml("群聊已就绪")}</div>
@@ -17561,7 +17734,7 @@ function renderGroupMessagesHtml(
                       return `<div class="group-msg-quote-ref"><span class="group-msg-quote-sender">${escapeHtml(qSender)}：</span>${escapeHtml(qSnippet)}</div>`;
                     })()
                   : "";
-              const userMediaHtml = renderMessageMediaHtml(msg.media ?? [], { groupId: activeGroup.id });
+              const userMediaHtml = renderMessageMediaHtml(msg.media ?? [], page.owner, msg.id, { groupId: activeGroup.id });
               const userTextHtml = msg.content.trim()
                 ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, memberAliases)}</div>`
                 : !userMediaHtml
@@ -17638,7 +17811,7 @@ function renderGroupMessagesHtml(
               : "";
 
             const mediaItems = msg.media ?? [];
-            const mediaHtml = renderMessageMediaHtml(mediaItems, {
+            const mediaHtml = renderMessageMediaHtml(mediaItems, page.owner, msg.id, {
               providerId: senderKey?.providerId ?? null,
               accountUuid: senderKey?.uuid ?? null,
               groupId: activeGroup.id,
@@ -18152,7 +18325,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         groupSearchOpen
           ? `<div class="chat-search-bar">
               <input id="group-search-input" class="chat-search-input" placeholder="${tHtml("搜索当前群聊消息内容或成员名称…")}" value="${escapeHtml(groupSearchQuery)}" />
-              ${groupQ ? `<span class="chat-search-count">${tHtml("匹配 {0} / {1}", page.visible, page.total)}</span>` : ""}
+              <span class="chat-search-count" ${groupQ ? "" : "hidden"}>${tHtml("匹配 {0} / {1}", page.visible, page.total)}</span>
               <button id="group-search-clear-btn" class="mini-link-btn" type="button">${tHtml("关闭")}</button>
             </div>`
           : ""
@@ -18353,6 +18526,9 @@ function render(): void {
     pendingRenderAfterComposition = false;
   }
   document.documentElement.dataset.platform = snapshot.platform;
+  document.documentElement.toggleAttribute("data-lake", lakeLayout && !isMobilePlatform(snapshot.platform));
+  // Read responsive shell dimensions before replacing its children.
+  const listWidth = getEffectiveListWidth();
   const sameModal = modal.kind !== "none" && modal.kind === lastRenderedModalKind;
   saveScrollPosition(sameModal);
 
@@ -18619,7 +18795,7 @@ function render(): void {
         ${renderModal(snapshot, provider)}
       </div>
     `;
-    applyDesktopSidebarDom(false);
+    applyDesktopSidebarDom(false, listWidth);
     syncDesktopLeftPaneWidthToBackend(false);
   }
 
@@ -19299,10 +19475,10 @@ function bindGroupMessageRegionEvents(
   });
 }
 
-async function visitMuseAccount(uuid: string, web: boolean) {
+async function visitMuseAccount(uuid: string, web?: boolean) {
   const a = snapshot?.accounts.find(item => item.providerId === "muse" && item.uuid === uuid);
   if (!a) throw new Error("账号已移除");
-  if (a.authState === "authenticated" && Boolean(a.lightweightChat) === web) {
+  if (web !== undefined && a.authState === "authenticated" && Boolean(a.lightweightChat) === web) {
     acceptSnapshot(await invoke<ManagerSnapshot>("set_account_lightweight_chat", {
       providerId: "muse", uuid, enabled: !web
     }));
@@ -19573,7 +19749,35 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       lightweightChat: Boolean(acc.lightweightChat),
     });
   }
+  if (lakeLayout) {
+    if (modal.kind === "none") updateChatMotion();
+    updateOverlayMotion(modal.kind);
+  }
+  document.querySelectorAll<HTMLButtonElement>("[data-lake-option]").forEach(button => {
+    button.onclick = () => {
+      remember(button.dataset.lakeOption!, button.value);
+      applyLakeOptions();
+      button.parentElement?.querySelectorAll("button").forEach(option => {
+        option.classList.toggle("active", button === option);
+        option.setAttribute("aria-pressed", String(button === option));
+      });
+    };
+  });
+  document.querySelectorAll<HTMLElement>("[data-layout-lake]").forEach(button => {
+    button.onclick = () => {
+      lakeLayout = button.dataset.layoutLake === "true";
+      remember("layout", lakeLayout ? "lake" : "classic");
+      rerenderPreservingScroll();
+    };
+  });
   mountBoard(modal.kind === "muse-board", state, {
+    lake: lakeLayout && !isMobilePlatform(state.platform) ? {
+      mode: state.conflicts.length || hasActiveExtensionModal() ? "blocked" : modal.kind === "muse-board" ? "board" : modal.kind === "none" ? "chat" : modal.kind === "settings" ? "settings" : "blocked",
+      openBoard: () => { void setModal({kind:"muse-board"}); },
+      configure: tab => { void openSettingsModal(tab); },
+      overlay: visible => { lakeOverlay = visible; syncDesktopOverlayActive(); },
+      command: () => { void setModal({kind:"command-palette", query:""}).then(() => document.getElementById("cmd-palette-input")?.focus()); },
+    } : undefined,
     entry: modal.kind === "muse-board" ? modal.entry : undefined,
     windowAction: (action) => { void invoke("window_control", { action }).catch(() => {}); },
     theme: (dark) => {
@@ -21454,7 +21658,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (!groupSearchOpen) {
       groupSearchQuery = "";
     }
-    rerenderPreservingScroll();
+    renderChatSearchChange();
     if (groupSearchOpen) {
       document.querySelector<HTMLInputElement>("#group-search-input")?.focus();
     }
@@ -21462,13 +21666,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector<HTMLInputElement>("#group-search-input")?.addEventListener("input", (ev) => {
     groupSearchQuery = (ev.currentTarget as HTMLInputElement).value;
-    rerenderPreservingScroll();
+    renderChatSearchChange(true);
   });
 
   document.querySelector("#group-search-clear-btn")?.addEventListener("click", () => {
     groupSearchOpen = false;
     groupSearchQuery = "";
-    rerenderPreservingScroll();
+    renderChatSearchChange();
   });
 
   document.querySelector("#group-export-md-btn")?.addEventListener("click", () => {
@@ -22916,6 +23120,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  if (lakeLayout) document.querySelector(".settings-modal-card")?.addEventListener("input", event => {
+    if (modal.kind === "settings" && !(event.target as Element).matches("#modal-language-select,[type=search],#modal-ui-zoom-slider,[id^=appearance-]")) editedSettings.add(modal);
+  }, true);
   document.querySelectorAll<HTMLButtonElement>("[data-settings-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (modal.kind !== "settings" || modal.saving) return;
@@ -25727,19 +25934,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!directSearchOpen) {
         directSearchQuery = "";
       }
-      rerenderPreservingScroll();
+      renderChatSearchChange();
       if (directSearchOpen) {
         document.querySelector<HTMLInputElement>("#direct-search-input")?.focus();
       }
     });
     document.querySelector<HTMLInputElement>("#direct-search-input")?.addEventListener("input", (ev) => {
       directSearchQuery = (ev.currentTarget as HTMLInputElement).value;
-      rerenderPreservingScroll();
+      renderChatSearchChange();
     });
     document.querySelector("#direct-search-clear-btn")?.addEventListener("click", () => {
       directSearchOpen = false;
       directSearchQuery = "";
-      rerenderPreservingScroll();
+      renderChatSearchChange();
     });
     document.querySelector("#direct-export-md-btn")?.addEventListener("click", () => {
       const chat = (state.cueDirectChats ?? []).find(
@@ -30415,6 +30622,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
       }
       if (saved && modal === currentModal) {
+        editedSettings.delete(currentModal);
         if (modalReturnStack.at(-1)?.kind === "muse-board") await closeCurrentModal();
         else await setModal({ kind: "none" });
       }
@@ -31987,7 +32195,7 @@ async function bootstrap(): Promise<void> {
     }
     streamRenderStates.clear();
   };
-  const paintStreamMessageNow = (key: string, id: string): void => {
+  const findStreamMessage = (key: string, id: string) => {
     if (!snapshot) return;
     const group = snapshot.groupChats.find((entry) => `group:${entry.id}` === key);
     const chat = group
@@ -31995,9 +32203,16 @@ async function bootstrap(): Promise<void> {
       : snapshot.cueDirectChats?.find(
           (entry) => `direct:${entry.providerId ?? "cue"}:${entry.accountUuid}` === key
         );
-    const message =
-      (group ?? chat)?.messages.find((entry) => entry.id === id) ??
-      chat?.archivedTopics?.flatMap((topic) => topic.messages).find((entry) => entry.id === id);
+    const current = (group ?? chat)?.messages.find(entry => entry.id === id);
+    if (current) return { message: current, group };
+    for (const topic of chat?.archivedTopics ?? []) {
+      const archived = topic.messages.find(entry => entry.id === id);
+      if (archived) return { message: archived, group };
+    }
+  };
+  const paintStreamMessageNow = (key: string, id: string): void => {
+    if (!snapshot) return;
+    const { group, message } = findStreamMessage(key, id) ?? {};
     if (!message || !["streaming", "queued", "sending"].includes(message.status)) return;
     const container = document.querySelector<HTMLElement>(
       `.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`
@@ -32006,6 +32221,8 @@ async function bootstrap(): Promise<void> {
     const body = container.querySelector<HTMLElement>(
       `.group-msg[data-msg-id="${CSS.escape(id)}"] .group-msg-text`
     );
+    // Streaming recent messages must not repaint an older history page.
+    if (!body && chatBrowse.page > 0 && !chatBrowse.query) return;
     if (!body || (group ? groupSearchQuery : directSearchQuery)) {
       if (imeComposing) pendingRenderAfterComposition = true;
       else rerenderPreservingScroll();
@@ -32022,13 +32239,7 @@ async function bootstrap(): Promise<void> {
   await Promise.allSettled([
     withBootTimeout(
       listen<[string, string, string]>("manager-stream-text", ({ payload: [key, id, content] }) => {
-    if (!snapshot) return;
-    const group = snapshot.groupChats.find((entry) => `group:${entry.id}` === key);
-    const chat = group ? undefined : snapshot.cueDirectChats?.find(
-      (entry) => `direct:${entry.providerId ?? "cue"}:${entry.accountUuid}` === key
-    );
-    const message = (group ?? chat)?.messages.find((entry) => entry.id === id)
-      ?? chat?.archivedTopics?.flatMap((topic) => topic.messages).find((entry) => entry.id === id);
+    const message = findStreamMessage(key, id)?.message;
     if (!message || !["streaming", "queued", "sending"].includes(message.status)) return;
     if (message.status !== "streaming") {
       message.status = "streaming";
@@ -32191,6 +32402,14 @@ async function bootstrap(): Promise<void> {
 
   const navigateNotificationTarget = async (target: NotificationClickTarget) => {
     if (!target) return;
+    if (target.kind === "workspace") {
+      if (modal.kind === "none" || (modal.kind === "muse-board" && !document.querySelector(".mb-dialog"))) {
+        await setModal({ kind: "muse-board", entry: { history: true } });
+      } else {
+        window.alert(t("请在任务记录中查看任务结果"));
+      }
+      return;
+    }
     if (target.kind === "muse-web-review" || target.kind === "muse-direct-review") {
       await visitMuseReview(target);
       return;
@@ -32367,7 +32586,7 @@ async function bootstrap(): Promise<void> {
         else if (bar) bar.value = evt.percent ?? 0;
         const text = document.querySelector("#update-progress-text");
         const percent = document.querySelector("#update-progress-pct");
-        if (text) text.textContent = evt.message;
+        if (text) text.textContent = tBackend(evt.message);
         if (percent) percent.textContent = updateProgressText();
       }),
       3000,
@@ -32464,9 +32683,23 @@ async function bootstrap(): Promise<void> {
       }
       return;
     }
+    const archive = target?.closest<HTMLButtonElement>("button[data-asset-archive]");
+    if (archive) {
+      void archiveAttachment(archive);
+      return;
+    }
     const historyButton = target?.closest<HTMLButtonElement>("button[data-history-owner]");
     if (historyButton) {
       void loadHistory(historyButton);
+      return;
+    }
+    const chatPageButton = target?.closest<HTMLButtonElement>("button[data-chat-page]");
+    if (chatPageButton) {
+      const container = chatPageButton.closest<HTMLElement>("[data-chat-scroll-key]");
+      if (container && chatPageButton.dataset.chatOwner === chatBrowse.owner) {
+        chatBrowse.page = Number(chatPageButton.dataset.chatPage);
+        renderChatPageChange(container);
+      }
       return;
     }
     const insertWfBtn = target?.closest<HTMLButtonElement>("button[data-insert-workflow-prompt]");
@@ -32548,6 +32781,7 @@ async function bootstrap(): Promise<void> {
       !ev.altKey
     ) {
       if (!ev.shiftKey && ev.key.toLowerCase() === "k") {
+        if (lakeLayout && modal.kind !== "none" && modal.kind !== "command-palette") return;
         ev.preventDefault();
         if (modal.kind === "command-palette") {
           await setModal({ kind: "none" });
@@ -32894,6 +33128,7 @@ async function bootstrap(): Promise<void> {
     }
     syncDesktopLeftPaneWidthToBackend(false);
   };
+  window.addEventListener("lake-layout", handleDesktopLayoutChange);
   window.addEventListener("resize", handleDesktopLayoutChange);
   window.visualViewport?.addEventListener("resize", handleDesktopLayoutChange);
   requestAnimationFrame(handleDesktopLayoutChange);
@@ -32972,7 +33207,10 @@ async function bootstrap(): Promise<void> {
       row?.querySelector<HTMLElement>(
         "[data-quota-hover-provider][data-quota-hover-uuid]"
       ) ?? null;
-    if (!row || !strip) return;
+    if (!row || !strip) {
+      if (activeQuotaHoverKey || pendingQuotaHoverKey) hideQuotaHoverPopover();
+      return;
+    }
     const providerId = strip.dataset.quotaHoverProvider ?? "";
     const uuid = strip.dataset.quotaHoverUuid ?? "";
     if (!providerId || !uuid) return;

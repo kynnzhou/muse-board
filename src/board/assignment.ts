@@ -1,4 +1,4 @@
-import { latest, sections, type Entry, type Library } from "./library.ts";
+import { findEntry, latest, sections, type Entry, type Library } from "./library.ts";
 
 export type Choice = {
   kind: "role" | "skill";
@@ -85,7 +85,27 @@ function matchSkill(doc: Entry, task: string) {
   return undefined;
 }
 
-export function planAssignment(lib: Library, draft: string): Choice[] {
+const choiceKey = (c: Pick<Entry, "kind" | "name">) => c.kind + ":" + c.name;
+
+// An empty set means the user explicitly chose to send just the task.
+export function selectedChoices(choices: Choice[]) {
+  return new Set(choices.filter((c) => c.selected).map(choiceKey));
+}
+
+export function assignmentCurrent(lib: Library, choices: Choice[]) {
+  return choices.every((c) => {
+    if (!c.selected) return true;
+    const doc = findEntry(lib, c.kind, c.name);
+    // A deleted and recreated document can have the same version number.
+    return !!doc && doc.versions.length === c.version && latest(doc).body === c.body;
+  });
+}
+
+export function planAssignment(
+  lib: Library,
+  draft: string,
+  retry?: ReadonlySet<string>,
+): Choice[] {
   const task = normalize(draft);
   const roles = lib.items.filter((d) => d.kind === "role");
   const pinned = roles.find((d) => d.dispatch?.mode === "always");
@@ -120,7 +140,7 @@ export function planAssignment(lib: Library, draft: string): Choice[] {
       version: doc.versions.length,
       body: latest(doc).body,
       reason: reason || "手动选择",
-      selected: !!reason,
+      selected: retry?.has(choiceKey(doc)) ?? !!reason,
     });
   }
   return choices.sort(

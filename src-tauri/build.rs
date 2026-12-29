@@ -1,6 +1,7 @@
 // Modified for Muse Board, 2026-12-26.
 const APP_COMMANDS: &[&str] = &[
   "get_manager_state",
+  "get_board_state",
   "set_muse_auto_approval",
   "muse_review_status",
   "mark_manager_ui_painted",
@@ -113,6 +114,7 @@ const APP_COMMANDS: &[&str] = &[
   "send_group_message",
   "retry_group_message",
   "resolve_group_approval",
+  "board_workspace",
   "load_cached_media",
   "load_chat_history",
   "save_cached_media_to_downloads",

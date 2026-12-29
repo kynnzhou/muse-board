@@ -2,6 +2,79 @@
   use super::*;
   use crate::storage::save_store_atomic;
 
+  #[tokio::test]
+  async fn compact_snapshot_filters_accounts_and_shares_full_snapshot_ordering() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = SessionManager::new(dir.path().to_path_buf());
+    let mut locked = manager.inner.lock().await;
+    locked.store.accounts = vec![
+      make_test_account(ProviderId::muse(), "muse-test", "Synthetic"),
+      make_test_account(ProviderId::cue(), "cue-test", "Synthetic"),
+    ];
+    let full = SessionManager::snapshot_from_locked(&locked);
+    let compact = serde_json::to_value(SessionManager::board_snapshot_from_locked(&locked)).unwrap();
+    let next = SessionManager::snapshot_from_locked(&locked);
+    assert_eq!(compact["accounts"], serde_json::json!([locked.store.accounts[0]]));
+    assert_eq!(compact["cueDirectChats"], serde_json::json!([]));
+    assert_eq!(compact["warmAccounts"], serde_json::json!([]));
+    assert!(compact.get("groupChats").is_none());
+    let version = compact["stateVersion"].as_u64().unwrap();
+    assert!(full.state_version < version && version < next.state_version);
+    assert_eq!(locked.store.accounts.len(), 2);
+  }
+
+  #[tokio::test]
+  #[ignore = "opt-in snapshot cost benchmark with synthetic data"]
+  async fn snapshot_cost_benchmark() {
+    use std::time::Instant;
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Sample { Full(ManagerSnapshot), Board(BoardSnapshot) }
+    let dir = tempfile::tempdir().unwrap();
+    let manager = SessionManager::new(dir.path().to_path_buf());
+    let percentile = |values: &mut Vec<u128>| {
+      values.sort_unstable();
+      (values[49], values[94])
+    };
+    for count in [5, 50, 200] {
+      {
+        let mut locked = manager.inner.lock().await;
+        locked.store.accounts = (0..count).map(|i|
+          make_test_account(ProviderId::muse(), &format!("bench-{i}"), "Synthetic")).collect();
+        locked.store.cue_direct_chats = (0..count).map(|i| serde_json::from_value(serde_json::json!({
+          "providerId":"muse","accountUuid":format!("bench-{i}"),
+          "messages":(0..80).map(|j| serde_json::json!({
+            "id":format!("msg-{i}-{j}"),"role":"assistant","status":"done",
+            "content":"Synthetic benchmark report.\n".repeat(16)
+          })).collect::<Vec<_>>()
+        })).unwrap()).collect();
+      }
+      for shape in ["full", "board"] {
+      let mut waits = Vec::new();
+      let mut holds = Vec::new();
+      let mut serialization = Vec::new();
+      let mut bytes = 0;
+      for _ in 0..100 {
+        let wait = Instant::now();
+        let locked = manager.inner.lock().await;
+        waits.push(wait.elapsed().as_micros());
+        let hold = Instant::now();
+        let snapshot = if shape == "full" { Sample::Full(SessionManager::snapshot_from_locked(&locked)) }
+          else { Sample::Board(SessionManager::board_snapshot_from_locked(&locked)) };
+        holds.push(hold.elapsed().as_micros());
+        drop(locked);
+        let encode = Instant::now();
+        let payload = serde_json::to_vec(&snapshot).unwrap();
+        serialization.push(encode.elapsed().as_micros());
+        bytes = payload.len();
+        if let Sample::Full(value) = &snapshot { assert_eq!(value.accounts.len(), count); }
+      }
+      println!("snapshot shape={shape} accounts={count} bytes={bytes} wait_us={:?} hold_us={:?} serialize_us={:?}",
+        percentile(&mut waits), percentile(&mut holds), percentile(&mut serialization));
+      }
+    }
+  }
+
   #[cfg(desktop)]
   #[test]
   fn web_review_runtime_recovery_survives_startup_and_respects_each_views_cooldown() {
@@ -16,10 +89,10 @@
     for status in ["idleCheck", "holdDraft", "manual", "holdTask", "cooldown", "notReady"] {
       assert_eq!(a.request(status, true, 5), None);
     }
-    a.attempted(100, 1, false);
+    a.attempted(100, 1, false, false);
     assert_eq!(a.request("idleStalled", true, 30_099), None);
     assert_eq!(b.request("stalled", false, 200), Some(true));
-    b.attempted(200, 1, true);
+    b.attempted(200, 1, true, false);
     assert_eq!(b.request("stalled", false, 12_199), None);
     assert_eq!(b.request("stalled", false, 12_200), Some(true));
     assert_eq!(a.request("panelStalled", true, 30_100), Some(false));
@@ -27,26 +100,43 @@
 
   #[cfg(desktop)]
   #[test]
+  fn web_review_selected_placeholder_is_limited_to_one_retry_per_selection() {
+    let mut a = ReviewRecovery::default();
+    assert_eq!(a.request("waiting", true, 0), None);
+    assert_eq!(a.request("viewStalled", true, 30_000), None);
+    assert_eq!(a.request("viewStalled", false, 30_000), Some(true));
+    a.attempted(30_000, 1, true, true);
+    assert_eq!(a.request("viewStalled", false, 42_000), Some(true));
+    a.attempted(42_000, 1, false, true);
+    a.observe(46_000, 2, false);
+    assert_eq!(a.request("viewStalled", false, 142_000), None);
+    assert_eq!(a.request("stalled", false, 142_000), None);
+    assert_eq!(a.request("holdProgress", true, 150_000), None);
+    assert_eq!(a.request("viewStalled", false, 180_000), Some(true));
+  }
+
+  #[cfg(desktop)]
+  #[test]
   fn web_review_reload_needs_a_new_document_and_stable_connection_to_reset_backoff() {
     let mut a = ReviewRecovery::default();
-    a.attempted(0, 10, false);
+    a.attempted(0, 10, false, false);
     a.observe(4_000, 10, false);
     assert!(!a.startup_done);
     assert_eq!(a.phase(4_000), "verifyingReload");
     assert_eq!(a.request("disconnected", true, 30_000), Some(false));
-    a.attempted(30_000, 10, false);
+    a.attempted(30_000, 10, false, false);
     a.observe(34_000, 11, true);
     assert!(a.startup_done);
     assert_eq!(a.phase(34_000), "checkingConnection");
     a.observe(38_000, 11, false);
     assert_eq!(a.request("idleStalled", true, 149_999), None);
     assert_eq!(a.request("idleStalled", true, 150_000), Some(false));
-    a.attempted(150_000, 11, false);
+    a.attempted(150_000, 11, false, false);
     a.observe(154_000, 12, false);
     assert_eq!(a.phase(154_000), "cooldown");
     assert_eq!(a.request("idleStalled", true, 749_999), None);
     assert_eq!(a.request("idleStalled", true, 750_000), Some(false));
-    a.attempted(750_000, 12, false);
+    a.attempted(750_000, 12, false, false);
     a.observe(754_000, 13, true);
     // A suspended machine does not supply continuous observations.
     a.observe(814_000, 13, true);

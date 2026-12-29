@@ -1,5 +1,32 @@
 import assert from "node:assert/strict";
 
+// Simulate another editor changing the test account while its preview is open.
+async function changeSkill(page, body) {
+  await page.evaluate(async body => {
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open("muse-board-library", 1);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const tx = db.transaction("members", "readwrite");
+    const store = tx.objectStore("members");
+    const req = store.get("row-3");
+    req.onsuccess = () => {
+      const lib = req.result;
+      const skill = lib.items.find(d => d.kind === "skill" && d.name === "临时校对");
+      if (body) skill.versions.push({ body, at: Date.now(), reason: "test" });
+      else lib.items = lib.items.filter(d => d !== skill);
+      lib.revision++;
+      store.put(lib, "row-3");
+    };
+    db.close();
+    await new Promise((resolve, reject) => {
+      tx.oncomplete = resolve;
+      tx.onabort = () => reject(tx.error);
+    });
+  }, body);
+}
+
 export async function testAssignments({
   page,
   click,
@@ -26,6 +53,7 @@ export async function testAssignments({
   await dialog.waitFor({ state: "hidden" });
   await member(3);
   await page.locator(".team-doc").waitFor();
+  await create("技能", "临时校对", "校对初稿");
   await group("岗位档案");
   await create("档案", "视频导演", "逐镜检查情绪，交付抽帧。");
   await page.reload();
@@ -63,8 +91,17 @@ export async function testAssignments({
   assert.equal(await page.evaluate(() => window.calls.length), 0);
   await page.waitForTimeout(300);
   await page.screenshot({ path: shots + "/assignment.png" });
-  await video.locator("input").last().uncheck();
+  await video.locator("input:checked").last().uncheck();
+  const manual = video.locator("label").filter({ hasText: "临时校对" }).locator("input");
+  await manual.check();
   await video.locator("summary").click();
+  await changeSkill(page, "校对新版");
+  await click("确认派发");
+  await page.getByRole("alert").filter({ hasText: "请重新核对" }).waitFor();
+  assert.equal(await page.evaluate(() => window.calls.length), 0);
+  assert.match(await video.locator("pre").textContent(), /临时校对 v2\n校对新版/);
+  assert.equal(await article.locator("input:checked").count(), 1);
+  await manual.uncheck();
   const expected = await video.locator("pre").textContent();
   assert.ok(expected.includes("逐镜检查情绪"));
   assert.equal(expected.match(/## 专业技能 ·/g).length, 2);
@@ -98,10 +135,18 @@ export async function testAssignments({
   await task.fill(draftWithMarkers);
   await click("暂停派发");
   await click("核对当前任务");
+  await click("全部取消");
+  await manual.check();
   await click("确认派发");
   await click("撤回");
   assert.equal(await task.inputValue(), draftWithMarkers);
   assert.equal(await page.evaluate(() => window.calls.length), 0);
+  const checkRetry = async () => {
+    await click("核对当前任务");
+    await manual.waitFor();
+    assert.equal(await manual.isChecked(), true);
+    assert.equal(await video.locator("input:checked").count(), 1);
+  };
   await click("继续派发");
   await page.evaluate(() => {
     const raw = window.__TAURI_INTERNALS__.invoke;
@@ -115,9 +160,7 @@ export async function testAssignments({
       return raw(cmd, args);
     };
   });
-  await task.fill(draftWithMarkers);
-  await click("核对当前任务");
-  await page.locator(".mb-choices").waitFor();
+  await checkRetry();
   await click("确认派发");
   await page.waitForFunction(
     (draft) =>
@@ -125,6 +168,75 @@ export async function testAssignments({
     draftWithMarkers,
   );
   assert.equal(await page.evaluate(() => window.__sendAttempts), 1);
+  await checkRetry();
+  await page.evaluate(async () => {
+    const state = await window.__rawInvoke("get_manager_state");
+    state.stateVersion++;
+    state.cueDirectChats = [{
+      accountUuid: "row-3", providerId: "muse", activeTopicId: "another", messages: [],
+    }];
+    window.listeners["manager-state-changed"]({ payload: state });
+  });
+  await page.getByText("账号或对话已变化，请返回检查。").waitFor();
+  assert.equal(await page.getByRole("button", { name: "确认派发" }).isDisabled(), true);
+  await click("返回修改");
+  await click("核对当前任务");
+  await manual.waitFor();
+  assert.equal(await manual.isChecked(), false);
+  assert.equal(await video.locator("input:checked").count(), 4);
+  await click("全部取消");
+  await manual.check();
+  await click("确认派发");
+  await page.waitForFunction(() => window.__sendAttempts === 2);
+  await checkRetry();
+  await click("返回修改");
+  await task.fill("新任务");
+  await task.fill(draftWithMarkers);
+  await click("核对当前任务");
+  await manual.waitFor();
+  assert.equal(await manual.isChecked(), false);
+  assert.equal(await video.locator("input:checked").count(), 4);
+  // Hold the verification read until after the dialog has closed.
+  await page.evaluate(() => {
+    const open = indexedDB.open.bind(indexedDB);
+    indexedDB.open = (name, ...args) => {
+      if (name !== "muse-board-library") return open(name, ...args);
+      indexedDB.open = open;
+      const pending = {};
+      window.releaseRead = () => {
+        const req = open(name, ...args);
+        req.onsuccess = () => {
+          pending.result = req.result;
+          pending.onsuccess();
+        };
+      };
+      return pending;
+    };
+  });
+  await click("确认派发");
+  await page.waitForFunction(() => !!window.releaseRead);
+  assert.equal(await manual.isDisabled(), true);
+  await click("返回修改");
+  await page.evaluate(() => window.releaseRead());
+  await click("核对当前任务");
+  await manual.waitFor();
+  await click("全部取消");
+  await manual.check();
+  await changeSkill(page, null);
+  await click("确认派发");
+  await page.getByRole("alert").filter({ hasText: "请重新核对" }).waitFor();
+  assert.equal(await manual.count(), 0);
+  assert.equal(await video.locator("input:checked").count(), 0);
+  assert.equal(await page.evaluate(() => window.__sendAttempts), 2);
+  await click("确认派发");
+  await page.waitForFunction(() => window.__sendAttempts === 3);
+  await click("核对当前任务");
+  await video.locator(".mb-choices").waitFor();
+  assert.equal(await video.locator("input:checked").count(), 0);
+  await click("返回修改");
+  await task.fill("制作新视频");
+  await click("核对当前任务");
+  await video.locator("input:checked").first().waitFor();
   await page.evaluate(() => {
     window.__TAURI_INTERNALS__.invoke = window.__rawInvoke;
   });
@@ -135,6 +247,10 @@ export async function testAssignments({
       return open(name, ...args);
     };
   });
+  await click("确认派发");
+  await page.locator(".mb-assignment[role=alert]").waitFor();
+  assert.equal(await page.evaluate(() => window.calls.length), 0);
+  await click("返回修改");
   await click("核对当前任务");
   await page.locator(".mb-assignment[role=alert]").waitFor();
   const confirm = page.getByRole("button", { name: "确认派发" });

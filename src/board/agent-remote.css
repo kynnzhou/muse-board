@@ -1,0 +1,52 @@
+.aa-remote {
+  min-width: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.aa-remote fieldset {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 225px), 1fr));
+  gap: 10px 14px;
+  min-width: 0;
+  border: 0;
+  padding: 14px 0;
+  margin: 0;
+}
+.aa-remote fieldset label {
+  display: grid;
+  align-content: end;
+  gap: 6px;
+  min-width: 0;
+}
+.mb-panel .aa-remote fieldset :is(input, select) {
+  width: 100%;
+  min-width: 0;
+  padding: 9px 11px;
+  border: 1px solid var(--mb-stroke);
+  border-radius: 8px;
+  background: var(--mb-bg);
+  color: var(--mb-fg);
+}
+.mb-panel .aa-remote fieldset :is(input, select):focus {
+  border-color: var(--mb-blue);
+}
+.aa-remote fieldset small {
+  grid-column: 1 / -1;
+  line-height: 1.6;
+}
+.aa-remote .aa-row label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.aa-remote .aa-row input {
+  accent-color: var(--mb-blue);
+}
+.aa-remote .aa-row .mb-btn {
+  margin-left: auto;
+}
+.aa-remote code {
+  user-select: text;
+  -webkit-user-select: text;
+}

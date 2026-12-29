@@ -4,6 +4,7 @@ import type {
   GroupChatMessage,
   ManagerSnapshot,
 } from "../types";
+import { defaultPolicy, holdReason, pendingTopics, type Policy } from "./taskScheduler.ts";
 
 export type BoardState = Pick<
   ManagerSnapshot,
@@ -25,6 +26,8 @@ export type Job = {
   prompt: string;
   message?: GroupChatMessage;
   error?: string;
+  hold?: string;
+  topics?: ReturnType<typeof pendingTopics>;
 };
 export type Context = [string, string, string];
 function contextOf(state: BoardState | undefined, id: string): Context {
@@ -38,7 +41,7 @@ function contextOf(state: BoardState | undefined, id: string): Context {
   ];
 }
 export interface Transport {
-  send(id: string, content: string, context: Context): Promise<BoardState>;
+  send(id: string, content: string, context: Context, original?: string): Promise<BoardState>;
   read(): Promise<BoardState>;
 }
 const pending = new Set(["sending", "streaming", "waiting_approval", "queued"]);
@@ -73,7 +76,14 @@ function jobFor(account: AccountRecord, chat?: CueDirectChatRecord): Job {
   };
 }
 
-// The queue stays in memory and is never replayed on restart.
+// On restart recover only unsubmitted drafts. Never replay a pending send.
+const draftKey = "muse-board.unsent.v1";
+export function readDrafts(): Record<string, string> {
+  try {
+    const entries = JSON.parse(localStorage.getItem(draftKey) || "{}");
+    return Object.fromEntries(Object.entries(entries).filter(([,v]) => typeof v === "string")) as Record<string,string>;
+  } catch { return {}; }
+}
 export class BoardQueue {
   private state?: BoardState;
   private waiting = new Map<
@@ -82,14 +92,31 @@ export class BoardQueue {
   >();
   private sending = new Map<string, { text: string; original?: string }>();
   private errors = new Map<string, string>();
-  private paused = false;
+  policy = defaultPolicy();
+  reservations = { accounts: [] as string[], running: 0 };
+  updateReservations(next: typeof this.reservations) {
+    if (!Array.isArray(next?.accounts) || !Number.isInteger(next.running) || next.running < 0)
+      throw Error("无法核对独立任务占用，请刷新后重试");
+    if (!this.waiting.size && this.reservations.running === next.running &&
+        this.reservations.accounts.length === next.accounts.length &&
+        next.accounts.every((id, i) => this.reservations.accounts[i] === id)) return;
+    this.reservations = next;
+    this.advance();
+  }
+  private syncing = false;
   private reading = false;
-  private limit = 5;
   private transport: Transport;
   changed: () => void = () => {};
   warning = "";
   constructor(transport: Transport) {
     this.transport = transport;
+  }
+  saveDrafts(drafts: Record<string,string>) {
+    const unsent = { ...drafts };
+    for (const [id, job] of this.waiting) {
+      if (job.restoreDraft) unsent[id] = job.original ?? job.text;
+    }
+    localStorage.setItem(draftKey, JSON.stringify(unsent));
   }
   hasOpenWebview(id: string) {
     return (
@@ -99,10 +126,10 @@ export class BoardQueue {
     );
   }
   get max() {
-    return this.limit;
+    return this.policy.limit;
   }
   get stopped() {
-    return this.paused;
+    return this.policy.paused;
   }
   get count() {
     return this.waiting.size;
@@ -111,12 +138,49 @@ export class BoardQueue {
     return this.sending.size;
   }
   setLimit(n: number) {
-    if (Number.isInteger(n) && n >= 1 && n <= 10) this.limit = n;
+    if (Number.isInteger(n) && n >= 1 && n <= 10) this.policy.limit = n;
     this.advance();
   }
   pause(value: boolean) {
-    this.paused = value;
+    this.policy.paused = value;
     this.advance();
+  }
+  async configure(write: (policy: Policy) => Promise<Policy>) {
+    if (this.syncing) throw Error("请等待调度设置保存完成");
+    this.syncing = true;
+    try {
+      const next = await write(structuredClone(this.policy));
+      if (!next?.modes || !Array.isArray(next.proxyFailures) || !Number.isInteger(next.limit))
+        throw Error("无法读取调度设置");
+      this.policy = next;
+    } catch (error) {
+      // A lost response may already have paused this account on disk.
+      this.policy.paused = true;
+      throw error;
+    } finally {
+      this.syncing = false;
+      this.advance();
+    }
+  }
+  get order() {
+    return [...this.waiting.keys()];
+  }
+  prioritize(id: string) {
+    const job = this.waiting.get(id);
+    if (!job) return;
+    this.waiting = new Map([[id, job], ...this.waiting]);
+    this.advance();
+  }
+  // Never carry injected references or a team request into a different account.
+  reassign(from: string, to: string) {
+    const job = this.waiting.get(from);
+    const target = this.rows().find(r => r.account.uuid === to);
+    if (!job?.restoreDraft || job.original == null || !target || target.hold ||
+        target.account.authState !== "authenticated" || busy(target.phase)) return false;
+    this.waiting.delete(from);
+    this.restore(to, job.original, job.original);
+    this.advance();
+    return true;
   }
   canRestore(id: string) {
     return this.waiting.get(id)?.restoreDraft !== false;
@@ -131,8 +195,11 @@ export class BoardQueue {
     const ids = new Set(
       state.accounts.filter((a) => a.providerId === "muse").map((a) => a.uuid),
     );
-    for (const id of this.waiting.keys())
-      if (!ids.has(id)) this.waiting.delete(id);
+    for (const [id, job] of this.waiting) {
+      if (ids.has(id)) continue;
+      this.waiting.delete(id);
+      if (job.restoreDraft) this.restore(id, job.text, job.original);
+    }
     for (const id of this.errors.keys())
       if (!ids.has(id)) this.errors.delete(id);
     this.advance();
@@ -145,7 +212,17 @@ export class BoardQueue {
     );
     return (this.state?.accounts ?? [])
       .filter((a) => a.providerId === "muse")
-      .map((a) => jobFor(a, chats.get(a.uuid)));
+      .map((a) => {
+        const chat = chats.get(a.uuid);
+        const topics = pendingTopics(chat);
+        const row = jobFor(a, chat);
+        row.topics = topics;
+        const reserved = this.reservations.accounts.includes(a.uuid);
+        row.hold = holdReason(a, this.policy, reserved || topics.length > 0 || this.sending.has(a.uuid));
+        if (!row.hold && reserved) row.hold = "独立话题或创作任务未结束";
+        if (!row.hold && topics.some(t => t.archived)) row.hold = "历史话题有未完成任务";
+        return row;
+      });
   }
   rows(): Job[] {
     return this.base().map((row) => {
@@ -183,6 +260,7 @@ export class BoardQueue {
         !text ||
         text.length > 60000 ||
         busy(row.phase) ||
+        row.hold ||
         row.account.authState !== "authenticated"
       )
         continue;
@@ -214,12 +292,14 @@ export class BoardQueue {
   }
   restore: (id: string, text: string, original?: string) => void = () => {};
   private advance() {
-    if (!this.paused && !this.warning && this.waiting.size) {
+    if (!this.syncing && !this.stopped && !this.warning && this.waiting.size) {
       const rows = this.base();
-      const occupied = new Set([
-        ...this.sending.keys(),
-        ...rows.filter((r) => executing(r.phase)).map((r) => r.account.uuid),
-      ]);
+      // A refresh can drop an account before its send settles. Count it until then.
+      let occupied = this.reservations.running + this.sending.size;
+      for (const row of rows) {
+        const active = row.topics?.filter(t => t.message.status !== "waiting_approval").length ?? 0;
+        occupied += Math.max(0, active - Number(this.sending.has(row.account.uuid)));
+      }
       for (const [id, { text, original, context, restoreDraft }] of this.waiting) {
         const current = contextOf(this.state, id);
         const row = rows.find((r) => r.account.uuid === id);
@@ -228,7 +308,7 @@ export class BoardQueue {
           row.account.authState !== "authenticated" ||
           // A pending approval still owns this account, but not a dispatch slot.
           busy(row.phase) ||
-          occupied.has(id) ||
+          this.sending.has(id) ||
           current.some((item, i) => item !== context[i])
         ) {
           this.waiting.delete(id);
@@ -236,8 +316,9 @@ export class BoardQueue {
           this.errors.set(id, "账号或对话已变，未派发。请检查后再试。");
           continue;
         }
-        if (occupied.size >= this.limit) break;
-        occupied.add(id);
+        if (row.hold) continue;
+        if (occupied >= this.max) break;
+        occupied++;
         this.waiting.delete(id);
         this.sending.set(id, { text, original });
         void this.dispatch(id, text, original, context, restoreDraft);
@@ -253,7 +334,7 @@ export class BoardQueue {
     restoreDraft: boolean,
   ) {
     try {
-      const state = await this.transport.send(id, text, context);
+      const state = await this.transport.send(id, text, context, original);
       this.sending.delete(id);
       this.update(state);
     } catch (err) {

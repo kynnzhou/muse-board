@@ -13,7 +13,8 @@
     // Keep the document marker when a policy change reinstalls this watcher.
     documentStart: previous?.documentStart ?? Math.trunc(performance.timeOrigin || Date.now()),
     get displayStatus() {
-      if (!state.phase || !inBackground) return state.status;
+      if (!inBackground) return state.status;
+      if (!state.phase) return state.status === 'waiting' && idleSince ? 'idleWatching' : state.status;
       if (state.status === 'waiting' && state.connected) return 'checkingConnection';
       if (state.status === 'disconnected' && !cooling) return state.status;
       if (['waiting', 'cooldown', 'disconnected', 'refreshFailed'].includes(state.status)) return state.phase;
@@ -253,13 +254,15 @@
   let lastPulse = 0, lastWake = 0, disconnectedSince = 0, wakeRequested = false;
   let lastOpen = 0, openAttempts = 0;
   let loadingSince = 0, firstPanelReady = false, startupRetry = true, nudged = false, inBackground = false;
-  const panelTimeout = 20000;
+  const panelTimeout = 20000, selectedTimeout = 30000;
+  let selectedRetry = false;
   let triedReopen = false, idleReopened = false, cooling = false;
-  let idleSince = 0, idleCheck = 0, idleSnapshot;
+  let idleSince = 0, idleCheck = 0, idleSnapshot, idleNudged = false;
   const idleTimeout = 60000, idleGrace = 30000;
   function resetIdle() {
     idleSince = idleCheck = 0;
     idleSnapshot = undefined;
+    idleNudged = false;
     idleReopened = false;
   }
   // This comparison stays in the page. Never persist or transmit panel text.
@@ -267,12 +270,17 @@
     const root = panelRoot(group);
     if (!root) return null;
     // Relative ages in completed receipts change even on a frozen connection.
-    const text = root.innerText.replace(/((?:已允许|已批准|已拒绝|已接受|已过期|已撤销)\s*[·•]\s*)(?:刚刚|\d+\s*(?:秒|分钟|小时|天)前)/g, '$1');
+    const text = root.innerText.replace(/((?:已允许(?:一次|本次会话|这项任务)?|已批准|已拒绝|已接受|已过期|已撤销|超时)\s*[·•]\s*)(?:刚刚|\d+\s*(?:秒|分钟|小时|天)前)/g, '$1');
     return tabName(group.active) + '\n' + text;
   }
   function checkIdle(group, now) {
     const snapshot = panelSnapshot(group);
-    if (snapshot === null || idleSnapshot !== snapshot || !idleSince) {
+    if (snapshot === null) {
+      resetIdle();
+      state.status = 'notReady';
+      return;
+    }
+    if (idleSnapshot !== snapshot || !idleSince) {
       const justReopened = idleReopened && !idleSince;
       resetIdle();
       idleReopened = justReopened;
@@ -297,12 +305,31 @@
     if (panel) return panel;
     // Some layouts use plain divs for the avatar, switcher and panel body.
     const next = group.box.nextElementSibling;
-    return next && !next.matches('main,form,article,[role="main"]') &&
-      !next.querySelector('textarea,[contenteditable],form,article,[role="log"],input') ? next : null;
+    const unrelated = 'main,form,article,[role="main"],textarea,[contenteditable],[role="log"],input';
+    if (next && !next.matches(unrelated) && !next.querySelector(unrelated)) return next;
+    // A wrapped switcher may have no direct sibling. Accept only a nearby,
+    // unambiguous receipts container, never fall back to the chat or document.
+    for (let row = group.box.parentElement, d = 0; row && d < 3; row = row.parentElement, d++) {
+      if (row.matches('body,#root,#app,' + unrelated)) break;
+      const body = row.nextElementSibling;
+      if (!body) continue;
+      if (body.matches(unrelated) || body.querySelector(unrelated) || body.closest(excludedContent + ',' + boundary)) break;
+      const receipt = '[aria-label="批准记录"],[aria-label="审批记录"]';
+      if (body.matches(receipt) || body.querySelectorAll(receipt).length === 1) return body;
+      break;
+    }
+    return null;
   }
   function inReviewPanel(el, group) {
     if (!group || el.closest('form,article,[role="log"],[role="feed"],[data-testid*="message" i],'+boundary)) return false;
     return panelRoot(group)?.contains(el) && (group.box.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+  }
+  function idlePlaceholder(group) {
+    if (!group || group.active !== group.button || !idle(avatarStatus(group))) return false;
+    const root = panelRoot(group);
+    const loader = '[aria-label="正在加载状态详情"]';
+    return Boolean(root && [root, ...root.querySelectorAll(loader)].some(el =>
+      el.matches(loader) && visible(el) && inReviewPanel(el, group)));
   }
   function panelMounted(group, panelOpen) {
     if (group && !panelOpen) return false;
@@ -344,6 +371,11 @@
     document.dispatchEvent(new Event('visibilitychange'));
     schedule();
   }
+  // Notify document listeners without targeting a control or moving the cursor.
+  function nudge() {
+    document.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, buttons: 0 }));
+    schedule();
+  }
   // Only report fixed reason codes to the host. Never return editor contents.
   const editor = 'textarea,[contenteditable]:not([contenteditable="false"]),[role="textbox"]';
   const editorArea = 'form,[data-testid*="composer" i],[class*="composer" i],[data-uploading="true"]';
@@ -358,6 +390,18 @@
     if (card.matches('[data-status="completed"],[data-status="approved"],[data-status="rejected"],[data-status="expired"]') ||
         /已允许|已批准|已拒绝|已过期|已撤销/.test(compact(card.innerText))) return false;
     return card.matches(inline + ',[data-approval-id]') || pending(card);
+  }
+  const chatHistory = '[aria-label="聊天消息"],[aria-label="聊天对话"],[role="log"],[data-testid*="message" i]';
+  function historyPreview(el) {
+    // A historical file tile may be busy before it gets an img/video element.
+    // Never exempt an entire conversation, composer, request or progress meter.
+    const tile = el.closest(controls);
+    if (!tile || !tile.closest(chatHistory) || tile.closest(boundary + ',' + editorArea + ',' + editor) ||
+        tile.querySelector('input,textarea,[contenteditable],'+boundary)) return false;
+    const name = (tile.getAttribute('aria-label') || tile.innerText || '').trim();
+    if (!name || name.length > 240 || /上传|发送中|生成中|处理中|upload|sending|generating/i.test(name)) return false;
+    if (/^打开(?:生成的图片|动画视频|图片|视频|音频|文件)/.test(name)) return true;
+    return /(?:^|[\s.])(?:md|pdf|docx?|xlsx?|pptx?|txt|csv|png|jpe?g|webp|mp4|mov|mp3|wav|zip)$/i.test(name);
   }
   function refreshBlock(group, foreground, panelOnly = false) {
     if (/^(正在|努力|工作中|思考中|生成中|处理中|执行中|发送中|上传中|Working|Thinking|Generating)/i.test(avatarStatus(group))) return 'holdTask';
@@ -387,6 +431,7 @@
       if (!visible(el)) continue;
       if (el.closest(editorArea + ',' + editor) || /上传|upload/i.test(el.getAttribute('aria-label') || '')) return 'holdUpload';
       if (el.matches('progress[value],[aria-valuenow]') && !el.closest('audio,video,' + passive)) return 'holdProgress';
+      if (historyPreview(el)) continue;
       if (el.closest('[aria-label="正在加载旁聊"],[aria-label="正在加载状态详情"]') &&
           !el.closest(boundary + ',article,[role="log"],[data-testid*="message" i]')) continue;
       if (inReviewPanel(el, group) || el.closest(passive + ',' + past + ',audio,video')) continue;
@@ -406,7 +451,11 @@
     const stalled = loadingSince && Date.now() - loadingSince >= panelTimeout && open &&
       !panelMounted(group, true) && !disconnected(status);
     if (startup) {
-      if (!startupRetry || firstPanelReady || !stalled) return false;
+      if (!stalled || foreground === inBackground) return false;
+      if (state.status === 'viewStalled') {
+        if (!foreground || !selectedRetry || !idlePlaceholder(group) || Date.now() - loadingSince < selectedTimeout) return false;
+        selectedRetry = false;
+      } else if (!startupRetry || firstPanelReady) return false;
       startupRetry = false;
     } else {
       if (foreground || !inBackground) return false;
@@ -543,13 +592,21 @@
       // Wait for actual approval content, even when the avatar says 空闲中.
       loadingSince ||= lastScan;
       const elapsed = lastScan - loadingSince;
-      if (!nudged && elapsed >= 8000 && lastScan - lastWake >= 8000) {
+      if (!nudged && elapsed >= 8000) {
         nudged = true;
-        wake();
+        if (lastScan - lastWake >= 8000) wake();
+        // Some views listen for movement, not focus. Notify the document once,
+        // without targeting a control, transferring focus or clicking anything.
+        if (idlePlaceholder(group) && !manualTab && !modal() && lastScan - lastInteraction >= 8000) {
+          nudge();
+        }
       }
       if (elapsed < panelTimeout) state.status = 'loadingPanel';
       else if (!firstPanelReady && startupRetry) state.status = refreshBlock(group, !inBackground) || 'stalled';
-      else if (!firstPanelReady && elapsed < idleTimeout + idleGrace) state.status = 'refreshFailed';
+      else if (elapsed >= selectedTimeout && idlePlaceholder(group) && (inBackground || selectedRetry)) {
+        state.status = refreshBlock(group, !inBackground) || (cooling ? 'cooldown' :
+          inBackground ? 'panelStalled' : 'viewStalled');
+      } else if (!firstPanelReady && elapsed < idleTimeout + idleGrace) state.status = 'refreshFailed';
       else if (!inBackground) state.status = 'holdForeground';
       else state.status = refreshBlock(group, false) || (cooling ? 'cooldown' : 'panelStalled');
     } else if (state.status === 'waiting' && watchIdle) {
@@ -581,10 +638,22 @@
     if (!idlePanel && (selected(activity) === 'true' || !activity.isConnected)) state.status = 'opening';
     schedule();
   }
+  // Only a fresh host pulse may nudge a parked, already mounted panel.
+  function nudgeIdle(now) {
+    if (!inBackground || cooling || idleNudged || !idleSince || now - idleSince < 8000 ||
+        manualTab || paused() || !['waiting', 'idleCheck', 'holdDraft'].includes(state.status)) return;
+    const group = reviewTabs();
+    if (!group || group.active !== group.button || !idle(avatarStatus(group)) ||
+        !panelMounted(group, true) || idleSnapshot !== panelSnapshot(group) || refreshBlock(group, false, true)) return;
+    idleNudged = true;
+    nudge();
+  }
   // The desktop host can drive a scan even if a hidden page throttles timers.
-  state.pulse = (background = false, missed = false, allowStartupRetry = true, cooldown = false, phase = '', allowIdlePanel = true) => {
+  state.pulse = (background = false, missed = false, allowStartupRetry = true, cooldown = false, phase = '', allowIdlePanel = true, allowSelected = true) => {
     state.phase = phase;
-    const changed = background !== inBackground || cooling !== cooldown;
+    const canRetry = !background && allowSelected;
+    const changed = background !== inBackground || cooling !== cooldown || selectedRetry !== canRetry;
+    selectedRetry = canRetry;
     cooling = cooldown;
     inBackground = background;
     startupRetry = startupRetry && allowStartupRetry;
@@ -597,6 +666,7 @@
       if (!paused() && now - lastWake >= 10000 && (resumed || wakeRequested ||
           (background && now - lastWake >= 60000 && now - lastInteraction >= 10000))) wake();
       if (changed || release || resumed || now - lastScan >= 1500) scan();
+      if (allowIdlePanel) nudgeIdle(now);
       // Only switch a mounted panel on a fresh native background check, never
       // from a delayed mutation observer that may still see the previous slot.
       if (allowIdlePanel && idleCheck && !cooling && ['idleCheck', 'holdDraft'].includes(state.status)) {

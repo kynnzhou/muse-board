@@ -1,5 +1,8 @@
 {
   "bundle": {
+    "windows": {
+      "nsis": { "languages": ["English", "SimpChinese"] }
+    },
     "resources": {
       "../scripts/windows/Diagnose.cmd": "Diagnose.cmd"
     }
