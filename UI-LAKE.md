@@ -12,3 +12,7 @@
 |更新、主题、设置|侧栏底部、标题栏|阻断未完成工作、拖动、系统主题|
 
 测试使用 Node 22 和 CHROME_PATH 指定的 Chromium。npm run build 后运行 node tests/lake.mjs。LAKE_BASELINE=1 生成旧版对照，MUSE_SHOTS 指向本机输出目录。使用虚构数据。Windows 需额外验证多档 DPI、拖动、窗口按钮和 WebView 遮挡，macOS 验证红绿灯和全屏，Linux 核对系统装饰。发布前用真实账号核对原话题、后台恢复和审批，观察长列表和多次切换资源占用。
+
+雾湖沿用系统降动效和应用性能模式。外观页可以切换动效强度和透明度。Ctrl/Cmd + K 打开搜索，方向键选择，Esc 关闭。图片查看器支持缩放、拖动和方向键切换。
+
+设置 LAKE_STRESS=1 后运行同一测试，验证中英文窄窗口、按需加载与重复切页。LAKE_ROUNDS 默认 50，可设为 500。LAKE_RETAIN_CONTROL=1 故意保留旧面板，预期会触发资源增长断言，仅用于校验检测逻辑。
