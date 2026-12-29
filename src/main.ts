@@ -1,4 +1,5 @@
 import { loadMediaUrl, rememberSize } from "./mediaResources";
+import { chatWindow } from "./chatWindow";
 /// <reference types="vite/client" />
 // Modified for Muse Board, 2026-12-26.
 import boardLogo from "./board/art/mark.png";
@@ -1731,6 +1732,11 @@ function utf8ToBase64(text: string): string {
 
 function autoResizeComposerTextarea(el: HTMLTextAreaElement | null): void {
   if (!el) return;
+  // Let supported WebViews size during layout instead of forcing it on each render.
+  if (CSS.supports("field-sizing", "content")) {
+    el.style.height = "";
+    return;
+  }
   el.style.height = "auto";
   const next = Math.min(Math.max(el.scrollHeight, 36), 132);
   el.style.height = `${next}px`;
@@ -3601,7 +3607,7 @@ function topbarLeftPadding(zoomPercent?: number): number {
   return Math.max(92, Math.ceil(28 + (54 + 10) / zoom));
 }
 
-function applyDesktopSidebarDom(animate = false): void {
+function applyDesktopSidebarDom(animate = false, listWidth = getEffectiveListWidth()): void {
   const shell = document.querySelector<HTMLElement>(".desktop-shell.wx-desktop");
   if (!shell) return;
   if (desktopLayoutAnimTimer !== null) {
@@ -3621,7 +3627,7 @@ function applyDesktopSidebarDom(animate = false): void {
   }
 
   const rw = getEffectiveRailWidth();
-  const lw = getEffectiveListWidth();
+  const lw = listWidth;
   const topbarPl = topbarLeftPadding(
     modal.kind === "settings" ? modal.uiZoomPercent : snapshot?.settings.uiZoomPercent,
   );
@@ -15437,6 +15443,7 @@ let earlierMessages: {
   messages: GroupChatMessage[];
   lastRecent: GroupChatMessage[];
 } | null = null;
+let chatBrowse = { owner: "", query: "", page: 0 };
 
 function getRecentMessagesForOwner(state: ManagerSnapshot, owner: string): GroupChatMessage[] {
   if (owner.startsWith("group:")) {
@@ -15498,17 +15505,40 @@ function chatPage(state: ManagerSnapshot, owner: string, recent: GroupChatMessag
     m.content.toLowerCase().includes(query) || (m.senderName ?? "").toLowerCase().includes(query);
   const messages = query ? recent.filter(matches) : recent;
   const history = query ? loaded.filter(matches) : loaded;
+  if (chatBrowse.owner !== owner || chatBrowse.query !== query) {
+    chatBrowse = { owner, query, page: 0 };
+  }
+  const scrollKey = owner.startsWith("direct:") ? owner.split(":").slice(0, 3).join(":") : owner;
+  if (!query && forceChatScrollBottomKeys.has(scrollKey)) chatBrowse.page = 0;
+  if (!query && pendingScrollMessageId && recent.some((message) => message.id === pendingScrollMessageId)) {
+    chatBrowse.page = 0;
+  }
+  const view = chatWindow(history, messages, Boolean(query), chatBrowse.page);
+  chatBrowse.page = view.page;
   return {
-    owner, messages, history, before,
+    owner, messages: view.recent, history: view.history, before,
+    page: view.page, maxPage: view.maxPage, searching: Boolean(query),
     visible: messages.length + history.length, total: recent.length + loaded.length,
   };
 }
 
-function renderHistory({ owner, before, history }: ReturnType<typeof chatPage>): string {
-  const button = before > 0
-    ? `<button class="mini-link-btn" type="button" data-history-owner="${escapeHtml(owner)}" data-history-before="${before}">${tHtml("加载更早的消息")}</button>`
+function renderChatHistoryNav({ owner, before, page, maxPage, searching }: ReturnType<typeof chatPage>): string {
+  const ownerAttr = escapeHtml(owner);
+  const older = page < maxPage
+    ? `<button class="mini-link-btn" type="button" data-chat-page="${page + 1}" data-chat-owner="${ownerAttr}">${tHtml(searching ? "较早的匹配" : "较早的消息")}</button>`
+    : before > 0
+      ? `<button class="mini-link-btn" type="button" data-history-owner="${ownerAttr}" data-history-before="${before}">${tHtml("加载更早的消息")}</button>`
+      : "";
+  const newer = page > 0 ? `<button class="mini-link-btn" type="button" data-chat-page="${page - 1}" data-chat-owner="${ownerAttr}">${tHtml(searching ? "较新的匹配" : "较新的消息")}</button>` : "";
+  const latest = !searching && page > 1
+    ? `<button class="mini-link-btn" type="button" data-chat-page="0" data-chat-owner="${ownerAttr}">${tHtml("回到最新消息")}</button>`
     : "";
-  return button + history.map((message) => {
+  const status = searching && maxPage > 0 ? `<span class="chat-search-count">${tHtml("第 {0} / {1} 页", page + 1, maxPage + 1)}</span>` : "";
+  return older || newer || latest ? `<div class="chat-history-nav">${older}${newer}${latest}${status}</div>` : "";
+}
+
+function renderHistory({ owner, history }: ReturnType<typeof chatPage>): string {
+  return history.map((message) => {
     const name = message.role === "user" ? t("我") : message.senderName;
     const role = message.role === "user" ? "user" : "assistant";
     const content = message.noteActions?.length ? stripNoteActionBlocksForDisplay(message.content) : message.content;
@@ -15524,6 +15554,38 @@ function renderHistory({ owner, before, history }: ReturnType<typeof chatPage>):
   }).join("");
 }
 
+function renderChatPageChange(container: HTMLElement, patchGroup = true): void {
+  const key = container.dataset.chatScrollKey;
+  const group = patchGroup && snapshot && modal.kind === "none" && !imeComposing
+    ? snapshot.groupChats.find((entry) => `group:${entry.id}` === key) : undefined;
+  if (group && snapshot) {
+    const page = chatPage(snapshot, `group:${group.id}`, group.messages, groupSearchQuery.trim().toLowerCase());
+    container.innerHTML = renderGroupMessagesHtml(snapshot, group, computeGroupMemberAliasesForRender(snapshot, group), page);
+    const count = document.querySelector<HTMLElement>("#group-search-input")?.parentElement?.querySelector<HTMLElement>(".chat-search-count");
+    if (count) {
+      count.textContent = t("匹配 {0} / {1}", page.visible, page.total);
+      count.hidden = !groupSearchQuery.trim();
+    }
+    bindGroupMessageRegionEvents(snapshot, container);
+    hydrateCachedMediaElements();
+    bindChatMessageScrollTracking();
+  } else {
+    rerenderPreservingScroll();
+  }
+  if (!key || imeComposing) return;
+  const updated = document.querySelector<HTMLElement>(`[data-chat-scroll-key="${CSS.escape(key)}"]`);
+  if (updated) {
+    const latest = !chatBrowse.query && chatBrowse.page === 0;
+    setChatScrollTopProgrammatically(updated, latest ? updated.scrollHeight : 0, latest);
+  }
+}
+
+function renderChatSearchChange(patchMessages = false): void {
+  const container = document.querySelector<HTMLElement>(".group-messages[data-chat-scroll-key]");
+  if (container) renderChatPageChange(container, patchMessages);
+  else rerenderPreservingScroll();
+}
+
 async function loadHistory(button: HTMLButtonElement): Promise<void> {
   const owner = button.dataset.historyOwner;
   const before = Number(button.dataset.historyBefore);
@@ -15537,9 +15599,6 @@ async function loadHistory(button: HTMLButtonElement): Promise<void> {
     if (!button.isConnected || !page.length) return;
     const curStart = snapshot?.historyStarts?.[owner] ?? 0;
     const curRecent = snapshot ? getRecentMessagesForOwner(snapshot, owner) : [];
-    const height = container.scrollHeight;
-    const top = container.scrollTop;
-    const key = container.dataset.chatScrollKey!;
     if (earlierMessages?.owner === owner && earlierMessages.from === before) {
       earlierMessages = {
         ...earlierMessages,
@@ -15564,9 +15623,8 @@ async function loadHistory(button: HTMLButtonElement): Promise<void> {
     } else {
       return;
     }
-    rerenderPreservingScroll();
-    const updated = document.querySelector<HTMLElement>(`[data-chat-scroll-key="${CSS.escape(key)}"]`);
-    if (updated) setChatScrollTopProgrammatically(updated, top + updated.scrollHeight - height, false);
+    if (chatBrowse.owner === owner && !chatBrowse.query) chatBrowse.page++;
+    renderChatPageChange(container);
   } catch (error) {
     showInlineNotice(String(error));
   } finally {
@@ -15835,7 +15893,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       }
       ${cfg.drawerHtml ?? ""}
       ${cueStageError ? `<div class="update-error-box cue-direct-err" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
-      <div class="group-messages" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${renderHistory(page)}${msgsHtml}</div>
+      <div class="group-messages" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${renderChatHistoryNav(page)}${renderHistory(page)}${msgsHtml}</div>
       <div class="group-composer cue-direct-composer">
         <input id="direct-file-input" type="file" multiple hidden />
         <div id="direct-slash-menu" class="group-mention-menu slash-menu" hidden></div>
@@ -17581,8 +17639,9 @@ function bindReviewSources(root: ParentNode) {
       if (!id || !snapshot || modal.kind !== "none") return;
       const group = resolveEffectiveActiveGroup(snapshot);
       if (!group?.messages.some((m) => m.id === id)) return;
-      if (groupSearchQuery) {
+      if (groupSearchQuery || chatBrowse.page > 0) {
         groupSearchQuery = "";
+        chatBrowse.page = 0;
         render();
       }
       const row = document.querySelector<HTMLElement>(`.group-msg[data-msg-id="${CSS.escape(id)}"]`);
@@ -17607,7 +17666,7 @@ function renderGroupMessagesHtml(
     groupAliasCounts.set(k, (groupAliasCounts.get(k) ?? 0) + 1);
   }
   let prevGroupMsgMs: number | null = null;
-  return renderHistory(page) + (activeGroup.messages.length === 0
+  return renderChatHistoryNav(page) + renderHistory(page) + (activeGroup.messages.length === 0
     ? `
       <div class="group-empty-chat">
         <div class="group-empty-title">${tHtml("群聊已就绪")}</div>
@@ -18252,7 +18311,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         groupSearchOpen
           ? `<div class="chat-search-bar">
               <input id="group-search-input" class="chat-search-input" placeholder="${tHtml("搜索当前群聊消息内容或成员名称…")}" value="${escapeHtml(groupSearchQuery)}" />
-              ${groupQ ? `<span class="chat-search-count">${tHtml("匹配 {0} / {1}", page.visible, page.total)}</span>` : ""}
+              <span class="chat-search-count" ${groupQ ? "" : "hidden"}>${tHtml("匹配 {0} / {1}", page.visible, page.total)}</span>
               <button id="group-search-clear-btn" class="mini-link-btn" type="button">${tHtml("关闭")}</button>
             </div>`
           : ""
@@ -18454,6 +18513,8 @@ function render(): void {
   }
   document.documentElement.dataset.platform = snapshot.platform;
   document.documentElement.toggleAttribute("data-lake", lakeLayout && !isMobilePlatform(snapshot.platform));
+  // Read responsive shell dimensions before replacing its children.
+  const listWidth = getEffectiveListWidth();
   const sameModal = modal.kind !== "none" && modal.kind === lastRenderedModalKind;
   saveScrollPosition(sameModal);
 
@@ -18720,7 +18781,7 @@ function render(): void {
         ${renderModal(snapshot, provider)}
       </div>
     `;
-    applyDesktopSidebarDom(false);
+    applyDesktopSidebarDom(false, listWidth);
     syncDesktopLeftPaneWidthToBackend(false);
   }
 
@@ -21583,7 +21644,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (!groupSearchOpen) {
       groupSearchQuery = "";
     }
-    rerenderPreservingScroll();
+    renderChatSearchChange();
     if (groupSearchOpen) {
       document.querySelector<HTMLInputElement>("#group-search-input")?.focus();
     }
@@ -21591,13 +21652,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector<HTMLInputElement>("#group-search-input")?.addEventListener("input", (ev) => {
     groupSearchQuery = (ev.currentTarget as HTMLInputElement).value;
-    rerenderPreservingScroll();
+    renderChatSearchChange(true);
   });
 
   document.querySelector("#group-search-clear-btn")?.addEventListener("click", () => {
     groupSearchOpen = false;
     groupSearchQuery = "";
-    rerenderPreservingScroll();
+    renderChatSearchChange();
   });
 
   document.querySelector("#group-export-md-btn")?.addEventListener("click", () => {
@@ -25859,19 +25920,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!directSearchOpen) {
         directSearchQuery = "";
       }
-      rerenderPreservingScroll();
+      renderChatSearchChange();
       if (directSearchOpen) {
         document.querySelector<HTMLInputElement>("#direct-search-input")?.focus();
       }
     });
     document.querySelector<HTMLInputElement>("#direct-search-input")?.addEventListener("input", (ev) => {
       directSearchQuery = (ev.currentTarget as HTMLInputElement).value;
-      rerenderPreservingScroll();
+      renderChatSearchChange();
     });
     document.querySelector("#direct-search-clear-btn")?.addEventListener("click", () => {
       directSearchOpen = false;
       directSearchQuery = "";
-      rerenderPreservingScroll();
+      renderChatSearchChange();
     });
     document.querySelector("#direct-export-md-btn")?.addEventListener("click", () => {
       const chat = (state.cueDirectChats ?? []).find(
@@ -32146,6 +32207,8 @@ async function bootstrap(): Promise<void> {
     const body = container.querySelector<HTMLElement>(
       `.group-msg[data-msg-id="${CSS.escape(id)}"] .group-msg-text`
     );
+    // Streaming recent messages must not repaint an older history page.
+    if (!body && chatBrowse.page > 0 && !chatBrowse.query) return;
     if (!body || (group ? groupSearchQuery : directSearchQuery)) {
       if (imeComposing) pendingRenderAfterComposition = true;
       else rerenderPreservingScroll();
@@ -32614,6 +32677,15 @@ async function bootstrap(): Promise<void> {
     const historyButton = target?.closest<HTMLButtonElement>("button[data-history-owner]");
     if (historyButton) {
       void loadHistory(historyButton);
+      return;
+    }
+    const chatPageButton = target?.closest<HTMLButtonElement>("button[data-chat-page]");
+    if (chatPageButton) {
+      const container = chatPageButton.closest<HTMLElement>("[data-chat-scroll-key]");
+      if (container && chatPageButton.dataset.chatOwner === chatBrowse.owner) {
+        chatBrowse.page = Number(chatPageButton.dataset.chatPage);
+        renderChatPageChange(container);
+      }
       return;
     }
     const insertWfBtn = target?.closest<HTMLButtonElement>("button[data-insert-workflow-prompt]");
