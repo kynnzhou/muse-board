@@ -801,17 +801,15 @@
   flex: none;
   color: var(--mb-muted);
 }
-.mb-meter {
+.mb-panel .mb-meter {
+  width: 100%;
+  height: 5px;
+  display: block;
+  overflow: hidden;
   border-radius: 5px;
   background: var(--mb-wash);
   margin-bottom: 18px;
-  height: 5px;
-}
-.mb-meter i {
-  display: block;
-  border-radius: 5px;
-  background: var(--mb-blue);
-  height: 100%;
+  fill: var(--mb-blue);
 }
 .mb-panel .mb-detail-body section {
   border-top: 1px solid var(--mb-stroke);

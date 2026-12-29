@@ -229,6 +229,8 @@ export const english = {
   "⚡ 纯原生协议": "⚡ Direct protocol",
   "⚡ 轻量原生协议": "⚡ Lightweight chat",
   "网页隔离模式": "Isolated web mode",
+  "套餐额度": "Plan quota",
+  "剩余 {0}%": "{0}% left",
   "额度与套餐": "Quota and plan",
   "可用额度": "Quota available",
   "状态": "Status",

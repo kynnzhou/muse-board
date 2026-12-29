@@ -1091,6 +1091,7 @@ pub(crate) async fn auto_resolve_protocol_approvals(
 #[derive(Default)]
 struct ReviewRecovery {
   startup_done: bool,
+  selected_reload_used: bool,
   reload_after: u64,
   attempts: u8,
   requested_document: Option<u64>,
@@ -1101,8 +1102,11 @@ struct ReviewRecovery {
 #[cfg(desktop)]
 impl ReviewRecovery {
   fn request(&mut self, status: &str, background: bool, now: u64) -> Option<bool> {
+    // One guarded foreground reload per selection, even across navigation.
+    if background { self.selected_reload_used = false; }
     let startup = match status {
-      "stalled" if !self.startup_done => true,
+      "stalled" if !self.startup_done && !self.selected_reload_used => true,
+      "viewStalled" if !background && !self.selected_reload_used => true,
       "disconnected" | "panelStalled" | "idleStalled" if background => false,
       "waiting" | "submitted" | "manual" | "choices" | "unmatched" | "idleCheck" => {
         self.startup_done = true;
@@ -1115,11 +1119,12 @@ impl ReviewRecovery {
 
   // Even a true callback only means reload() was called. It can be cancelled,
   // or the callback itself can disappear during a successful navigation.
-  fn attempted(&mut self, now: u64, document: u64, refused: bool) {
+  fn attempted(&mut self, now: u64, document: u64, refused: bool, foreground: bool) {
     if refused {
       self.reload_after = now + 12_000;
       return;
     }
+    self.selected_reload_used = foreground;
     self.requested_document = Some(document);
     self.connected_since = None;
     self.attempts = self.attempts.saturating_add(1).min(3);
@@ -3434,13 +3439,14 @@ impl SessionManager {
           let next_reload = Arc::clone(&next_reload);
           tauri::async_runtime::spawn(async move {
             let missed = probe.missed;
-            let allow_startup = !probe.recovery.startup_done;
+            let allow_selected = !probe.recovery.selected_reload_used;
+            let allow_startup = !probe.recovery.startup_done && (background || allow_selected);
             let now = now_ms();
             let cooling = now < probe.recovery.reload_after;
             let phase = probe.recovery.phase(now);
             let js = format!(r#"(() => {{
               const s = window.__museBoardReview;
-              if (!s?.pulse?.({background}, {missed}, {allow_startup}, {cooling}, '{phase}', {allow_idle_panel})) return JSON.stringify(false);
+              if (!s?.pulse?.({background}, {missed}, {allow_startup}, {cooling}, '{phase}', {allow_idle_panel}, {allow_selected})) return JSON.stringify(false);
               return JSON.stringify([s.status, s.revision, s.documentStart, s.connected === true]);
             }})()"#);
             let response = Self::eval_json_callback(&wv, &js).await;
@@ -3485,7 +3491,7 @@ impl SessionManager {
             let js = format!("JSON.stringify(window.__museBoardReview?.recover?.({revision}, {}, {startup}, {foreground}) === true)", now + 2000);
             drop(locked);
             let refused = Self::eval_json_callback(&wv, &js).await == Some(serde_json::Value::Bool(false));
-            probe.recovery.attempted(now, document, refused);
+            probe.recovery.attempted(now, document, refused, foreground);
           });
         }
         if let Some(account) = cold {
@@ -3524,8 +3530,8 @@ impl SessionManager {
     let status = match result[0].as_str() {
       Some(s @ ("starting" | "off" | "paused" | "waiting" | "expanding" | "unmatched" |
         "opening" | "waking" | "disconnected" | "notReady" | "browsing" |
-        "loadingPanel" | "stalled" | "refreshing" | "refreshFailed" |
-        "idleCheck" | "idleStalled" | "panelStalled" | "cooldown" | "verifyingReload" | "checkingConnection" |
+        "loadingPanel" | "stalled" | "viewStalled" | "refreshing" | "refreshFailed" |
+        "idleWatching" | "idleCheck" | "idleStalled" | "panelStalled" | "cooldown" | "verifyingReload" | "checkingConnection" |
         "holdForeground" | "holdRecent" | "holdDialog" | "holdTask" | "holdUpload" |
         "holdDraft" | "holdRequest" | "holdProgress" |
         "choices" | "manual" | "manualPayment" | "submitted" | "missing" | "error")) => s,

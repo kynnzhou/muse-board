@@ -128,9 +128,12 @@ try {
   await layoutOK();
   await page.locator("#desktop-search-input").focus();
   for (const [status, label, hint] of [
+    ["idleWatching", "空闲监听中", "8 秒"],
     ["idleCheck", "空闲唤醒中", "30 秒"],
     ["idleStalled", "空闲等待刷新", "错峰刷新"],
     ["panelStalled", "批准页等待刷新", "未加载"],
+    ["viewStalled", "批准页准备刷新", "自动刷新一次"],
+    ["holdProgress", "网页仍在加载", "进度条"],
     ["verifyingReload", "正在核实刷新", "重新加载"],
     ["checkingConnection", "正在确认连接", "60 秒"],
     ["cooldown", "刷新冷却中", "10 分钟"],

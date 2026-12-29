@@ -2,6 +2,7 @@ import { loadMediaUrl, rememberSize } from "./mediaResources";
 import { chatWindow } from "./chatWindow";
 /// <reference types="vite/client" />
 // Modified for Muse Board, 2026-12-26.
+import { planUsage, quotaPercent } from "./board/quota";
 import boardLogo from "./board/art/mark.png";
 import { version as appVersion } from "../package.json";
 import { mountBoard, updateBoard, boardHasPendingWork } from "./board/mount";
@@ -4578,7 +4579,6 @@ interface SidebarQuotaSummary {
   wideText: string;
   narrowText: string;
   resetText: string;
-  title: string;
 }
 
 function formatCompactSidebarReset(raw: string | null): string {
@@ -4622,7 +4622,6 @@ function buildSidebarQuotaSummary(
       wideText: limitedLabel,
       narrowText: t("已限额"),
       resetText,
-      title: [acc.quotaText ? tBackend(acc.quotaText) : limitedLabel, d?.planSubtext ? tBackend(d.planSubtext) : ""].filter(Boolean).join(" · "),
     };
   }
 
@@ -4651,7 +4650,6 @@ function buildSidebarQuotaSummary(
         wideText,
         narrowText,
         resetText,
-        title: [acc.quotaText ? tBackend(acc.quotaText) : wideText, d.planSubtext ? tBackend(d.planSubtext) : ""].filter(Boolean).join(" · "),
       };
     }
 
@@ -4667,17 +4665,11 @@ function buildSidebarQuotaSummary(
         wideText: shortExtra,
         narrowText: extraPct !== null ? t("额外 {0}%", extraPct) : t("用额外"),
         resetText: formatCompactSidebarReset(d.extraSubtext ?? d.planSubtext ?? null),
-        title:
-          [
-            d.extraLabel ? tBackend(d.extraLabel) : "",
-            d.extraValue ? tBackend(d.extraValue) : "",
-            d.extraSubtext ? tBackend(d.extraSubtext) : "",
-          ].filter(Boolean).join(" · ") || shortExtra,
       };
     }
 
-    if (typeof d.planUsedPercent === "number") {
-      const usedPct = Math.max(0, Math.min(100, d.planUsedPercent));
+    const usedPct = planUsage(acc);
+    if (usedPct !== null) {
       const hasUsableExtra =
         Boolean(d.extraLabel || d.extraValue || d.extraUsedPercent !== null) &&
         !quotaState.extraDepleted;
@@ -4689,30 +4681,21 @@ function buildSidebarQuotaSummary(
         wideText,
         narrowText: `${usedPct}%`,
         resetText,
-        title: [acc.quotaText ? tBackend(acc.quotaText) : wideText, d.planSubtext ? tBackend(d.planSubtext) : ""].filter(Boolean).join(" · "),
       };
     }
 
     const parsedMain = tBackend(splitQuotaValue(d.planValue).main || acc.quotaText || "");
-    const pct =
-      typeof acc.quotaPercent === "number"
-        ? Math.max(0, Math.min(100, acc.quotaPercent))
-        : null;
+    const pct = acc.providerId === "muse" ? null : quotaPercent(acc.quotaPercent);
     return {
       tone,
       barPct: pct,
       wideText: parsedMain,
       narrowText: parsedMain,
       resetText,
-      title: [acc.quotaText ? tBackend(acc.quotaText) : parsedMain, d.planSubtext ? tBackend(d.planSubtext) : ""].filter(Boolean).join(" · "),
     };
   }
 
-  const remPct =
-    typeof acc.quotaPercent === "number"
-      ? Math.max(0, Math.min(100, acc.quotaPercent))
-      : null;
-  const usedBar = remPct !== null ? Math.max(0, Math.min(100, 100 - remPct)) : null;
+  const usedBar = planUsage(acc);
   const text =
     (acc.quotaText ? tBackend(acc.quotaText.trim()) : "") || (usedBar !== null ? t("已用 {0}%", usedBar) : "");
   if (!text) return null;
@@ -4722,7 +4705,6 @@ function buildSidebarQuotaSummary(
     wideText: text,
     narrowText: usedBar !== null ? `${usedBar}%` : text,
     resetText: "",
-    title: text,
   };
 }
 
@@ -4730,13 +4712,14 @@ function renderSidebarQuotaStrip(acc: AccountRecord, summary: SidebarQuotaSummar
   if (!summary) return "";
   const barHtml =
     summary.barPct !== null
-      ? `<span class="wx-quota-bar ${summary.tone}"><i style="width:${summary.barPct}%"></i></span>`
+      ? `<svg class="wx-quota-bar ${summary.tone}" aria-hidden="true" width="38" height="4"><rect width="${summary.barPct}%" height="100%" rx="2" /></svg>`
       : "";
   const resetHtml = summary.resetText
     ? `<span class="wx-quota-reset">${escapeHtml(summary.resetText)}</span>`
     : "";
+  const hoverAttrs = acc.providerId === "muse" ? "" : ` data-quota-hover-provider="${escapeHtml(acc.providerId)}" data-quota-hover-uuid="${escapeHtml(acc.uuid)}"`;
   return `
-    <div class="wx-quota-strip ${summary.tone}" data-quota-hover-provider="${escapeHtml(acc.providerId)}" data-quota-hover-uuid="${escapeHtml(acc.uuid)}">
+    <div class="wx-quota-strip ${summary.tone}"${hoverAttrs}>
       ${barHtml}
       <span class="wx-quota-text wx-quota-text-wide">${escapeHtml(summary.wideText)}</span>
       <span class="wx-quota-text wx-quota-text-narrow">${escapeHtml(summary.narrowText)}</span>
@@ -6021,7 +6004,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       const q = sidebarQuota;
       const used = q?.tone === "limited" ? "已限额" : q?.tone === "extra" ? q.narrowText :
         q?.barPct != null ? `已用 ${Math.round(q.barPct)}%` : q?.narrowText.split(" · ")[0];
-      const hint = [acc.alias, acc.groupName, lightweight ? "协议对话" : "网页会话", presence.label, pageErrInfo.text, ipRisk?.tooltip].filter(Boolean).join(" · ");
+      const hint = [pageErrInfo.text, ipRisk?.tooltip].filter(Boolean).join(" · ");
       entries.push({ id, pinned, active, orderRank: 1, timeMs, activityMs,
         html: `<div class="wx-chat-row mb-session ${active ? 'active' : ''} ${isSelected ? 'is-selected' : ''} ${pinned ? 'pinned' : ''} ${switching ? 'switching' : ''}" data-provider-id="muse" data-switch-uuid="${uuid}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? '1' : '0'}" ${canDragChatRow(pinned) ? 'draggable="true"' : ''}>
           <button class="wx-row-select-check ${isSelected ? 'checked' : ''}" data-chat-select-key="${escapeHtml(selKey)}" type="button" aria-label="选择账号" aria-pressed="${isSelected}"></button>
@@ -6031,7 +6014,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
               <span class="mb-name-line"><b>${alias}</b>${pinned ? pinIcon : ''}</span>
               <span class="mb-signal" data-tone="${issue ? 'error' : ''}" ${watch ? `data-muse-watch="${uuid}"` : ''}>${status}</span>
             </span>
-            ${used ? `<span class="mb-usage ${q?.tone}" data-quota-hover-provider="muse" data-quota-hover-uuid="${uuid}" title="${escapeHtml(q?.title ?? '')}">${escapeHtml(used)}</span>` : ''}
+            ${used ? `<span class="mb-usage ${q?.tone}">${escapeHtml(used)}</span>` : ''}
           </button>
           <span class="mb-tools">
             <button type="button" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? '取消置顶' : '置顶会话'}">${pinIcon}</button>
@@ -6975,8 +6958,11 @@ function renderDesktopDetailDrawer(
         (acc.authState === "authenticated" || Boolean(acc.lightweightChat));
 
   const accountEmail = resolveAccountEmail(acc);
+  const muse = acc.providerId === "muse";
+  const statusReset = !muse && presence.resetText ? " (" + presence.resetText + ")" : "";
+  const usage = planUsage(acc);
   return `
-    <aside class="wx-detail-drawer">
+    <aside class="wx-detail-drawer${muse ? " mb-account-drawer" : ""}">
       ${closeHeader}
       <div class="wx-drawer-body">
         <div class="wx-drawer-card">
@@ -6985,14 +6971,16 @@ function renderDesktopDetailDrawer(
             <span class="wx-brand-tag">${escapeHtml(prov ? localizeProviderShortName(prov) : acc.providerId)}</span>
           </div>
           ${accountEmail ? `<div class="wx-drawer-kv"><span>${tHtml("账号邮箱")}</span><strong title="${escapeHtml(accountEmail)}">${escapeHtml(accountEmail)}</strong></div>` : ""}
-          <div class="wx-drawer-kv"><span>${tHtml("运行模式")}</span><strong>${acc.providerId === "cue" || acc.providerId === "dot" || acc.providerId === "gemini" ? t("⚡ 纯原生协议") : lightweight ? t("⚡ 轻量原生协议") : t("网页隔离模式")}</strong></div>
-          <div class="wx-drawer-kv"><span>${tHtml("账号状态")}</span><strong class="${presence.state === "offline" || presence.state === "limited" ? "text-warn" : ""}" title="${escapeHtml(`${presence.label}${presence.resetText ? ` (${presence.resetText})` : ""}`)}">${escapeHtml(presence.label)}${presence.resetText ? ` (${escapeHtml(presence.resetText)})` : ""}</strong></div>
+          ${muse ? "" : `<div class="wx-drawer-kv"><span>${tHtml("运行模式")}</span><strong>${acc.providerId === "cue" || acc.providerId === "dot" || acc.providerId === "gemini" ? t("⚡ 纯原生协议") : lightweight ? t("⚡ 轻量原生协议") : t("网页隔离模式")}</strong></div>`}
+          <div class="wx-drawer-kv"><span>${tHtml("账号状态")}</span><strong class="${presence.state === "offline" || presence.state === "limited" ? "text-warn" : ""}" title="${escapeHtml(presence.label + statusReset)}">${escapeHtml(presence.label + statusReset)}</strong></div>
           ${isAccountVideoCooled(acc) && acc.videoQuotaCooldownUntilMs ? `<div class="wx-drawer-kv"><span>${tHtml("视频额度状态")}</span><strong class="text-warn">${escapeHtml(t("冷却至 {0}", formatVideoCooldownUntil(acc.videoQuotaCooldownUntilMs)))}</strong></div>` : ""}
           ${cookieExp ? `<div class="wx-drawer-kv"><span>Cookie</span><strong class="${cookieExp.tone === "critical" || cookieExp.tone === "expired" ? "text-warn" : ""}" title="${escapeHtml(cookieExp.tooltip)}">${escapeHtml(cookieExp.shortText)}</strong></div>` : ""}
         </div>
 
         ${
-          acc.quotaDetail
+          muse && (acc.quotaDetail || usage !== null)
+            ? renderMuseQuotaCard(acc, quotaState.status, usage)
+            : acc.quotaDetail
             ? `<div class="wx-drawer-section-title">${tHtml("额度与套餐")}</div>
                <div class="wx-drawer-card">${renderQuotaDetailPanel(acc.quotaDetail, quotaState.status, quotaState.extraDepleted)}</div>`
             : acc.quotaText
@@ -7007,12 +6995,12 @@ function renderDesktopDetailDrawer(
           <div class="wx-drawer-kv"><span>${tHtml("伪装时区")}</span><strong title="${escapeHtml(acc.timezone || t("跟随系统"))}">${escapeHtml(acc.timezone || t("跟随系统"))}</strong></div>
         </div>
 
-        <div class="wx-drawer-section-title">${tHtml("快捷操作")}</div>
+        <div class="wx-drawer-section-title">${tHtml(muse ? "账号设置" : "快捷操作")}</div>
         <div class="wx-drawer-actions">
-          <button class="wx-drawer-btn" data-desktop-pin-id="${escapeHtml(pinId)}" type="button">${desktopPinnedIds.has(pinId) ? t("取消置顶") : t("置顶该账号")}</button>
+          ${muse ? "" : `<button class="wx-drawer-btn" data-desktop-pin-id="${escapeHtml(pinId)}" type="button">${desktopPinnedIds.has(pinId) ? t("取消置顶") : t("置顶该账号")}</button>`}
           <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("编辑名称 / 代理 / Cookie")}</button>
           ${
-            canToggleLightweight
+            !muse && canToggleLightweight
               ? `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-toggle-lightweight-uuid="${escapeHtml(acc.uuid)}" data-lightweight-enabled="${lightweight ? "1" : "0"}" type="button">${lightweight ? t("切换网页隔离模式") : t("切换轻量原生对话")}</button>`
               : ""
           }
@@ -7022,7 +7010,7 @@ function renderDesktopDetailDrawer(
               ? `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-copy-cookie-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("复制 Cookie")}</button>`
               : ""
           }
-          <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("刷新账号页面")}</button>
+          ${muse && !lightweight ? "" : `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("刷新账号页面")}</button>`}
           <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-relogin-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("清理会话并重登")}</button>
           ${isAccountVideoCooled(acc) ? `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-clear-video-cooldown="${escapeHtml(acc.uuid)}" type="button">${tHtml("解除视频冷却")}</button>` : ""}
           ${
@@ -8418,23 +8406,49 @@ function formatCookieExpiry(acc: AccountRecord): CookieExpiryDisplay | null {
   return null;
 }
 
+// SVG geometry stays proportional when the packaged WebView blocks inline styles.
+function renderQuotaMeter(used: number, status: QuotaStatus, label: string): string {
+  return `<svg class="quota-bar-track ${status}" role="meter" aria-label="${escapeHtml(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${used}" width="100%" height="6">
+    <rect class="quota-bar-fill ${status}" width="${used}%" height="100%" />
+  </svg>`;
+}
+
+function renderMuseQuotaCard(acc: AccountRecord, status: QuotaStatus, used: number | null): string {
+  const d = acc.quotaDetail;
+  const plan = tBackend(d?.planLabel || t("套餐额度"));
+  const reset = formatShortResetText(d?.planSubtext ?? null);
+  const extra = quotaPercent(d?.extraUsedPercent);
+  const extraValue = splitQuotaValue(d?.extraValue ?? "");
+  const extraText = extra === null ? tBackend(extraValue.main) : t("已用 {0}%", extra);
+  // Keep any balance note with the top-up, independent of the main plan.
+  const balance = extraValue.note || (extra !== null && /剩余|remaining|left/i.test(extraValue.main) ? extraValue.main : "");
+  return `<div class="wx-drawer-section-title">${tHtml("额度与套餐")}</div>
+    <div class="wx-drawer-card mb-plan">
+      <div class="mb-plan-line"><strong>${escapeHtml(plan)}</strong>
+        <span class="quota-val ${status}">${used === null ? escapeHtml(tBackend(d?.planValue || acc.quotaText || "")) : tHtml("已用 {0}%", used)}</span>
+      </div>
+      ${used === null ? "" : renderQuotaMeter(used, status, plan)}
+      ${used !== null || reset ? `<div class="mb-plan-line mb-plan-meta">
+        ${used !== null ? `<span>${tHtml("剩余 {0}%", 100 - used)}</span>` : ""}
+        ${reset ? `<span>${escapeHtml(reset)}</span>` : ""}
+      </div>` : ""}
+      ${extraText || balance ? `<div class="mb-plan-extra">
+        <div class="mb-plan-line"><strong title="${escapeHtml(tBackend(d?.extraLabel || ""))}">${tHtml("额外额度")}</strong><span>${escapeHtml(extraText)}</span></div>
+        ${balance ? `<div class="mb-plan-meta">${escapeHtml(tBackend(balance))}</div>` : ""}
+      </div>` : ""}
+    </div>`;
+}
+
 function renderQuotaDetailPanel(
   detail: QuotaDetail,
   status: QuotaStatus,
   extraDepleted: boolean
 ): string {
-  const shortVal =
-    typeof detail.planUsedPercent === "number"
-      ? `${detail.planUsedPercent}%`
-      : tBackend(splitQuotaValue(detail.planValue).main);
-  const clamped =
-    typeof detail.planUsedPercent === "number"
-      ? Math.max(0, Math.min(100, detail.planUsedPercent))
-      : null;
-  const barHtml =
-    clamped !== null
-      ? `<div class="quota-bar-track ${status}"><div class="quota-bar-fill ${status} ${clamped > 0 ? "has-fill" : ""}" style="width:${clamped}%"></div></div>`
-      : `<div class="quota-compact-spacer"></div>`;
+  const clamped = quotaPercent(detail.planUsedPercent);
+  const shortVal = clamped === null ? tBackend(splitQuotaValue(detail.planValue).main) : t("已用 {0}%", clamped);
+  const barHtml = clamped === null
+    ? '<div class="quota-compact-spacer"></div>'
+    : renderQuotaMeter(clamped, status, tBackend(detail.planLabel));
 
   const rawReset = tBackend(detail.planSubtext ?? "");
   const shortReset = formatShortResetText(detail.planSubtext ?? null);
@@ -33193,7 +33207,10 @@ async function bootstrap(): Promise<void> {
       row?.querySelector<HTMLElement>(
         "[data-quota-hover-provider][data-quota-hover-uuid]"
       ) ?? null;
-    if (!row || !strip) return;
+    if (!row || !strip) {
+      if (activeQuotaHoverKey || pendingQuotaHoverKey) hideQuotaHoverPopover();
+      return;
+    }
     const providerId = strip.dataset.quotaHoverProvider ?? "";
     const uuid = strip.dataset.quotaHoverUuid ?? "";
     if (!providerId || !uuid) return;
