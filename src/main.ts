@@ -56,8 +56,9 @@ if (typeof window !== "undefined") {
 }
 import "./styles.css";
 import "./board/shell.css";
-import { preference, remember } from "./board/LakeShell";
+import { applyLakeOptions, lakeOptionsHtml, preference, remember } from "./board/LakeShell";
 let lakeLayout = preference("layout") === "lake";
+applyLakeOptions();
 let lakeOverlay = false;
 const editedSettings = new WeakSet<object>();
 import { reviewStatus, currentSummary, reviewSources, reviewRoot, reviewDelivery } from "./board/group-review";
@@ -10480,6 +10481,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     `;
 
     const appearanceTabHtml = `
+      ${lakeLayout && !isMobile ? lakeOptionsHtml() : ""}
       ${isMobile ? "" : `<div class="appearance-section"><div class="appearance-row-head">
         <div class="appearance-title">${getLanguage() === "en" ? "Desktop layout" : "桌面布局"}</div>
         <div class="appearance-seg" role="group">
@@ -19675,6 +19677,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       lightweightChat: Boolean(acc.lightweightChat),
     });
   }
+  document.querySelectorAll<HTMLButtonElement>("[data-lake-option]").forEach(button => {
+    button.onclick = () => {
+      remember(button.dataset.lakeOption!, button.value);
+      applyLakeOptions();
+      button.parentElement?.querySelectorAll("button").forEach(option => {
+        option.classList.toggle("active", button === option);
+        option.setAttribute("aria-pressed", String(button === option));
+      });
+    };
+  });
   document.querySelectorAll<HTMLElement>("[data-layout-lake]").forEach(button => {
     button.onclick = () => {
       lakeLayout = button.dataset.layoutLake === "true";

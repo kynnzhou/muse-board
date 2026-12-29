@@ -140,6 +140,10 @@ try {
       await page.locator('.aa-main').getByRole('button',{name:'技能',exact:true}).click(); await page.waitForSelector('.agent-skill');
       await nav('应用设置'); await page.waitForSelector('.settings-modal-card'); await snap('lake-settings');
       await page.locator('[data-settings-tab="appearance"]').click();
+      for (const [key,value] of [['motion','off'],['density','compact'],['surface','solid'],['motion','simple'],['motion','full'],['density','normal'],['surface','glass']]) {
+        await page.locator('[data-lake-option="'+key+'"][value="'+value+'"]').click();
+        assert.equal(await page.locator('html').getAttribute('data-lake-'+key),value);
+      }
       await page.locator('[data-layout-lake="false"]').click();
       await page.waitForSelector('.lake-shell',{state:'detached'});
       await page.locator('[data-layout-lake="true"]').click();

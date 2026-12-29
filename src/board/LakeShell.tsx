@@ -22,6 +22,26 @@ export const preference = (key: string) => {
 export function remember(key: string, value: string) {
   try { localStorage.setItem("muse.board." + key, value); } catch { /* Session only. */ }
 }
+const options = [
+  ["motion", "动效", "Motion", [["full", "完整", "Full"], ["simple", "简洁", "Simple"], ["off", "关闭", "Off"]]],
+  ["density", "布局密度", "Density", [["normal", "舒适", "Comfortable"], ["compact", "紧凑", "Compact"]]],
+  ["surface", "透明效果", "Transparency", [["glass", "标准", "Standard"], ["solid", "减少透明度", "Reduce"]]],
+] as const;
+export function applyLakeOptions() {
+  for (const [key,,,choices] of options) {
+    const value = preference(key);
+    document.documentElement.setAttribute("data-lake-" + key, choices.find(([id]) => id === value)?.[0] ?? choices[0][0]);
+  }
+}
+export function lakeOptionsHtml() {
+  return options.map(([key,zh,en,choices]) => {
+    const current = document.documentElement.getAttribute("data-lake-" + key);
+    return '<div class="appearance-section"><div class="appearance-row-head"><div class="appearance-title">' + text(zh,en) +
+      '</div><div class="appearance-seg" role="group" aria-label="' + text(zh,en) + '">' + choices.map(([id,cn,us]) =>
+        '<button type="button" class="appearance-seg-btn ' + (id === current ? 'active' : '') + '" data-lake-option="' + key + '" value="' + id + '" aria-pressed="' + (id === current) + '">' + text(cn,us) + '</button>'
+      ).join('') + '</div></div></div>';
+  }).join('');
+}
 const primary = [["任务工作台", LayoutDashboard], ["会话中心", MessageSquare], ["创作台", Clapperboard], ["素材库", Archive]] as const;
 const manage = [["员工", Contact], ["团队中心", BookOpen], ["账号管理", UsersRound], ["外部接入", KeyRound]] as const;
 const pages = [...primary, ...manage, ["任务记录", History], ["应用设置", Settings2]] as const;

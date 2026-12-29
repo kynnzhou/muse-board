@@ -228,3 +228,39 @@ html[data-lake] .mb-panel .lake-practice textarea {border:1px solid var(--mb-str
   html[data-lake] #app .settings-content-head,html[data-lake] #app .settings-content-footer {padding:9px 12px;}
   html[data-lake] #app .setting-row {flex-wrap:wrap;}
 }
+
+/* Keep the texture on the frame and preserve contrast on text and artwork. */
+html[data-lake] {
+  --lake-ease:cubic-bezier(.2,.75,.25,1);
+  --lake-shadow:0 10px 32px #12295110,0 1px 3px #12295112,0 0 0 1px #ffffff70;
+  --lake-hairline:inset 0 1px #ffffff9c;
+  --lake-lift:0 8px 20px #17366a14,0 2px 5px #17366a0c;
+  --lake-texture:repeating-linear-gradient(112deg,transparent 0 3px,#ffffff0a 3px 4px);
+}
+html[data-lake][data-theme=dark] {
+  --lake-shadow:0 12px 38px #040b1947,0 0 0 1px #ffffff12;
+  --lake-hairline:inset 0 1px #ffffff12;
+  --lake-lift:0 8px 24px #04091655;
+}
+html[data-lake] #app .desktop-shell.wx-desktop { background:var(--lake-texture),var(--lake-sky) !important; }
+html[data-lake] :is(.mb-panel:not(.demo),#app .wx-desktop > .inline-modal:has(.settings-modal-card)) { border-radius:18px; }
+html[data-lake] .lake-shell :is(.lake-search,nav button[aria-current]) { box-shadow:var(--lake-hairline),0 2px 6px #254a810b; }
+html[data-lake] :is(.lake-shell,.mb-panel,.settings-shell) { font-variant-numeric:tabular-nums; -webkit-font-smoothing:antialiased; }
+html[data-lake] .mb-panel .mb-btn,html[data-lake] .lake-shell button { border-radius:9px; }
+html[data-lake] .lake-actions .lake-search, html[data-lake] .lake-local { border-radius:12px; }
+html[data-lake] .mb-panel :is(textarea,select),html[data-lake] #app .wx-desktop .modal-card :is(.modal-input,textarea,select) { border-radius:10px; }
+html[data-lake] #app .settings-shell .appearance-row-head { flex-wrap:wrap; gap:8px; }
+html[data-lake][data-lake-density=compact] { --lake-top:48px; --lake-edge:8px; }
+html[data-lake][data-lake-density=compact] .lake-shell nav button { min-height:32px; }
+html[data-lake][data-lake-density=compact] .mb-panel .mb-main { --pad:16px; }
+html[data-lake][data-lake-density=compact] .mb-panel .mb-main .mb-heading { margin-block:12px 6px; }
+html[data-lake][data-lake-density=compact] .mb-panel .mb-grid { gap:10px; }
+html[data-lake][data-lake-density=compact] .mb-grid .mb-cover { height:68px; }
+html[data-lake][data-lake-density=compact] .mb-main .mb-list .lake-task { min-height:56px; padding:6px 12px; }
+html[data-lake][data-lake-density=compact] #app :is(.settings-tab-body,.group-messages) { padding-block:8px; }
+html[data-lake][data-lake-surface=solid] { --lake-texture:none; --lake-sky:var(--mb-pane); --lake-glaze:var(--mb-bg); --lake-pick:var(--mb-wash); }
+html[data-lake][data-lake-surface=solid] :is(.inline-modal,.modal-card,.group-composer,.glass-topbar,.lake-pop,.mb-dialog) { backdrop-filter:none !important; }
+html[data-lake][data-lake-motion=off] *,html[data-lake][data-lake-motion=off] *::before,html[data-lake][data-lake-motion=off] *::after { transition:none !important; animation:none !important; scroll-behavior:auto !important; }
+@media (prefers-reduced-motion:reduce) {
+  html[data-lake] *,html[data-lake] *::before,html[data-lake] *::after { animation:none !important; transition:none !important; scroll-behavior:auto !important; }
+}
