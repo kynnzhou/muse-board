@@ -1,0 +1,32 @@
+.agent-skill {
+  display: grid;
+  gap: 10px;
+  padding: 16px 18px;
+  border: 1px solid var(--mb-stroke);
+  border-radius: 12px;
+  background: var(--mb-pane);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.agent-skill-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.agent-skill-row > svg {
+  color: var(--mb-blue);
+}
+.agent-skill [role="alert"] {
+  color: var(--mb-red);
+}
+.agent-skill [role="status"] {
+  color: var(--mb-green);
+}
+.agent-skill code {
+  display: block;
+  color: var(--mb-fg);
+  user-select: text;
+  -webkit-user-select: text;
+}

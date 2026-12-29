@@ -124,8 +124,10 @@ async function testDesktop(page, click, board) {
   await page.getByRole("button", { name: "确认派发" }).click();
   await page.waitForFunction(() => window.calls.length === 5);
   const calls = await page.evaluate(() => window.calls);
+  assert.equal(new Set(calls.map(c => c.boardReceipt.requestId)).size, 5);
+  for (const call of calls) assert.equal(call.boardReceipt.original, call.content);
   assert.deepEqual(
-    calls,
+    calls.map(({boardReceipt, ...request}) => request),
     Array.from({ length: 5 }, (_, i) => ({
       providerId: "muse",
       uuid: "row-" + i,
@@ -281,6 +283,9 @@ async function testReview(page, click) {
   await Promise.all([stale, notify("muse-web-review", "row-3")]);
   assert.equal(await page.evaluate(() => window.actions.length), 2);
   assert.deepEqual(await page.evaluate(() => window.calls), []);
+  await notify("workspace", null);
+  await page.getByRole("heading", {name:"任务中心"}).waitFor();
+  assert.equal(await page.evaluate(() => window.actions.length), 2);
   console.log(
     "Review count, notification routing and stale notification passed",
   );

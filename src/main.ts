@@ -592,7 +592,7 @@ const museNetDraftState: {
 };
 
 type ModalMode =
-  | { kind: "muse-board"; entry?: { account?: string } }
+  | { kind: "muse-board"; entry?: { account?: string; history?: boolean } }
   | { kind: "none" }
   | ({ kind: "add"; providerId: ProviderId } & AccountDraft)
   | ({ kind: "rename"; account: AccountRecord } & AccountDraft)
@@ -1786,6 +1786,60 @@ function renderComposerAttachTray(files: DirectDraftAttachment[], removeAttr: st
   return `<div class="composer-attach-tray">${cards}</div>`;
 }
 
+const archiving = new Set<string>();
+let failedArchive = "";
+
+function archiveButton(owner: string, messageId: string, cacheFile?: string | null, cls = "mini-btn"): string {
+  if (!cacheFile || !/^[\w-][\w.-]*$/.test(cacheFile) || cacheFile.includes("..") || isMobilePlatform(snapshot?.platform)) return "";
+  const key = JSON.stringify([owner, messageId, cacheFile]);
+  const pending = archiving.has(key);
+  const label = pending ? tHtml("保存中…") : failedArchive === key ? tHtml("重试归档") : tHtml("归档");
+  return `<button class="${cls}" type="button" data-asset-archive="${escapeHtml(key)}" ${pending ? "disabled" : ""}>${label}</button>`;
+}
+
+async function archiveAttachment(button: HTMLButtonElement): Promise<void> {
+  const key = button.dataset.assetArchive;
+  if (!snapshot || !key || archiving.has(key)) return;
+  // Resolve the original message again so an account switch cannot relabel a cached attachment.
+  const [owner, messageId, cacheFile] = JSON.parse(key) as [string, string, string];
+  const message = getRecentMessagesForOwner(snapshot, owner).find((m) => m.id === messageId)
+    ?? (earlierMessages?.owner === owner ? earlierMessages.messages.find((m) => m.id === messageId) : undefined);
+  const media = message?.media?.find((m) => m.localPath === cacheFile);
+  if (!message || !media) {
+    showInlineNotice(t("附件已变更，请重新打开会话。"));
+    return;
+  }
+  const [sourceKind, provider, uuid] = owner.split(":");
+  const sourceId = owner.slice(sourceKind.length + 1);
+  const group = sourceKind === "group" ? snapshot.groupChats.find((g) => g.id === sourceId) : undefined;
+  const rootId = message.role === "user" ? message.id : message.task?.userMsgId;
+  const taskId = rootId ? group?.taskCards?.find((card) => card.rootUserMsgId === rootId)?.id : undefined;
+  archiving.add(key);
+  button.disabled = true;
+  button.textContent = t("保存中…");
+  let notice: string;
+  try {
+    await invoke("board_workspace", {
+      action: "asset_archive",
+      args: {
+        sourceKind, sourceId, sourceMessageId: message.id, taskId, cacheFile,
+        providerId: sourceKind === "direct" ? provider : message.sender?.providerId ?? null,
+        accountUuid: sourceKind === "direct" ? uuid : message.sender?.uuid ?? null,
+        originalName: media.name?.trim() || t("附件"),
+        mimeType: media.mimeType || "application/octet-stream",
+      },
+    });
+    if (failedArchive === key) failedArchive = "";
+    notice = t("已保存到本机附件归档。");
+  } catch {
+    failedArchive = key;
+    notice = t("归档失败，请检查本机缓存和磁盘空间后重试。无需重发消息。");
+  } finally {
+    archiving.delete(key);
+  }
+  showInlineNotice(notice);
+}
+
 function renderMessageMediaHtml(
   mediaItems: Array<{
     kind: string;
@@ -1796,6 +1850,8 @@ function renderMessageMediaHtml(
     textPreview?: string | null;
     sizeBytes?: number | null;
   }>,
+  owner: string,
+  messageId: string,
   ctx?: { providerId?: string | null; accountUuid?: string | null; groupId?: string | null }
 ): string {
   if (!mediaItems || mediaItems.length === 0) return "";
@@ -1854,7 +1910,7 @@ function renderMessageMediaHtml(
             >${imgTag}</button>
             ${
               m.localPath
-                ? `<div class="group-media-doc-ops"><button class="mini-link-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${imgSaveLabel}</button>${imgFwd}</div>`
+                ? `<div class="group-media-doc-ops"><button class="mini-link-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${imgSaveLabel}</button>${archiveButton(owner, messageId, m.localPath, "mini-link-btn")}${imgFwd}</div>`
                 : canSaveRawUrl(m.url) || imgFwd
                   ? `<div class="group-media-doc-ops">${canSaveRawUrl(m.url) ? `<button class="mini-link-btn" ${saveMediaUrlAttrs(safeUrl, safeName, safeMime)} type="button">${imgSaveLabel}</button>` : ""}${imgFwd}</div>`
                   : ""
@@ -1883,6 +1939,7 @@ function renderMessageMediaHtml(
                     ? `<button class="mini-btn" ${saveMediaUrlAttrs(safeUrl, safeName, safeMime)} type="button">${videoSaveLabel}</button>`
                     : ""
               }
+              ${archiveButton(owner, messageId, m.localPath)}
               ${forwardBtnHtml("mini-btn")}
               ${!m.localPath && isSafeExternalHttpUrl(m.url) ? `<a class="mini-btn" href="${safeUrl}" target="_blank" rel="noopener noreferrer">${tHtml("打开链接")}</a>` : ""}
             </div>
@@ -1898,6 +1955,7 @@ function renderMessageMediaHtml(
           <div class="group-media-audio-wrap">
             <audio class="group-media-audio" ${srcAttr} controls preload="metadata"></audio>
             ${m.localPath ? `<button class="mini-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${tHtml("保存")}</button>` : ""}
+            ${archiveButton(owner, messageId, m.localPath)}
             ${forwardBtnHtml("mini-btn")}
           </div>
         `;
@@ -1930,6 +1988,7 @@ function renderMessageMediaHtml(
                 ? `<button class="mini-btn" type="button" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}">${tHtml("保存")}</button>`
                 : ""
             }
+            ${archiveButton(owner, messageId, m.localPath)}
             ${forwardBtnHtml("mini-btn")}
             ${
               !m.localPath && isSafeExternalHttpUrl(m.url)
@@ -1945,6 +2004,7 @@ function renderMessageMediaHtml(
 }
 
 type GroupSharedFileItem = {
+  messageId: string;
   cacheFile: string;
   absPath: string;
   name: string;
@@ -1978,6 +2038,7 @@ function collectGroupSharedFiles(
       if (seen.has(dedupKey)) continue;
       seen.add(dedupKey);
       out.push({
+        messageId: msg.id,
         cacheFile,
         absPath,
         name: m.name?.trim() || cacheFile || t("附件"),
@@ -5333,7 +5394,7 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
               : `<span class="computer-control-dot" aria-hidden="true"></span>`;
           return `<button id="topbar-computer-control-btn" class="glass-icon-pill computer-control-pill ${activeClass}" title="${escapeHtml(tip)}" type="button">${ICON_COMPUTER_CONTROL}${badgeHtml}</button>`;
         })()}
-        <button type="button" data-mb-update class="glass-icon-pill mb-release-action" title="${updateLabel() || "检查更新"}" aria-label="检查更新">${ICON_REFRESH}${updateLabel() ? '<i class="mb-release-dot"></i>' : ""}</button>
+        <button type="button" data-mb-update class="glass-icon-pill mb-release-action" title="${escapeHtml(updateLabel() || t("检查更新"))}" aria-label="${tHtml("检查更新")}">${ICON_REFRESH}${updateLabel() ? '<i class="mb-release-dot"></i>' : ""}</button>
         <button id="glass-cmd-palette-btn" class="glass-cmd-pill" title="${tHtml("打开快速命令与搜索")}" type="button">
           <span>${tHtml("命令")}</span>
           <span class="glass-cmd-kbd">${kbdText}</span>
@@ -8696,9 +8757,9 @@ function formatProgressSummary(evt: UpdateProgressEvent): string {
 }
 
 function updateLabel(): string {
-  if (updateState.ready) return "待安装";
-  if (updateState.downloading) return "下载中";
-  return updateState.result?.hasUpdate ? "发现新版本" : "";
+  if (updateState.ready) return t("待安装");
+  if (updateState.downloading) return t("下载中");
+  return updateState.result?.hasUpdate ? t("发现新版本") : "";
 }
 
 async function openUpdates() {
@@ -8728,7 +8789,7 @@ async function runCheckForUpdates(silent: boolean): Promise<void> {
     u.lastFailedAt = 0;
   } catch (err) {
     u.lastFailedAt = Date.now();
-    if (!silent || modal.kind === "update") u.error = String(err);
+    if (!silent || modal.kind === "update") u.error = err instanceof Error ? err.message : String(err);
   } finally {
     u.checking = false;
     if (modal.kind === "update" || oldLabel !== updateLabel()) rerenderPreservingScroll();
@@ -8744,13 +8805,25 @@ async function maybeAutoCheckForUpdates() {
 async function runUpdateAction(action: "download" | "install") {
   const u = updateState;
   if (u.checking || u.installing || u.downloading || !u.result?.hasUpdate || u.ready !== (action === "install")) return;
-  if (u.ready && boardHasPendingWork()) {
-    u.error = "还有任务正在运行、等待审批或排队，请处理完再安装。";
-    rerenderPreservingScroll();
-    return;
-  }
   const version = u.result.latestVersion;
   u.error = "";
+  if (action === "install") {
+    u.checking = true;
+    rerenderPreservingScroll();
+    try {
+      if (await withBootTimeout(boardHasPendingWork(), 10000, "task_reservations")) {
+        u.error = "还有任务正在运行、等待审批或排队。请先处理任务或暂停创作队列，再安装更新。";
+      }
+    } catch {
+      u.error = "无法确认任务状态，请检查工作台和创作队列后重试。";
+    } finally {
+      u.checking = false;
+    }
+    if (u.error) {
+      rerenderPreservingScroll();
+      return;
+    }
+  }
   u.downloading = action === "download";
   u.installing = !u.downloading;
   u.speed = u.lastBytes = 0;
@@ -8768,7 +8841,7 @@ async function runUpdateAction(action: "download" | "install") {
     if (action !== "download" || outcome.status !== "ready") throw new Error(outcome.message || "更新未完成");
     u.ready = true;
   } catch (e) {
-    u.error = String(e);
+    u.error = e instanceof Error ? e.message : String(e);
     u.ready = false;
     u.installing = false;
   } finally {
@@ -8781,7 +8854,7 @@ async function runUpdateAction(action: "download" | "install") {
 function isModalCloseBlocked(m: ModalMode): boolean {
   if (m.kind === "none") return false;
   if (m.kind === "update") {
-    return updateState.installing;
+    return updateState.installing || (updateState.ready && updateState.checking);
   }
   if (
     m.kind === "add" ||
@@ -9228,8 +9301,9 @@ function updateProgressText(): string {
 }
 function renderUpdateModal(): string {
   const u = updateState, res = u.result;
+  const checkingWork = u.ready && u.checking;
   const working = u.downloading || u.installing || u.checking;
-  const title = u.installing ? "正在安装更新" : u.downloading ? "正在下载新版" : u.checking ? "正在检查更新" : u.ready ? "新版已准备好" : u.error ? "更新未完成" : res?.hasUpdate ? "发现新版本" : res ? "已是最新版本" : "软件更新";
+  const title = u.installing ? "正在安装更新" : u.downloading ? "正在下载新版" : checkingWork ? "正在检查任务状态" : u.checking ? "正在检查更新" : u.ready ? "新版已准备好" : u.error ? "更新未完成" : res?.hasUpdate ? "发现新版本" : res ? "已是最新版本" : "软件更新";
   const date = res?.pubDate?.slice(0,10);
   const details = [date, res?.size ? formatBytes(res.size) : null].filter(Boolean).join(" · ");
   const progress = u.progress;
@@ -9238,16 +9312,16 @@ function renderUpdateModal(): string {
   const auto = localStorage.getItem("muse.autoUpdates") !== "off";
   return `<div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-labelledby="mb-update-title">
     <section class="modal-card mb-update">
-      <header><img src="${boardLogo}" alt=""/><div><small>Muse Board · 软件更新</small>
-        <h2 id="mb-update-title" aria-live="polite">${title}</h2></div></header>
+      <header><img src="${boardLogo}" alt=""/><div><small>Muse Board · ${tHtml("软件更新")}</small>
+        <h2 id="mb-update-title" aria-live="polite">${tHtml(title)}</h2></div></header>
       <div class="mb-release-version"><span>v${version}</span>${res?.hasUpdate ? `<b>→</b><strong>v${escapeHtml(res.latestVersion)}</strong>` : ""}<small>${escapeHtml(details)}</small></div>
       ${res?.hasUpdate && res.releaseNotes ? `<div class="mb-release-notes">${escapeHtml(res.releaseNotes)}</div>` : ""}
-      ${working ? `<div class="mb-release-progress"><progress max="100" ${progress?.percent != null ? `value="${progress.percent}"` : ""}></progress><div><span id="update-progress-text">${escapeHtml(progress?.message || (u.checking ? "正在连接 GitHub" : u.installing ? "即将退出当前版本" : "正在确认版本"))}</span><span id="update-progress-pct">${escapeHtml(updateProgressText())}</span></div></div>` : ""}
-      ${u.ready && !u.installing ? `<p class="mb-ready">签名和版本已验证。安装将退出应用，请先保存草稿并确认网页任务已结束。${snapshot?.platform === "windows" ? "免安装版将转为安装版。" : ""}</p>` : ""}
-      ${u.error ? `<p role="alert" class="mb-update-error">${escapeHtml(u.error)}</p>` : ""}
-      <div class="mb-release-prefs"><label><input type="checkbox" id="mb-auto-check" ${auto ? "checked" : ""}/> 自动检查更新</label><button id="update-open-page-btn" type="button">GitHub 发布页 ↗</button></div>
-      <footer><button id="modal-cancel-btn" class="btn" type="button" ${u.installing ? "disabled" : ""}>${u.downloading ? "后台下载" : res?.hasUpdate ? "稍后" : "关闭"}</button>
-      ${!working ? `${res?.hasUpdate && u.error && !u.ready ? '<button id="update-recheck-btn" class="btn" type="button">重新检查</button>' : ""}<button id="${res?.hasUpdate ? "update-install-btn" : "update-recheck-btn"}" class="btn primary" type="button">${label}</button>` : ""}</footer>
+      ${working ? `<div class="mb-release-progress"><progress max="100" ${progress?.percent != null ? `value="${progress.percent}"` : ""}></progress><div><span id="update-progress-text">${escapeHtml(tBackend(progress?.message || (checkingWork ? "正在检查任务状态" : u.checking ? "正在连接 GitHub" : u.installing ? "即将退出当前版本" : "正在确认版本")))}</span><span id="update-progress-pct">${escapeHtml(updateProgressText())}</span></div></div>` : ""}
+      ${u.ready && !working ? `<p class="mb-ready">${tHtml("签名和版本已验证。安装将退出应用，请先保存草稿并确认网页任务已结束。")}${snapshot?.platform === "windows" ? tHtml("免安装版将转为安装版。") : ""}</p>` : ""}
+      ${u.error ? `<p role="alert" class="mb-update-error">${escapeHtml(tBackend(u.error))}</p>` : ""}
+      <div class="mb-release-prefs"><label><input type="checkbox" id="mb-auto-check" ${auto ? "checked" : ""}/> ${tHtml("自动检查更新")}</label><button id="update-open-page-btn" type="button">${tHtml("GitHub 发布页")} ↗</button></div>
+      <footer><button id="modal-cancel-btn" class="btn" type="button" ${u.installing || checkingWork ? "disabled" : ""}>${tHtml(u.downloading ? "后台下载" : res?.hasUpdate ? "稍后" : "关闭")}</button>
+      ${!working ? `${res?.hasUpdate && u.error && !u.ready ? `<button id="update-recheck-btn" class="btn" type="button">${tHtml("重新检查")}</button>` : ""}<button id="${res?.hasUpdate ? "update-install-btn" : "update-recheck-btn"}" class="btn primary" type="button">${tHtml(label)}</button>` : ""}</footer>
     </section></div>`;
 }
 
@@ -11041,7 +11115,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   )
                   .join("")}
                 <div class="settings-nav-footer">
-                  <button type="button" data-mb-update class="settings-nav-link mb-update-entry">${updateLabel() || "检查更新"} · v${appVersion}</button>
+                  <button type="button" data-mb-update class="settings-nav-link mb-update-entry">${escapeHtml(updateLabel() || t("检查更新"))} · v${appVersion}</button>
                 </div>
               </aside>
               <div class="settings-content-col">
@@ -11544,6 +11618,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   </div>
                   <div class="group-files-ops">
                     <button class="mini-btn primary-text" type="button" data-group-file-attach-idx="${idx}">${tHtml("附到输入框")}</button>
+                    ${archiveButton(`group:${fModal.groupId}`, it.messageId, it.cacheFile)}
                     ${it.cacheFile ? `<button class="mini-btn" type="button" data-media-save-cache="${escapeHtml(it.cacheFile)}" data-media-save-name="${escapeHtml(it.name)}">${tHtml("保存")}</button>` : ""}
                   </div>
                 </div>
@@ -15417,7 +15492,7 @@ function renderHistory({ owner, before, history }: ReturnType<typeof chatPage>):
         <div class="group-msg-head">${escapeHtml(name)} · ${escapeHtml(formatChatDividerTime(message.createdAtMs))}</div>
         <div class="group-bubble ${role}">
           <div class="group-msg-text md-rendered">${renderMessageTextWithMentions(content || message.error || "", [])}</div>
-          ${renderMessageMediaHtml(message.media ?? [])}
+          ${renderMessageMediaHtml(message.media ?? [], owner, message.id)}
         </div>
       </div>
     </div>`;
@@ -15515,7 +15590,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                 : "";
               if (msg.role === "user") {
                 const userMedia = msg.media ?? [];
-                const userMediaHtml = userMedia.length > 0 ? renderMessageMediaHtml(userMedia, { providerId: cfg.providerId, accountUuid: cfg.uuid }) : "";
+                const userMediaHtml = userMedia.length > 0 ? renderMessageMediaHtml(userMedia, owner, msg.id, { providerId: cfg.providerId, accountUuid: cfg.uuid }) : "";
                 return `
                   ${timeDividerHtml}
                   <div class="group-msg user" data-msg-id="${escapeHtml(msg.id)}">
@@ -15543,7 +15618,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                           ? `<span class="group-status-pill err">${tHtml("发送失败")}</span>`
                           : "";
               const mediaItems = msg.media ?? [];
-              const mediaHtml = renderMessageMediaHtml(mediaItems, { providerId: cfg.providerId, accountUuid: cfg.uuid });
+              const mediaHtml = renderMessageMediaHtml(mediaItems, owner, msg.id, { providerId: cfg.providerId, accountUuid: cfg.uuid });
               const hasNoteActions = (msg.noteActions?.length ?? 0) > 0;
               const displayDirectContent = hasNoteActions
                 ? stripNoteActionBlocksForDisplay(msg.content)
@@ -17561,7 +17636,7 @@ function renderGroupMessagesHtml(
                       return `<div class="group-msg-quote-ref"><span class="group-msg-quote-sender">${escapeHtml(qSender)}：</span>${escapeHtml(qSnippet)}</div>`;
                     })()
                   : "";
-              const userMediaHtml = renderMessageMediaHtml(msg.media ?? [], { groupId: activeGroup.id });
+              const userMediaHtml = renderMessageMediaHtml(msg.media ?? [], page.owner, msg.id, { groupId: activeGroup.id });
               const userTextHtml = msg.content.trim()
                 ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, memberAliases)}</div>`
                 : !userMediaHtml
@@ -17638,7 +17713,7 @@ function renderGroupMessagesHtml(
               : "";
 
             const mediaItems = msg.media ?? [];
-            const mediaHtml = renderMessageMediaHtml(mediaItems, {
+            const mediaHtml = renderMessageMediaHtml(mediaItems, page.owner, msg.id, {
               providerId: senderKey?.providerId ?? null,
               accountUuid: senderKey?.uuid ?? null,
               groupId: activeGroup.id,
@@ -32191,6 +32266,14 @@ async function bootstrap(): Promise<void> {
 
   const navigateNotificationTarget = async (target: NotificationClickTarget) => {
     if (!target) return;
+    if (target.kind === "workspace") {
+      if (modal.kind === "none" || (modal.kind === "muse-board" && !document.querySelector(".mb-dialog"))) {
+        await setModal({ kind: "muse-board", entry: { history: true } });
+      } else {
+        window.alert(t("请在任务记录中查看任务结果"));
+      }
+      return;
+    }
     if (target.kind === "muse-web-review" || target.kind === "muse-direct-review") {
       await visitMuseReview(target);
       return;
@@ -32367,7 +32450,7 @@ async function bootstrap(): Promise<void> {
         else if (bar) bar.value = evt.percent ?? 0;
         const text = document.querySelector("#update-progress-text");
         const percent = document.querySelector("#update-progress-pct");
-        if (text) text.textContent = evt.message;
+        if (text) text.textContent = tBackend(evt.message);
         if (percent) percent.textContent = updateProgressText();
       }),
       3000,
@@ -32462,6 +32545,11 @@ async function bootstrap(): Promise<void> {
         })();
         return;
       }
+      return;
+    }
+    const archive = target?.closest<HTMLButtonElement>("button[data-asset-archive]");
+    if (archive) {
+      void archiveAttachment(archive);
       return;
     }
     const historyButton = target?.closest<HTMLButtonElement>("button[data-history-owner]");

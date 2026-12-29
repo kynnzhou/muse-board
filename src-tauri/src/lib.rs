@@ -2,6 +2,24 @@
 #[cfg(desktop)]
 mod browser_bridge;
 mod desktop_tools;
+mod workspace;
+mod agent_access;
+mod agent_skill;
+mod agent_remote;
+#[cfg(desktop)]
+mod workspace_api;
+#[cfg(desktop)]
+mod workspace_rest;
+#[cfg(desktop)]
+mod workspace_tools;
+#[cfg(desktop)]
+mod media_api;
+#[cfg(desktop)]
+mod employee_api;
+mod studio;
+mod employees;
+mod employee_remote;
+mod asset_library;
 mod doc_extract;
 mod extensions;
 mod group_orchestrator;
@@ -653,13 +671,20 @@ async fn send_direct_message(
   uuid: String,
   content: String,
   board_context: Option<[String; 3]>,
+  board_receipt: Option<serde_json::Value>,
   attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以发送单聊消息".to_string());
   }
+  if let (Some(ctx),Some(receipt))=(board_context.clone(),board_receipt) {
+    if provider_id!="muse" {return Err("工作台仅支持 Muse".into())}
+    let args=serde_json::json!({"prompt":content,"accountId":uuid,"requestId":receipt["requestId"]});
+    let info=serde_json::json!({"prompt":receipt["original"].as_str().unwrap_or(&content),"accountId":uuid,"kind":"direct"});
+    return workspace::dispatch(&app,&mgr,"board",&args,info,Some(ctx),attachments).await.map(|(_,snap)|snap)
+  }
   mgr
-    .send_direct_message_checked(&app, &provider_id, &uuid, &content, attachments, board_context)
+    .send_direct_message_checked(&app, &provider_id, &uuid, &content, attachments, board_context, false)
     .await
 }
 
@@ -3228,6 +3253,19 @@ async fn load_chat_history(
 }
 
 #[tauri::command]
+async fn board_workspace(app:AppHandle, mgr: State<'_,Arc<SessionManager>>, webview:tauri::Webview, action:String, args:serde_json::Value) -> Result<serde_json::Value,String> {
+  if webview.label() != "manager" {return Err("仅工作台可用".into())}
+  // Keep ingress management and skill writes out of the callable workspace API.
+  if action.starts_with("remote_") {
+    return agent_remote::handle(&app, &mgr, &action, args).await;
+  }
+  if action.starts_with("skill_") {
+    return agent_skill::handle(&mgr.app_data_dir().await, &action, args);
+  }
+  workspace::run(&app,&mgr,&action,args).await
+}
+
+#[tauri::command]
 async fn load_cached_media(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -4180,6 +4218,7 @@ pub fn run() {
       std::thread::spawn(move || cleanup_stale_dropped_attachments(cleanup_dir));
       let session_mgr = Arc::new(SessionManager::new(app_data_dir));
       app.manage(Arc::clone(&session_mgr));
+      employee_remote::start(Arc::clone(&session_mgr));
 
       #[cfg(desktop)]
       {
@@ -4717,6 +4756,7 @@ pub fn run() {
       send_group_message,
       retry_group_message,
       resolve_group_approval,
+      board_workspace,
       load_cached_media,
       load_chat_history,
       save_cached_media_to_downloads,

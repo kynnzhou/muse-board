@@ -2,6 +2,7 @@
 use crate::browser_bridge::{constant_time_eq, generate_bridge_token};
 use crate::desktop_tools::{classify_tool_risk, desktop_tool_schemas, DesktopToolRisk};
 use crate::session_manager::SessionManager;
+use crate::workspace as work;
 use crate::storage::{
   default_local_mcp_port, AccountRecord, AuthState, ComputerUseApprovalMode, GroupReplyStatus,
   LocalMcpServerConfig, LocalMcpStatus, McpDiscoveredToolInfo, McpServerConfig, McpTransportKind,
@@ -1026,6 +1027,12 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
       }
     }),
   ];
+  for tool in &mut list {
+    if matches!(tool["name"].as_str(),Some("diehao_ask_account"|"diehao_start_task"|"diehao_send_group")) {
+      tool["inputSchema"]["properties"]["request_id"]=json!({"type":"string","description":"同一调用方重试时复用，避免重复发送"});
+    }
+  }
+  list.push(json!({"name":"diehao_list_tasks","description":"列出本机任务记录与状态","inputSchema":{"type":"object","properties":{}}}));
   list.extend(diehao_studio_tools_to_mcp_list());
   list
 }
@@ -1340,6 +1347,17 @@ async fn snapshot_task_result(
   })
 }
 
+fn work_result(t: Value) -> Value {
+  let mut v=t["result"].clone();
+  v["task_id"]=t["id"].clone();
+  v["kind"]=t["kind"].clone();
+  v["group_id"]=t["groupId"].clone();
+  v["account"]=json!({"provider_id":t["provider"],"account_uuid":t["accountId"],"alias":t["alias"]});
+  if v["status"].is_null() || t["status"]=="needs_review" {v["status"]=t["status"].clone();}
+  v["done"]=json!(matches!(work::field(&t,"status"),"done"|"failed"|"cancelled"));
+  v
+}
+
 async fn execute_diehao_mcp_tool(
   app: &AppHandle,
   mgr: &Arc<SessionManager>,
@@ -1475,6 +1493,10 @@ async fn execute_diehao_mcp_tool_with_exclude(
         return Err("不能递归调用当前正在执行内置大脑的账号".to_string());
       }
       let attachments = load_local_attachments_for_mcp(args)?;
+      let root = mgr.app_data_dir().await;
+      let caller = if std::ptr::eq(tasks, shared_brain_task_map()) { "brain" } else { "local-mcp" };
+      let (mut work_item, fresh) = work::claim(&root, caller, args, json!({"kind":"direct","prompt":prompt,"provider":pid,"accountId":target_uuid,"alias":target_alias}))?;
+      if !fresh {return Ok(work_result(work::refresh(&root,&snap_before,work_item)?))}
       let prev_ids: std::collections::HashSet<String> = snap_before
         .cue_direct_chats
         .iter()
@@ -1506,11 +1528,11 @@ async fn execute_diehao_mcp_tool_with_exclude(
             .iter()
             .rev()
             .find(|m| m.role != "user" && !prev_ids.contains(&m.id))
-            .or_else(|| c.messages.iter().rev().find(|m| m.role != "user"))
             .map(|m| m.id.clone())
         })
         .ok_or_else(|| "消息已提交但未找到回复消息记录".to_string())?;
-      let task_id = format!("mcp_{}", uuid::Uuid::new_v4().simple());
+      work::linked(&root, &mut work_item, &assistant_msg_id)?;
+      let task_id = work::field(&work_item,"id").to_string();
       let rec = LocalMcpTaskRecord {
         task_id: task_id.clone(),
         kind: "direct".to_string(),
@@ -1552,6 +1574,15 @@ async fn execute_diehao_mcp_tool_with_exclude(
         tokio::time::sleep(Duration::from_millis(500)).await;
       }
     }
+    "diehao_list_tasks" => {
+      let root=mgr.app_data_dir().await;
+      let snap=mgr.get_snapshot().await;
+      let mut items=Vec::new();
+      for t in work::list(&root)?.into_iter().filter(|t|t["caller"]=="board"||t["caller"]=="local-mcp").take(200){
+        items.push(work_result(work::refresh(&root,&snap,t)?));
+      }
+      Ok(json!({"tasks":items}))
+    }
     "diehao_get_task" => {
       let task_id = args
         .get("task_id")
@@ -1559,6 +1590,13 @@ async fn execute_diehao_mcp_tool_with_exclude(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "缺少必填参数 task_id".to_string())?;
+      if task_id.starts_with("mb_") {
+        let root=mgr.app_data_dir().await;
+        let t=work::get(&root,task_id)?;
+        let allowed=if std::ptr::eq(tasks,shared_brain_task_map()){t["caller"]=="brain"}else{t["caller"]=="board" || t["caller"]=="local-mcp"};
+        if !allowed{return Err("未找到对应任务".into())}
+        return Ok(work_result(work::refresh(&root,&mgr.get_snapshot().await,t)?));
+      }
       let rec = tasks
         .lock()
         .await
@@ -1645,6 +1683,10 @@ async fn execute_diehao_mcp_tool_with_exclude(
       let group_id = group.id.clone();
       let group_name = group.name.clone();
       let attachments = load_local_attachments_for_mcp(args)?;
+      let root = mgr.app_data_dir().await;
+      let caller = if std::ptr::eq(tasks, shared_brain_task_map()) { "brain" } else { "local-mcp" };
+      let (mut work_item, fresh) = work::claim(&root,caller,args,json!({"kind":"group","groupId":group_id,"prompt":content}))?;
+      if !fresh {return Ok(work_result(work::refresh(&root,&snap,work_item)?))}
       let (_snap_after, user_msg_id) = mgr
         .send_group_message_inner(
           app,
@@ -1659,7 +1701,8 @@ async fn execute_diehao_mcp_tool_with_exclude(
           None,
         )
         .await?;
-      let task_id = format!("mcp_{}", uuid::Uuid::new_v4().simple());
+      work::linked(&root,&mut work_item,&user_msg_id)?;
+      let task_id = work::field(&work_item,"id").to_string();
       let rec = LocalMcpTaskRecord {
         task_id: task_id.clone(),
         kind: "group".to_string(),
@@ -2105,6 +2148,7 @@ impl LocalMcpServerRuntime {
   }
 
   pub fn stop(&self) {
+    crate::agent_remote::stop();
     if let Ok(mut stop_guard) = self.server_stop.lock() {
       if let Some(tx) = stop_guard.take() {
         let _ = tx.send(());
@@ -2158,10 +2202,13 @@ impl LocalMcpServerRuntime {
     let rt = Arc::clone(self);
     let expected_token = next_cfg.token.clone();
     let tasks_ref = Arc::clone(&self.mcp_tasks);
+    let links = Arc::new(crate::workspace_api::ExportLinks::default());
     let handle = tauri::async_runtime::spawn(async move {
+      let mut cleanup = tokio::time::interval(Duration::from_secs(30));
       loop {
         tokio::select! {
           _ = &mut stop_rx => break,
+          _ = cleanup.tick() => links.prune(),
           accepted = listener.accept() => {
             match accepted {
               Ok((stream, _)) => {
@@ -2169,8 +2216,9 @@ impl LocalMcpServerRuntime {
                 let mgr_conn = Arc::clone(&mgr);
                 let tok = expected_token.clone();
                 let tasks_conn = Arc::clone(&tasks_ref);
+                let links = Arc::clone(&links);
                 tauri::async_runtime::spawn(async move {
-                  let _ = handle_local_mcp_http(stream, app_conn, mgr_conn, &tok, tasks_conn).await;
+                  let _ = handle_local_mcp_http(stream, app_conn, mgr_conn, &tok, tasks_conn, &links).await;
                 });
               }
               Err(err) => {
@@ -2233,6 +2281,11 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, HashMap<St
       headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
     }
   }
+  let body_limit = if headers.get("authorization").is_some_and(|v| v.starts_with("Bearer mbk_") || v.starts_with("bearer mbk_")) {
+    32 * 1024 * 1024
+  } else {
+    2 * 1024 * 1024
+  };
   let is_chunked = headers
     .get("transfer-encoding")
     .map(|v| {
@@ -2247,7 +2300,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, HashMap<St
     let mut pos = 0usize;
     loop {
       while raw[pos..].windows(2).position(|w| w == b"\r\n").is_none() {
-        if raw.len() > 2 * 1024 * 1024 + 65_536 {
+        if raw.len() > body_limit + 65_536 {
           return Err("请求体过大".to_string());
         }
         let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut tmp))
@@ -2268,7 +2321,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, HashMap<St
       if chunk_len == 0 {
         break;
       }
-      if decoded.len().saturating_add(chunk_len) > 2 * 1024 * 1024 {
+      if decoded.len().saturating_add(chunk_len) > body_limit {
         return Err("请求体过大".to_string());
       }
       while raw.len() < pos + chunk_len + 2 {
@@ -2291,7 +2344,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, HashMap<St
     .get("content-length")
     .and_then(|v| v.parse().ok())
     .unwrap_or(0);
-  if content_len > 2 * 1024 * 1024 {
+  if content_len > body_limit {
     return Err("请求体过大".to_string());
   }
   let mut body = buf[header_end + 4..].to_vec();
@@ -2305,24 +2358,68 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, HashMap<St
     }
     body.extend_from_slice(&tmp[..n]);
   }
+  if body.len() < content_len {
+    return Err("请求体未完整结束".to_string());
+  }
   body.truncate(content_len);
   Ok((req_line, headers, body))
 }
 
 async fn handle_local_mcp_http(
-  mut stream: TcpStream,
+  stream: TcpStream,
   app: tauri::AppHandle,
   mgr: Arc<SessionManager>,
   expected_token: &str,
   tasks: LocalMcpTaskMap,
+  links: &crate::workspace_api::ExportLinks,
+) -> Result<(), String> {
+  handle_http(stream,app,mgr,expected_token,tasks,links,None).await
+}
+
+pub(crate) async fn remote_workspace(
+  stream: TcpStream, app: tauri::AppHandle, mgr: Arc<SessionManager>, origin: String,
+  links: Arc<crate::workspace_api::ExportLinks>,
+) -> Result<(), String> {
+  // No desktop credential or task map is shared with the optional HTTPS gateway.
+  handle_http(stream,app,mgr,"",Default::default(),&links,Some(&origin)).await
+}
+
+async fn handle_http(
+  mut stream: TcpStream, app: tauri::AppHandle, mgr: Arc<SessionManager>,
+  expected_token: &str, tasks: LocalMcpTaskMap, links: &crate::workspace_api::ExportLinks,
+  public: Option<&str>,
 ) -> Result<(), String> {
   let (req_line, headers, body) = read_http_request(&mut stream).await?;
+  let port = stream.local_addr().map_err(|e|e.to_string())?.port();
+  let host = headers.get("host").map(String::as_str).unwrap_or("");
+  let origin = match public {
+    Some(base) if base.strip_prefix("https://").is_some_and(|h| h.eq_ignore_ascii_case(host)) => base.to_owned(),
+    None if host == format!("localhost:{port}") || host == format!("127.0.0.1:{port}") => format!("http://{host}"),
+    _ => return write_http_response(&mut stream, "400 Bad Request", "{}").await.map_err(|e|e.to_string()),
+  };
+  if headers.get("origin").is_some_and(|v|v != &origin) {
+    return write_http_response(&mut stream,"403 Forbidden","{}").await.map_err(|e|e.to_string());
+  }
+  let mut parts = req_line.split_whitespace();
+  let method = parts.next().unwrap_or_default();
+  let target = parts.next().unwrap_or_default();
+  let mime = headers.get("content-type").map(String::as_str).unwrap_or("");
+  if target.starts_with("/.well-known/") || target.starts_with("/oauth/") {
+    let root = mgr.app_data_dir().await;
+    let reply = crate::agent_access::oauth::http(&root,&origin,method,target,mime,&body);
+    return stream.write_all(reply.as_bytes()).await.map_err(|e|e.to_string());
+  }
   let auth_header = headers.get("authorization").map(String::as_str).unwrap_or("");
   let presented_token = auth_header
     .strip_prefix("Bearer ")
     .or_else(|| auth_header.strip_prefix("bearer "))
     .map(str::trim)
     .unwrap_or("");
+  // Client keys never fall through to shared desktop-control tools, even after revocation.
+  if public.is_some() || presented_token.starts_with("mbk_") || target.starts_with("/v1/")
+      || (target == "/mcp" && !constant_time_eq(presented_token,expected_token)) {
+    return crate::workspace_api::serve(&mut stream, &app, &mgr, links, &origin, presented_token, &req_line, mime, &body, headers.get("idempotency-key").map(String::as_str)).await;
+  }
   if expected_token.is_empty() || !constant_time_eq(presented_token, expected_token) {
     let _ = write_http_response(&mut stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#).await;
     return Ok(());
@@ -2522,7 +2619,7 @@ mod tests {
   #[test]
   fn diehao_mcp_tools_list_and_account_sanitization() {
     let tools = diehao_tools_to_mcp_list();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
     for expected in [
       "diehao_list_accounts",
       "diehao_ask_account",
@@ -2698,4 +2795,171 @@ done
     assert!(stripped.contains("我先查一下账号再派发任务："));
     assert!(stripped.contains("稍等片刻。"));
   }
+}
+
+// Exercise the real parser and both transports on an ephemeral loopback port, with no user accounts.
+#[cfg(all(test,target_os="windows"))]
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn workspace_loopback(){
+  use crate::agent_access;
+  let dir=tempfile::tempdir().unwrap();
+  let root=dir.path();
+  let app=tauri::Builder::<tauri::Wry>::default().any_thread()
+    .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+  let handle=app.handle().clone();
+  let mgr=Arc::new(SessionManager::new(root.to_owned()));
+  let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let base=format!("http://{}",listener.local_addr().unwrap());
+  // Exercise the proxy entry entirely on loopback, without running a public tunnel.
+  let gateway=TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let external=format!("http://{}",gateway.local_addr().unwrap());
+  let (remote_app, remote_mgr)=(handle.clone(),mgr.clone());
+  let proxy=tokio::spawn(async move {
+    let links=Arc::new(crate::workspace_api::ExportLinks::default());
+    while let Ok((s,_))=gateway.accept().await {
+      let _=remote_workspace(s,remote_app.clone(),remote_mgr.clone(),"https://board.example".into(),links.clone()).await;
+    }
+  });
+  let server=tokio::spawn(async move {
+    let links=crate::workspace_api::ExportLinks::default();
+    while let Ok((s,_))=listener.accept().await{
+      let _=handle_local_mcp_http(s,handle.clone(),mgr.clone(),"test-legacy",Default::default(),&links).await;
+    }
+  });
+  let key=|scope:&str|agent_access::handle(root,"access_create",json!({"name":"test","scope":scope})).unwrap();
+  let staff=key("staff");let read=key("read");
+  let token=staff["key"].as_str().unwrap();let reader=read["key"].as_str().unwrap();
+  let _ = crate::platform::default_rustls_crypto_provider().install_default();
+  let http=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap();
+  let url=format!("{base}/v1/employees");
+  crate::agent_access::oauth::test_flow(root, &base).await;
+  let profile=json!({"name":"Test Employee","handle":"writer"});
+  for (k,status) in [("test-legacy",401),(reader,403),(token,200)]{
+    let res=http.post(&url).bearer_auth(k).json(&profile).send().await.unwrap();
+    assert_eq!(res.status().as_u16(),status,"{}",res.text().await.unwrap());
+  }
+  let file=format!("{url}/writer/files/SOUL.md");
+  let write=http.put(&file).bearer_auth(token).header("Content-Type","text/plain").body("local profile").send().await.unwrap();
+  assert_eq!(write.status().as_u16(),200,"{}",write.text().await.unwrap());
+  let head=http.head(&file).bearer_auth(token).send().await.unwrap();
+  assert_eq!(head.headers()["content-length"],"13");
+  assert_eq!(http.get(&file).bearer_auth(token).send().await.unwrap().text().await.unwrap(),"local profile");
+  let remote=|path:&str| http.get(format!("{external}{path}")).header("Host","board.example");
+  let meta:Value=remote("/.well-known/oauth-authorization-server").send().await.unwrap().json().await.unwrap();
+  assert_eq!(meta["issuer"],"https://board.example");
+  assert_eq!(http.get(format!("{external}/mcp")).send().await.unwrap().status(),400);
+  assert_eq!(remote("/mcp").bearer_auth("test-legacy").send().await.unwrap().status(),401);
+  let packet:Value=http.post(format!("{external}/v1/employees/writer/export-link")).header("Host","board.example")
+    .bearer_auth(token).send().await.unwrap().json().await.unwrap();
+  let download=packet["download_url"].as_str().unwrap().strip_prefix("https://board.example").unwrap();
+  assert_eq!(remote(download).send().await.unwrap().status(),200);
+  let task=http.post(format!("{base}/v1/tasks")).bearer_auth(token).header("Idempotency-Key","original");
+  let conflict=task.json(&json!({"employee":"writer","prompt":"test","request_id":"other"})).send().await.unwrap();
+  assert_eq!(conflict.status(),400);
+  assert!(conflict.text().await.unwrap().contains("Idempotency-Key"));
+  // Simulate a lost response after the original dispatch. No Muse account is needed
+  // to recover its receipt, and the header and JSON clients must see the same task.
+  let employee=crate::workspace::employee(root,"writer").unwrap();
+  let input=json!({"employeeId":employee["id"],"action":"task_create","prompt":"test",
+    "requestId":"original","title":null,"autonomous":false});
+  let (claimed,_)=crate::workspace::claim(root,staff["id"].as_str().unwrap(),&input,
+    json!({"employeeId":employee["id"],"kind":"employee","provider":"muse"})).unwrap();
+  for header in [true,false] {
+    let mut body=json!({"employee":"writer","prompt":"test"});
+    let mut retry=http.post(format!("{base}/v1/tasks")).bearer_auth(token);
+    if header {retry=retry.header("Idempotency-Key","original");} else {body["request_id"]=json!("original");}
+    let reply:Value=retry.json(&body).send().await.unwrap().json().await.unwrap();
+    assert_eq!(reply["task"]["id"],claimed["id"],"{reply}");
+  }
+  if let Some(cli)=std::env::var_os("MUSE4AI_REFERENCE_CLI") {
+    let result=std::process::Command::new("node").arg(cli).args(["--json","employees"])
+      .env("MUSE4AI_URL",&base).env("MUSE4AI_KEY",reader).env("MUSE4AI_CONFIG",root.join("reference.json")).output().unwrap();
+    assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("writer"));
+  }
+  let backup=http.get(format!("{url}/writer/export")).bearer_auth(token).send().await.unwrap().bytes().await.unwrap();
+  assert!(backup.starts_with(b"PK"));
+  let mcp=format!("{base}/mcp");
+  let call=|k:&str,name:&str|http.post(&mcp).bearer_auth(k).json(&json!({"id":1,"method":"tools/call","jsonrpc":"2.0","params":{"name":name,"arguments":{}}}));
+  for tool in ["diehao_list_tasks","task_create","employee_export","muse_asset_content"]{
+    let packet:Value=call(reader,tool).send().await.unwrap().json().await.unwrap();
+    assert_eq!(packet["result"]["isError"],true);
+  }
+  let response:Value=call(reader,"employee_list").send().await.unwrap().json().await.unwrap();
+  assert_eq!(response["result"]["structuredContent"]["employees"][0]["handle"],"writer");
+  if std::env::var_os("MUSE_TEST_CLI").is_some(){
+    let result=std::process::Command::new("node").arg(concat!(env!("CARGO_MANIFEST_DIR"),"/../cli/muse-board.mjs"))
+      .args(["employees","--json"]).env("MUSE_BOARD_MCP_URL",&mcp).env("MUSE_BOARD_MCP_TOKEN",reader)
+      .env("MUSE_BOARD_CONFIG",root.join("cli.json")).output().unwrap();
+    assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("writer"));
+  }
+  // Both the signed response and the direct endpoint must contain the selected revision.
+  fn soul(zip: &[u8]) -> String {
+    use std::io::{Cursor, Read};
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip)).unwrap();
+    let mut text = String::new();
+    archive.by_name("files/SOUL.md").unwrap().read_to_string(&mut text).unwrap();
+    text
+  }
+  let export = format!("{url}/writer/export");
+  let issue = format!("{export}-link");
+  assert_eq!(http.get(&export).send().await.unwrap().status().as_u16(), 401);
+  assert_eq!(http.post(&issue).bearer_auth(reader).send().await.unwrap().status().as_u16(), 403);
+  let frozen: Value = http.post(&issue).bearer_auth(token).send().await.unwrap().json().await.unwrap();
+  http.put(&file).bearer_auth(token).header("Content-Type", "text/plain").body("new profile")
+    .send().await.unwrap().error_for_status().unwrap();
+  let history: Value = http.get(format!("{url}/writer/snapshots")).bearer_auth(token)
+    .send().await.unwrap().json().await.unwrap();
+  let sid = history["snapshots"][0]["id"].as_str().unwrap();
+  let snapshot = format!("snapshot={sid}");
+  let link: Value = http.post(format!("{issue}?{snapshot}")).bearer_auth(token)
+    .send().await.unwrap().json().await.unwrap();
+  let signed = link["download_url"].as_str().unwrap();
+  assert!(signed.starts_with(&format!("{url}/")) && signed.ends_with(&snapshot));
+  assert_eq!(link["url"], signed);
+  assert_eq!(link["requires_authorization"], false);
+  assert_eq!(link["employee"]["handle"], "writer");
+  assert_eq!(link["files"], 1);
+  assert!(link["download_expires_at"].as_str().unwrap().ends_with('Z'));
+  let packet: Value = http.post(&mcp).bearer_auth(token).json(&json!({"id":2,"jsonrpc":"2.0",
+    "method":"tools/call","params":{"name":"employee_export","arguments":{"employee":"@writer","snapshot_id":sid}}}))
+    .send().await.unwrap().json().await.unwrap();
+  let result = &packet["result"];
+  let tool_url = result["structuredContent"]["download_url"].as_str().unwrap();
+  assert!(result["structuredContent"].get("data").is_none());
+  assert_eq!(result["content"][1]["type"], "resource_link");
+  assert_eq!(result["content"][1]["uri"], tool_url);
+  assert_eq!(result["content"][1]["mimeType"], "application/zip");
+  for target in [signed, tool_url, frozen["download_url"].as_str().unwrap()] {
+    let response = http.get(target).send().await.unwrap();
+    assert_eq!(response.headers()["content-type"], "application/zip");
+    assert_eq!(soul(&response.bytes().await.unwrap()), "local profile");
+  }
+  for (target, expected) in [(format!("{export}?{snapshot}"), "local profile"), (export, "new profile")] {
+    let bytes = http.get(target).bearer_auth(token).send().await.unwrap().bytes().await.unwrap();
+    assert_eq!(soul(&bytes), expected);
+  }
+  let bad = http.post(format!("{issue}?snapshot=missing")).bearer_auth(token).send().await.unwrap();
+  assert!(!bad.status().is_success());
+  let changed = signed.replace(sid, "other");
+  assert_eq!(http.get(changed).bearer_auth(token).send().await.unwrap().status().as_u16(), 403);
+  if std::env::var_os("MUSE_TEST_CLI").is_some() {
+    for (args, expected) in [(vec!["--snapshot", sid], "local profile"), (vec![], "new profile")] {
+      let output = std::process::Command::new("node").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../cli/muse-board.mjs"))
+        .args(["export", "writer", "-o", "-"]).args(args).env("MUSE_BOARD_MCP_URL", &mcp)
+        .env("MUSE_BOARD_MCP_TOKEN", token).env("MUSE_BOARD_CONFIG", root.join("cli.json")).output().unwrap();
+      assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+      assert_eq!(soul(&output.stdout), expected);
+    }
+  }
+  agent_access::handle(root, "access_revoke", json!({"id":staff["id"]})).unwrap();
+  for target in [signed, tool_url] {
+    assert_eq!(http.get(target).send().await.unwrap().status().as_u16(), 403);
+  }
+  assert_eq!(remote(download).send().await.unwrap().status(),403);
+  proxy.abort();
+  agent_access::handle(root,"access_revoke",json!({"id":read["id"]})).unwrap();
+  assert_eq!(call(reader,"employee_list").send().await.unwrap().status().as_u16(),401);
+  server.abort();
 }

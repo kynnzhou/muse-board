@@ -1846,7 +1846,7 @@ impl SessionManager {
     raw_content: &str,
     attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
   ) -> Result<ManagerSnapshot, String> {
-    self.send_direct_message_checked(app, raw_provider, raw_uuid, raw_content, attachments, None).await
+    self.send_direct_message_checked(app, raw_provider, raw_uuid, raw_content, attachments, None, false).await
   }
 
   // The board shares each account's current direct conversation. Recheck under the
@@ -1859,6 +1859,7 @@ impl SessionManager {
     raw_content: &str,
     attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
     board_context: Option<[String; 3]>,
+    new_topic: bool,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     if !provider_id.is_cue()
@@ -2113,6 +2114,16 @@ impl SessionManager {
             chat_ref.active_topic_title = Some(prof.name.clone());
           }
         }
+      }
+      // Reserve a clean Muse context under the same lock that checked the previous topic.
+      // In particular, independent jobs must not inherit another client's conversation.
+      if new_topic && key.provider_id.is_muse() {
+        let chat = &mut locked.store.cue_direct_chats[pos];
+        Self::archive_current_direct_topic(chat);
+        chat.thread_url = None;
+        chat.last_remote_event_id = None;
+        chat.active_topic_title = None;
+        chat.active_topic_id = Some(format!("topic-{}", Uuid::new_v4().simple()));
       }
       let bound_thread = locked.store.cue_direct_chats[pos].thread_url.clone();
       let last_remote_event_id = locked.store.cue_direct_chats[pos].last_remote_event_id.clone();

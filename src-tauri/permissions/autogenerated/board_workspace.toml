@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-board-workspace"
+description = "Enables the board_workspace command without any pre-configured scope."
+commands.allow = ["board_workspace"]
+
+[[permission]]
+identifier = "deny-board-workspace"
+description = "Denies the board_workspace command without any pre-configured scope."
+commands.deny = ["board_workspace"]

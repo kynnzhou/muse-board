@@ -1,4 +1,6 @@
 export async function setupDesktop(page, session = false) {
+  // Loading the full production bundle can take longer than an individual UI action.
+  page.setDefaultNavigationTimeout(20000);
   await page.addInitScript(
     ({ platform, session, uiZoomPercent, review }) => {
       const accounts = Array.from({ length: 5 }, (_, i) => ({
@@ -103,6 +105,7 @@ export async function setupDesktop(page, session = false) {
           ],
         });
       }
+      const policy = { paused: false, limit: 5, perAccount: 1, modes: {}, proxyFailures: [] };
       window.__TAURI_INTERNALS__ = {
         transformCallback: (fn) => callbacks.push(fn) - 1,
         invoke: async (cmd, args) => {
@@ -122,6 +125,14 @@ export async function setupDesktop(page, session = false) {
             return null;
           }
           if (cmd === "get_manager_state") return structuredClone(state);
+          if (cmd === "board_workspace" && args.action === "task_schedule") {
+            const { setting, value } = args.args;
+            if (setting === "paused" || setting === "limit") policy[setting] = value;
+            return structuredClone(policy);
+          }
+          if (cmd === "board_workspace" && args.action === "task_reservations")
+            return { accounts: [], running: 0 };
+          if (cmd === "board_workspace" && args.action === "task_list") return [];
           if (cmd === "switch_direct_chat_topic") {
             const chat = state.cueDirectChats.find(c => c.accountUuid === args.uuid);
             const topic = chat.archivedTopics.find(t => t.id === args.topicId);
