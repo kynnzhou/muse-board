@@ -54,7 +54,7 @@ test("archive recent and earlier attachments, retry locally and reopen by ID", a
         window.archiveCalls = [];
         const rows = [];
         window.__TAURI_INTERNALS__.invoke = async (cmd, payload) => {
-          if (cmd === "get_manager_state") {
+          if (cmd === "get_manager_state" || cmd === "get_board_state") {
             const state = await invoke(cmd, payload);
             state.historyStarts = { [owner]: 1 };
             if (direct) {

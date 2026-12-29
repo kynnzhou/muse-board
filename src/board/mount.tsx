@@ -2,6 +2,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import type { ManagerSnapshot } from "../types";
 import { BoardQueue, busy } from "./queue";
+import type { BoardState } from "./queue";
+import { readBoardState } from "./boardState";
 import { pendingUpdateWork } from "./updateWork";
 import { queueKey } from "./studioQueue";
 import { Board, type BoardProps } from "./Board";
@@ -18,7 +20,7 @@ const queue = new BoardQueue({
       boardContext,
       boardReceipt: { requestId: crypto.getRandomValues(new Uint32Array(4)).join("-"), original: original ?? content },
     }),
-  read: () => invoke<ManagerSnapshot>("get_manager_state"),
+  read: () => readBoardState(command => invoke<BoardState>(command)),
 });
 export async function boardHasPendingWork() {
   // Board polling stops when the update dialog replaces the board.

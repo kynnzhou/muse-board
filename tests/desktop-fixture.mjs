@@ -124,7 +124,7 @@ export async function setupDesktop(page, session = false) {
             window.actions.push(args.action);
             return null;
           }
-          if (cmd === "get_manager_state") return structuredClone(state);
+          if (cmd === "get_manager_state" || cmd === "get_board_state") return structuredClone(state);
           if (cmd === "board_workspace" && args.action === "task_schedule") {
             const { setting, value } = args.args;
             if (setting === "paused" || setting === "limit") policy[setting] = value;

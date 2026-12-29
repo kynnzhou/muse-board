@@ -48,7 +48,7 @@ try {
             return structuredClone(messages.slice(Math.max(0, args.before - 40), args.before));
           }
           const state = await invoke(cmd, args);
-          if (cmd !== "get_manager_state") return state;
+          if (cmd !== "get_manager_state" && cmd !== "get_board_state") return state;
           state.stateVersion = version;
           state.historyStarts = { [owner]: start };
           if (direct) {

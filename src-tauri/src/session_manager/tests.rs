@@ -3,9 +3,33 @@
   use crate::storage::save_store_atomic;
 
   #[tokio::test]
+  async fn compact_snapshot_filters_accounts_and_shares_full_snapshot_ordering() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = SessionManager::new(dir.path().to_path_buf());
+    let mut locked = manager.inner.lock().await;
+    locked.store.accounts = vec![
+      make_test_account(ProviderId::muse(), "muse-test", "Synthetic"),
+      make_test_account(ProviderId::cue(), "cue-test", "Synthetic"),
+    ];
+    let full = SessionManager::snapshot_from_locked(&locked);
+    let compact = serde_json::to_value(SessionManager::board_snapshot_from_locked(&locked)).unwrap();
+    let next = SessionManager::snapshot_from_locked(&locked);
+    assert_eq!(compact["accounts"], serde_json::json!([locked.store.accounts[0]]));
+    assert_eq!(compact["cueDirectChats"], serde_json::json!([]));
+    assert_eq!(compact["warmAccounts"], serde_json::json!([]));
+    assert!(compact.get("groupChats").is_none());
+    let version = compact["stateVersion"].as_u64().unwrap();
+    assert!(full.state_version < version && version < next.state_version);
+    assert_eq!(locked.store.accounts.len(), 2);
+  }
+
+  #[tokio::test]
   #[ignore = "opt-in snapshot cost benchmark with synthetic data"]
   async fn snapshot_cost_benchmark() {
     use std::time::Instant;
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Sample { Full(ManagerSnapshot), Board(BoardSnapshot) }
     let dir = tempfile::tempdir().unwrap();
     let manager = SessionManager::new(dir.path().to_path_buf());
     let percentile = |values: &mut Vec<u128>| {
@@ -25,6 +49,7 @@
           })).collect::<Vec<_>>()
         })).unwrap()).collect();
       }
+      for shape in ["full", "board"] {
       let mut waits = Vec::new();
       let mut holds = Vec::new();
       let mut serialization = Vec::new();
@@ -34,17 +59,19 @@
         let locked = manager.inner.lock().await;
         waits.push(wait.elapsed().as_micros());
         let hold = Instant::now();
-        let snapshot = SessionManager::snapshot_from_locked(&locked);
+        let snapshot = if shape == "full" { Sample::Full(SessionManager::snapshot_from_locked(&locked)) }
+          else { Sample::Board(SessionManager::board_snapshot_from_locked(&locked)) };
         holds.push(hold.elapsed().as_micros());
         drop(locked);
         let encode = Instant::now();
         let payload = serde_json::to_vec(&snapshot).unwrap();
         serialization.push(encode.elapsed().as_micros());
         bytes = payload.len();
-        assert_eq!(snapshot.accounts.len(), count);
+        if let Sample::Full(value) = &snapshot { assert_eq!(value.accounts.len(), count); }
       }
-      println!("snapshot accounts={count} bytes={bytes} wait_us={:?} hold_us={:?} serialize_us={:?}",
+      println!("snapshot shape={shape} accounts={count} bytes={bytes} wait_us={:?} hold_us={:?} serialize_us={:?}",
         percentile(&mut waits), percentile(&mut holds), percentile(&mut serialization));
+      }
     }
   }
 
