@@ -68,6 +68,12 @@ function access<T>(
 }
 function CopyValue({ value, label }: { value: string; label: string }) {
   const [status, setStatus] = useState("");
+  useEffect(() => { setStatus(""); }, [value]);
+  useEffect(() => {
+    if (status !== text("已复制", "Copied")) return;
+    const timer = window.setTimeout(() => setStatus(""), 2200);
+    return () => clearTimeout(timer);
+  }, [status]);
   async function copy() {
     try {
       await navigator.clipboard.writeText(value);

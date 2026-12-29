@@ -25,7 +25,6 @@ export function remember(key: string, value: string) {
 }
 const options = [
   ["motion", "动效", "Motion", [["full", "完整", "Full"], ["simple", "简洁", "Simple"], ["off", "关闭", "Off"]]],
-  ["density", "布局密度", "Density", [["normal", "舒适", "Comfortable"], ["compact", "紧凑", "Compact"]]],
   ["surface", "透明效果", "Transparency", [["glass", "标准", "Standard"], ["solid", "减少透明度", "Reduce"]]],
 ] as const;
 export function applyLakeOptions() {

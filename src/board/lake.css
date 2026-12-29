@@ -250,14 +250,14 @@ html[data-lake] .mb-panel .mb-btn,html[data-lake] .lake-shell button { border-ra
 html[data-lake] .lake-actions .lake-search, html[data-lake] .lake-local { border-radius:12px; }
 html[data-lake] .mb-panel :is(textarea,select),html[data-lake] #app .wx-desktop .modal-card :is(.modal-input,textarea,select) { border-radius:10px; }
 html[data-lake] #app .settings-shell .appearance-row-head { flex-wrap:wrap; gap:8px; }
-html[data-lake][data-lake-density=compact] { --lake-top:48px; --lake-edge:8px; }
-html[data-lake][data-lake-density=compact] .lake-shell nav button { min-height:32px; }
-html[data-lake][data-lake-density=compact] .mb-panel .mb-main { --pad:16px; }
-html[data-lake][data-lake-density=compact] .mb-panel .mb-main .mb-heading { margin-block:12px 6px; }
-html[data-lake][data-lake-density=compact] .mb-panel .mb-grid { gap:10px; }
-html[data-lake][data-lake-density=compact] .mb-grid .mb-cover { height:68px; }
-html[data-lake][data-lake-density=compact] .mb-main .mb-list .lake-task { min-height:56px; padding:6px 12px; }
-html[data-lake][data-lake-density=compact] #app :is(.settings-tab-body,.group-messages) { padding-block:8px; }
+html[data-lake][data-density=compact] { --lake-top:48px; --lake-edge:8px; }
+html[data-lake][data-density=compact] .lake-shell nav button { min-height:32px; }
+html[data-lake][data-density=compact] .mb-panel .mb-main { --pad:16px; }
+html[data-lake][data-density=compact] .mb-panel .mb-main .mb-heading { margin-block:12px 6px; }
+html[data-lake][data-density=compact] .mb-panel .mb-grid { gap:10px; }
+html[data-lake][data-density=compact] .mb-grid .mb-cover { height:68px; }
+html[data-lake][data-density=compact] .mb-main .mb-list .lake-task { min-height:56px; padding:6px 12px; }
+html[data-lake][data-density=compact] #app :is(.settings-tab-body,.group-messages) { padding-block:8px; }
 html[data-lake][data-lake-surface=solid] { --lake-texture:none; --lake-sky:var(--mb-pane); --lake-glaze:var(--mb-bg); --lake-pick:var(--mb-wash); }
 html[data-lake][data-lake-surface=solid] :is(.inline-modal,.modal-card,.group-composer,.glass-topbar,.lake-pop,.mb-dialog) { backdrop-filter:none !important; }
 html[data-lake][data-lake-motion=off] *,html[data-lake][data-lake-motion=off] *::before,html[data-lake][data-lake-motion=off] *::after { transition:none !important; animation:none !important; scroll-behavior:auto !important; }
@@ -293,7 +293,7 @@ html[data-lake] .mb-cover { overflow:hidden; }
   html[data-lake][data-lake-motion=full] .mb-panel .mb-row:hover { translate:0 -2px; }
   html[data-lake][data-lake-motion=full] .mb-grid .mb-row:hover:not([aria-pressed=true]) { box-shadow:var(--lake-lift); }
   html[data-lake][data-lake-motion=full] :is(.mb-detail,.tc-detail) { animation:lake-detail 195ms var(--lake-ease); }
-  html[data-lake][data-lake-motion=full] :is(.mb-badge.is-done,.mb-badge.is-review,input[type=checkbox]:checked) { animation:lake-confirm 160ms var(--lake-ease); }
+  html[data-lake][data-lake-motion=full] :is(.mb-badge.is-done,.mb-badge.is-review,input[type=checkbox]:checked:not(.setting-checkbox)) { animation:lake-confirm 160ms var(--lake-ease); }
   html[data-lake][data-lake-motion=full] .lake-count { animation:lake-rise 170ms var(--lake-ease); }
   html[data-lake][data-lake-motion=full] .mb-meter i { transform-origin:left; animation:lake-meter 280ms var(--lake-ease); transition:width 260ms var(--lake-ease); }
 }
@@ -333,3 +333,25 @@ html[data-lake][data-lake-motion=full] .lake-image img { animation:lake-fade 170
 html[data-lake][data-lake-motion=full] .lake-selection { animation:lake-rise 160ms var(--lake-ease); }
 html[data-lake][data-lake-motion=full] .mb-asset-actions button[aria-pressed=true] svg { animation:lake-confirm 200ms var(--lake-ease); }
 @keyframes lake-fade { from { opacity:0; } }
+
+html[data-lake] .mb-panel :is(.team-index,.tc-list,.emp-list,.team-tabs,.aa-row) button,html[data-lake] #app .settings-nav-item { transition:background-color 145ms,color 145ms,box-shadow 145ms; }
+html[data-lake] .mb-panel :is(.team-index,.emp-list) button[aria-pressed=true] { background:var(--mb-bg); color:var(--mb-blue); box-shadow:var(--lake-shadow); }
+html[data-lake] .mb-panel .team-tabs button[aria-pressed=true] { background:var(--mb-wash); color:var(--mb-blue); border-radius:8px; }
+html[data-lake] .mb-panel .aa-main [hidden] { display:none !important; }
+html[data-lake] .mb-panel .aa-row code { user-select:text; overflow-wrap:anywhere; }
+html[data-lake] .mb-panel :is(.team-compare,.aa-request,.emp-account) { border-radius:12px; box-shadow:var(--lake-hairline); }
+html[data-lake] .mb-panel .team-compare > * { padding:12px; overflow-wrap:anywhere; }
+html[data-lake] .mb-panel :is(.team-recover,.aa-event,.aa-client) { padding-block:12px; border-color:var(--mb-stroke); }
+html[data-lake] #app :is(.modal-card,.settings-shell) :is(input,select,textarea):focus-visible { outline:2px solid var(--mb-blue); outline-offset:2px; }
+html[data-lake] #app .settings-shell .setting-row { gap:10px; border-radius:10px; }
+html[data-lake] #app .settings-shell .setting-row:hover { border-color:color-mix(in srgb,var(--mb-blue) 35%,var(--mb-stroke)); }
+@media(forced-colors:none) {
+  html[data-lake] #app .settings-shell input.setting-checkbox[type=checkbox] { appearance:none; position:relative; width:36px; height:21px; margin:2px; flex:none; border-radius:20px; background:var(--mb-muted); border:none; cursor:pointer; transition:background-color 145ms; }
+  html[data-lake] #app .settings-shell input.setting-checkbox:checked { background:var(--mb-accent); }
+  html[data-lake] #app .settings-shell input.setting-checkbox::before { content:""; position:absolute; inset:3px auto auto 3px; width:15px; height:15px; border-radius:50%; background:white; box-shadow:0 1px 3px #102a4444; transition:translate 145ms var(--lake-ease); }
+  html[data-lake] #app .settings-shell input.setting-checkbox:checked::before { translate:15px 0; }
+  html[data-lake] #app .settings-shell input.setting-checkbox:disabled { opacity:.45; cursor:default; }
+}
+html[data-lake][data-lake-motion=full] :is(.team-doc,.emp-detail,.team-compare,.aa-table,.aa-request) { animation:lake-rise 180ms var(--lake-ease); }
+html[data-lake][data-lake-motion=full] :is(.emp-ok,.aa-row small[role=status]) { animation:lake-confirm 160ms var(--lake-ease); }
+html[data-lake]:is([data-reduce-motion=true],[data-perf-mode=true]) :is(*),html[data-lake]:is([data-reduce-motion=true],[data-perf-mode=true]) *::before { transition:none !important; animation:none !important; }

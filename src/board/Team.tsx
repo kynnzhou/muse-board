@@ -408,7 +408,7 @@ function Member({
               </button>
             ))}
           </div>
-          <article className="team-doc">
+          <article className="team-doc" key={doc.name}>
             <div className="team-line">
               <div>
                 <h2>{doc.name}</h2>

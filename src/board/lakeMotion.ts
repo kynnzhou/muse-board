@@ -1,7 +1,7 @@
 // Animate only the arriving content. Never delay actions or native WebView layout.
 export function motionMode() {
   const root = document.documentElement;
-  return !root.hasAttribute("data-lake") || matchMedia("(prefers-reduced-motion: reduce)").matches
+  return !root.hasAttribute("data-lake") || root.dataset.reduceMotion === "true" || root.dataset.perfMode === "true" || matchMedia("(prefers-reduced-motion: reduce)").matches
     ? "off" : root.dataset.lakeMotion;
 }
 const running = new WeakMap<Element, Animation>();

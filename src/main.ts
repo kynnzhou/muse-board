@@ -10482,12 +10482,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     `;
 
     const appearanceTabHtml = `
-      ${lakeLayout && !isMobile ? lakeOptionsHtml() : ""}
       ${isMobile ? "" : `<div class="appearance-section"><div class="appearance-row-head">
         <div class="appearance-title">${getLanguage() === "en" ? "Desktop layout" : "桌面布局"}</div>
         <div class="appearance-seg" role="group">
           ${[false,true].map(enabled => `<button class="appearance-seg-btn ${enabled === lakeLayout ? "active" : ""}" type="button" data-layout-lake="${enabled}" aria-pressed="${enabled === lakeLayout}">${getLanguage() === "en" ? (enabled ? "Mist Lake" : "Classic") : (enabled ? "雾湖" : "经典")}</button>`).join("")}
         </div></div></div>`}
+      ${lakeLayout && !isMobile ? lakeOptionsHtml() : ""}
       <div class="appearance-section">
         <div class="appearance-row-head">
           <div>
@@ -23047,7 +23047,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   if (lakeLayout) document.querySelector(".settings-modal-card")?.addEventListener("input", event => {
-    if (modal.kind === "settings" && !(event.target as Element).matches("#modal-language-select,[type=search],#modal-ui-zoom-slider")) editedSettings.add(modal);
+    if (modal.kind === "settings" && !(event.target as Element).matches("#modal-language-select,[type=search],#modal-ui-zoom-slider,[id^=appearance-]")) editedSettings.add(modal);
   }, true);
   document.querySelectorAll<HTMLButtonElement>("[data-settings-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
