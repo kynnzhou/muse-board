@@ -133,8 +133,22 @@ try {
       await nav('创作台'); await page.waitForTimeout(2000);
       assert.deepEqual(await page.evaluate(()=>window.writes),['asset_export','studio_create']);
       await top('浅色模式');
+      await nav('外部接入'); await page.waitForSelector('.aa-main .team-tabs'); await snap('lake-access');
+      await page.locator('.aa-main').getByRole('button',{name:'技能',exact:true}).click(); await page.waitForSelector('.agent-skill');
       await nav('应用设置'); await page.waitForSelector('.settings-modal-card'); await snap('lake-settings');
+      await page.locator('[data-settings-tab="appearance"]').click();
+      await page.locator('[data-layout-lake="false"]').click();
+      await page.waitForSelector('.lake-shell',{state:'detached'});
+      await page.locator('[data-layout-lake="true"]').click();
+      await page.waitForSelector('.lake-shell',{state:'attached'});
       await page.locator('#settings-close-x-btn').click();
+      await nav('任务工作台');
+      for (const width of [1280,1125,1024,900,768,390,320]) {
+        await page.setViewportSize({width,height:760});
+        if (width===390 || width===1024) await snap('lake-'+width);
+        assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth && document.querySelector('.lake-top').scrollWidth<=innerWidth+1),'overflow '+width);
+      }
+      await page.setViewportSize({width:1360,height:860});
     }
     if (!classic) assert.equal(await page.locator('.lake-shell').count(),1);
   }

@@ -59,6 +59,7 @@ import "./board/shell.css";
 import { preference, remember } from "./board/LakeShell";
 let lakeLayout = preference("layout") === "lake";
 let lakeOverlay = false;
+const editedSettings = new WeakSet<object>();
 import { reviewStatus, currentSummary, reviewSources, reviewRoot, reviewDelivery } from "./board/group-review";
 import { refreshReviewRows } from "./board/review";
 import {
@@ -8941,6 +8942,8 @@ if (typeof document !== "undefined") {
 
 async function closeCurrentModal(): Promise<void> {
   if (closingCurrentModal) return;
+  if (modal.kind === "settings" && editedSettings.has(modal) &&
+      !window.confirm(getLanguage() === "en" ? "Discard unsaved settings?" : "放弃未保存的设置？")) return;
   closingCurrentModal = true;
   try {
     const prev = modalReturnStack.pop();
@@ -19683,6 +19686,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     lake: lakeLayout && !isMobilePlatform(state.platform) ? {
       mode: state.conflicts.length || hasActiveExtensionModal() ? "blocked" : modal.kind === "muse-board" ? "board" : modal.kind === "none" ? "chat" : modal.kind === "settings" ? "settings" : "blocked",
       openBoard: () => { void setModal({kind:"muse-board"}); },
+      configure: tab => { void openSettingsModal(tab); },
       overlay: visible => { lakeOverlay = visible; syncDesktopOverlayActive(); },
       command: () => { void setModal({kind:"command-palette", query:""}).then(() => document.getElementById("cmd-palette-input")?.focus()); },
     } : undefined,
@@ -23028,6 +23032,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  if (lakeLayout) document.querySelector(".settings-modal-card")?.addEventListener("input", event => {
+    if (modal.kind === "settings" && !(event.target as Element).matches("#modal-language-select,[type=search],#modal-ui-zoom-slider")) editedSettings.add(modal);
+  }, true);
   document.querySelectorAll<HTMLButtonElement>("[data-settings-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (modal.kind !== "settings" || modal.saving) return;
@@ -30527,6 +30534,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
       }
       if (saved && modal === currentModal) {
+        editedSettings.delete(currentModal);
         if (modalReturnStack.at(-1)?.kind === "muse-board") await closeCurrentModal();
         else await setModal({ kind: "none" });
       }
@@ -32673,6 +32681,7 @@ async function bootstrap(): Promise<void> {
       !ev.altKey
     ) {
       if (!ev.shiftKey && ev.key.toLowerCase() === "k") {
+        if (lakeLayout && modal.kind !== "none" && modal.kind !== "command-palette") return;
         ev.preventDefault();
         if (modal.kind === "command-palette") {
           await setModal({ kind: "none" });

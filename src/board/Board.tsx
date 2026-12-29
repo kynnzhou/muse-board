@@ -154,6 +154,19 @@ function ReviewStatus({ id, read }: { id: string; read: ReadReview }) {
   );
 }
 
+function Practice() {
+  const [prompt, edit] = useState(text("给一幅清晨的湖景取名", "Title a picture of a lake at dawn"));
+  const [step, next] = useState(0);
+  return <section className="lake-practice">
+    <div className="mb-cover"><span className="mb-art art-0"/><b>{text("示例账号","Sample account")}</b></div>
+    <textarea value={prompt} readOnly={step > 0} onChange={e=>edit(e.target.value)}/>
+    {step < 2 ? <Button variant="primary" disabled={!prompt.trim()} onClick={()=>next(step+1)}>
+      {step ? text("模拟派发","Simulate dispatch") : tr("核对任务")}</Button> : <>
+      <strong>{text("示例回复 · 晨雾初开", "Sample reply · First light")}</strong>
+      <Button onClick={()=>next(0)}>{text("再试一次","Try again")}</Button></>}
+  </section>;
+}
+
 export type BoardProps = {
   lake?: LakeHost;
   open: boolean;
@@ -200,6 +213,7 @@ export function Board({
     [detail, showDetail] = useState(true),
     [drawer, showDrawer] = useState(false);
   const [page, setPage] = useState("");
+  const [practice, setPractice] = useState(false);
   const [sharedText, fill] = useState("");
   const [teamQuery, findLibrary] = useState("");
   const scrollTop = useRef(0);
@@ -956,7 +970,7 @@ export function Board({
   return (
     <>
     {lake && <LakeShell host={lake} page={lake.mode === "settings" ? "应用设置" : !open ? "会话中心" : page || (team ? "团队中心" : accounts ? "账号管理" : "任务工作台")}
-      platform={platform} windowAction={windowAction} rows={rows} version={updateLabel} locked={modal}
+      platform={platform} windowAction={windowAction} rows={rows} version={updateLabel} locked={modal || practice}
       controls={queueControls} queueLabel={queue.stopped ? tr("已暂停") : running + " " + tr("运行中")}
       dark={dark} toggleTheme={() => theme?.(!dark)} go={(to, id) => {
         if (to === "会话中心") {
@@ -1205,11 +1219,12 @@ export function Board({
       {page === "员工" ? <Employees openTeam={lake ? id => { select(id); findLibrary(""); setPage(""); setTeam(true); } : undefined} key={target} initialId={target} accounts={rows.map(r => r.account)} dispatch={async (employeeId, prompt, revision, autonomous) => {
         const requestId = crypto.getRandomValues(new Uint32Array(4)).join("-");
         await invoke("board_workspace", {action: "task_create", args: {employeeId, prompt, revision, requestId, autonomous}});
-      }}/> : page === "任务记录" ? <TaskCenter key={target} initialId={target} back={historyButton}/> : page === "外部接入" ? <AgentAccess/> : page === "创作台" ? <Studio accounts={rows.map(r => r.account)}/> : page === "素材库" ? <Assets create={lake ? id => { setIncoming(id); setPage("创作台"); } : undefined} key={target} initialId={target}/> : team ? <Team queue={queue} rows={rows} selected={selected} select={select} query={lake ? teamQuery : query} search={lake ? findLibrary : undefined} clear={lake ? () => findLibrary("") : reset} notify={notify} add={add} /> :
+      }}/> : page === "任务记录" ? <TaskCenter key={target} initialId={target} back={historyButton}/> : page === "外部接入" ? <AgentAccess configure={lake ? () => lake.configure("mcp") : undefined}/> : page === "创作台" ? <Studio accounts={rows.map(r => r.account)}/> : page === "素材库" ? <Assets create={lake ? id => { setIncoming(id); setPage("创作台"); } : undefined} key={target} initialId={target}/> : team ? <Team queue={queue} rows={rows} selected={selected} select={select} query={lake ? teamQuery : query} search={lake ? findLibrary : undefined} clear={lake ? () => findLibrary("") : reset} notify={notify} add={add} /> :
       <main className="mb-main">
         <div className="mb-heading">
           <h1>{accounts ? tr("账号管理") : tr("任务工作台")}</h1>
           {lake && <div className="lake-tools">
+            {accounts && <Button onClick={()=>lake.configure("network")}>{text("网络设置","Network")}</Button>}
             {historyButton}
             <Button variant="icon" aria-label={tr("刷新状态")} disabled={refreshing} onClick={async () => {
               refresh(true); try { await queue.refresh(); } finally { refresh(false); }
@@ -1276,7 +1291,7 @@ export function Board({
           </div>
         )}
         <div className="mb-scroll" ref={scroll} onScroll={e => {scrollTop.current = e.currentTarget.scrollTop;}}>
-          {!demo && !accounts && <GettingStarted empty={!rows.length} visit={setPage} />}
+          {!demo && !accounts && <GettingStarted empty={!rows.length} visit={to=>{setTarget(""); setPage(to);}} />}
           {visible.length ? (
             <div className={list ? "mb-list" : "mb-grid"}>
               {visible.map(card)}
@@ -1304,6 +1319,7 @@ export function Board({
                     <Plus />
                     {tr("添加 Muse 账号")}
                   </Button>
+                  {lake && <Button onClick={()=>setPractice(true)}>{text("离线体验", "Offline tour")}</Button>}
                 </>
               )}
             </div>
@@ -1322,6 +1338,13 @@ export function Board({
           {inspector(current)}
         </>
       )}
+      {practice && lake && <Dialog.Root open onOpenChange={()=>setPractice(false)}>
+        <Dialog.Overlay className="mb-shade"/><Dialog.Content className="mb-dialog team-dialog">
+          <Dialog.Title>{text("离线体验", "Offline tour")}</Dialog.Title>
+          <Dialog.Description>{text("本机模拟，不连接 Muse，也不会保存任务。", "Local simulation. No connection or saved tasks.")}</Dialog.Description>
+          <Practice/>
+          <Dialog.Close asChild><Button>{text("退出体验","Exit tour")}</Button></Dialog.Close>
+        </Dialog.Content></Dialog.Root>}
       {!lake && queueControls}
       {(queue.warning || notice) && (
         <div className="mb-toast" role="status">

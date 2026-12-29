@@ -12,6 +12,7 @@ import "./lake.css";
 export type LakeHost = {
   mode: "chat" | "board" | "settings" | "blocked";
   openBoard(): void;
+  configure(tab: "network" | "mcp"): void;
   overlay(visible: boolean): void;
   command(): void;
 };

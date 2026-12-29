@@ -195,3 +195,36 @@ html[data-lake] .mb-panel .lake-gallery .mb-asset-actions .mb-outline { font-siz
   html[data-lake] .mb-studio .lake-batch .st-job {grid-template-columns:1fr;}
   html[data-lake] .mb-main.mb-assets {overflow:auto;} html[data-lake] .mb-assets > ul {overflow:visible;}
 }
+html[data-lake] #app .wx-desktop > .inline-modal:has(.settings-modal-card) {
+  inset:var(--lake-inset); width:auto; height:auto; padding:0; border-radius:16px; overflow:hidden;
+  background:var(--mb-bg); backdrop-filter:none; animation:none; box-shadow:var(--lake-shadow);
+}
+html[data-lake] #app .wx-desktop > .inline-modal .modal-card { color:var(--mb-fg); background:var(--mb-bg) !important; border:1px solid var(--mb-stroke); border-radius:16px; }
+html[data-lake] #app .wx-desktop > .inline-modal .settings-modal-card.is-two-col {width:100%; height:100%; max-width:none; max-height:none; margin:0; border:0; box-shadow:none; animation:none; }
+html[data-lake] #app .settings-nav-col { background:var(--mb-pane); width:clamp(164px,17vw,228px); flex-basis:clamp(164px,17vw,228px); padding:22px 14px 12px; }
+html[data-lake] #app .settings-nav-item { color:var(--mb-muted); min-height:38px; font-weight:500; }
+html[data-lake] #app .settings-nav-item.active { color:var(--mb-blue); background:var(--mb-bg); font-weight:600; }
+html[data-lake] #app .settings-nav-title { font-size:21px; }
+html[data-lake] #app .settings-content-col { min-width:0; background:var(--mb-bg); }
+html[data-lake] #app .settings-content-head { font-size:18px; padding:18px 26px; }
+html[data-lake] #app .settings-tab-body { padding:16px clamp(15px,2vw,36px); }
+html[data-lake] #app .settings-tab-body :is(.setting-row,.appearance-section) { background:var(--mb-bg); border-color:var(--mb-stroke); box-shadow:none; }
+html[data-lake] #app .settings-content-footer { flex-wrap:wrap; gap:8px; padding:12px 24px; }
+html[data-lake] #app .wx-desktop .modal-card :is(.btn.primary,.appearance-seg-btn.active) {background:var(--mb-accent);border-color:var(--mb-accent);color:white;}
+html[data-lake] #app .wx-desktop .modal-card :is(.modal-input,textarea,select) { background:var(--mb-pane); border-color:var(--mb-stroke); color:var(--mb-fg); border-radius:8px; }
+html[data-lake] .mb-panel .aa-guide { border:none; background:var(--mb-pane); padding:20px; }
+html[data-lake] .mb-panel .aa-row { gap:12px; }
+html[data-lake] .mb-panel .aa-guide summary { font-weight:600; cursor:pointer; }
+html[data-lake] .mb-panel :is(.aa-guide,.aa-table,.emp-detail,.team-doc) { line-height:1.65; }
+html[data-lake] .mb-panel .mb-dialog { background:var(--mb-bg); border:1px solid var(--mb-stroke); border-radius:16px; box-shadow:0 18px 72px #0b1c4230; }
+.lake-practice {display:grid; gap:16px; margin:16px 0;}
+.lake-practice .mb-cover {border-radius:12px; overflow:hidden;}
+html[data-lake] .mb-panel .lake-practice textarea {border:1px solid var(--mb-stroke); padding:12px; border-radius:8px;}
+@media(max-width:760px){
+  html[data-lake] #app .settings-shell {flex-direction:column;}
+  html[data-lake] #app .settings-nav-col { width:100%; padding:6px; flex:0 0 auto; flex-direction:row; overflow-x:auto; }
+  html[data-lake] #app .settings-nav-item { flex:none; }
+  html[data-lake] #app .settings-nav-title {display:none;}
+  html[data-lake] #app .settings-content-head,html[data-lake] #app .settings-content-footer {padding:9px 12px;}
+  html[data-lake] #app .setting-row {flex-wrap:wrap;}
+}
