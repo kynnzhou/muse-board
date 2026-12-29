@@ -76,7 +76,7 @@ export function LakeShell({ host, page, rows, go, controls, queueLabel, version,
   useEffect(() => {
     if (blocked || settings) { show(""); return; }
     function key(e: KeyboardEvent) {
-      if (e.isComposing || e.defaultPrevented || document.querySelector('.team-dialog, .mb-dialog, [role="dialog"][data-state="open"]')) return;
+      if (e.isComposing || e.defaultPrevented || document.querySelector('.team-dialog, .mb-dialog, dialog[open]:not(.lake-pop), [role="dialog"][data-state="open"]')) return;
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
         e.preventDefault(); e.stopImmediatePropagation(); open("search");
       } else if (panel && e.key === "Escape") {
@@ -108,6 +108,7 @@ export function LakeShell({ host, page, rows, go, controls, queueLabel, version,
   const term = query.trim().toLowerCase();
   const match = (value: string) => value.toLowerCase().includes(term);
   const alerts = rows.filter(r => ["review", "error", "done"].includes(r.phase));
+  const notifications = results.filter(r => ["waiting_approval","failed","done","needs_review"].includes(r.status || ""));
   const selected = page === "任务记录" ? "任务工作台" : page;
   const links = (items: typeof primary | typeof manage) => items.map(([key, Icon]) =>
     <button key={key} title={tr(key)} aria-label={tr(key)} aria-current={selected === key ? "page" : undefined} onClick={() => navigate(key)}>
@@ -173,8 +174,8 @@ export function LakeShell({ host, page, rows, go, controls, queueLabel, version,
           {results.filter(r => match(r.title)).slice(0,60).map(r => result(r.page,r.id,r.title))}
         </div><button onClick={() => {show(""); host.command();}}><Search/>{text("更多命令与群聊","More commands and groups")}</button></>}
         {panel === "alerts" && <>{alerts.map(r => result("任务工作台",r.account.uuid,name(r)+" · "+r.prompt,tr(r.phase === "review" ? "待审批" : r.phase === "error" ? "异常" : "已回复")))}
-          {results.filter(r => ["waiting_approval","failed","done","needs_review"].includes(r.status || "")).slice(0,60).map(r => result(r.page,r.id,r.title,tr(r.status === "waiting_approval" ? "待审批" : r.status === "failed" ? "异常" : r.status === "done" ? "已完成" : "待核对")))}
-          {!alerts.length && !results.length && <p>{text("暂无通知","No notifications")}</p>}</>}
+          {notifications.slice(0,60).map(r => result(r.page,r.id,r.title,tr(r.status === "waiting_approval" ? "待审批" : r.status === "failed" ? "异常" : r.status === "done" ? "已完成" : "待核对")))}
+          {!alerts.length && !notifications.length && <p>{text("暂无通知","No notifications")}</p>}</>}
         {partial && <small>{text("部分本机记录暂时无法读取","Some local records are unavailable.")}</small>}
       </div>
     </dialog>

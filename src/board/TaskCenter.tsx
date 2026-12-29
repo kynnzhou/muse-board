@@ -213,7 +213,6 @@ function TaskDetail({ task, tasks, disabled, run, open }: {
 }
 
 export function TaskCenter({ initialId = "", back }: { initialId?: string; back?: React.ReactNode } = {}) {
-  const [missing, setMissing] = useState(false);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [selected, select] = useState(initialId);
   const [query, search] = useState("");
@@ -244,8 +243,7 @@ export function TaskCenter({ initialId = "", back }: { initialId?: string; back?
     try {
       const next = (await workspace<Task[]>("task_list", {})).sort(newest);
       setTasks(next);
-      setMissing(!!selected && !next.some(t => t.id === selected));
-      select(id => next.some(t => t.id === id) ? id : next[0]?.id ?? "");
+      select(id => id || next[0]?.id || "");
       setReadError(undefined);
     } catch (e) {
       setReadError({ message: String(e) });
@@ -271,7 +269,9 @@ export function TaskCenter({ initialId = "", back }: { initialId?: string; back?
       ...(t.result?.replies?.map(r => r.content) ?? [])]
       .some(value => value?.toLowerCase().includes(term))),
   );
-  const current = visible.find(t => t.id === selected) ?? visible[0];
+  // Keep a stale approval target empty until the user chooses another task.
+  const missing = !!selected && !tasks.some(t => t.id === selected);
+  const current = visible.find(t => t.id === selected) ?? (missing ? undefined : visible[0]);
   const disabled = loading || writing || !!readError;
   async function run(action: Action, value?: string) {
     if (!current || disabled || pending.current) return;
@@ -341,21 +341,21 @@ export function TaskCenter({ initialId = "", back }: { initialId?: string; back?
           ))}
         </select>
       </div>
-      {missing && <p role="status">{text("原任务已不可用，已返回列表。","The task is no longer available. Showing the list.")}</p>}
+      {!loading && missing && <p role="status">{text("原任务已不可用，已返回列表。","The task is no longer available. Showing the list.")}</p>}
       {readError && <p role="alert" className="tc-error">{tr("读取任务失败，请刷新重试。")}{boardError(readError.message)}</p>}
       {error && <div role="alert" className="tc-line tc-error">{error.code} {tr("操作失败。")}{boardError(error.message)}<Button variant="link" onClick={() => setError(undefined)}>{tr("关闭提示")}</Button></div>}
-      {current ? (
+      {visible.length ? (
         <div className="tc-split">
           <nav className="tc-list" aria-label={tr("任务列表")}>
             {visible.map(t => (
-              <button key={t.id} aria-current={t.id === current.id} disabled={writing} onClick={() => select(t.id)}>
+              <button key={t.id} aria-current={t.id === current?.id} disabled={writing} onClick={() => select(t.id)}>
                 <span className="tc-line"><Status task={t} /><small>{dates[boardLocale()].format(t.createdAt)}</small></span>
                 <b>{t.prompt}</b>
                 <small>{owner(t)} · {t.code}</small>
               </button>
             ))}
           </nav>
-          <TaskDetail key={current.id} task={current} tasks={tasks} disabled={disabled} run={run} open={open} />
+          {current && <TaskDetail key={current.id} task={current} tasks={tasks} disabled={disabled} run={run} open={open} />}
         </div>
       ) : !readError && (
         <div className="tc-empty" role="status">

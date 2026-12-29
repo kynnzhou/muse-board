@@ -174,7 +174,7 @@ export type BoardProps = {
   queue: BoardQueue;
   close(): void;
   add(): void;
-  visit(id: string, web: boolean): Promise<void>;
+  visit(id: string, web?: boolean): Promise<void>;
   settings?(): void;
   updates?(): void;
   updateLabel?: string;
@@ -452,7 +452,7 @@ export function Board({
   useEffect(() => {
     if (!open || modal) return;
     const key = (ev: KeyboardEvent) => {
-      if (ev.isComposing || ev.defaultPrevented || document.querySelector(".team-dialog")) return;
+      if (ev.isComposing || ev.defaultPrevented || document.querySelector('.team-dialog,dialog[open],[role="dialog"][data-state="open"]')) return;
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
         ev.preventDefault();
         showDrawer(false);
@@ -974,7 +974,7 @@ export function Board({
       controls={queueControls} queueLabel={queue.stopped ? tr("已暂停") : running + " " + tr("运行中")}
       dark={dark} toggleTheme={() => theme?.(!dark)} go={(to, id) => {
         if (to === "会话中心") {
-          if (id && find(id)) void visit(id, false).catch(e => window.alert(boardError(String(e))));
+          if (id && find(id)) void visit(id).catch(e => window.alert(boardError(String(e))));
           else close();
           return;
         }

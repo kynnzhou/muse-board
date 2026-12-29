@@ -108,6 +108,9 @@ try {
       }
       await nav('任务工作台');
       await page.locator('.lake-shell nav button[title="CEO007"]').click();
+      await page.waitForSelector('.wx-stage-webview'); // shortcuts preserve web mode
+      await nav('任务工作台');
+      await page.locator('.mb-detail-end > button').last().click();
       await page.locator('#cue-direct-input').fill('chat draft');
       await nav('任务工作台'); await nav('会话中心');
       assert.equal(await page.locator('#cue-direct-input').inputValue(),'chat draft');

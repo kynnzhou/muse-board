@@ -19401,10 +19401,10 @@ function bindGroupMessageRegionEvents(
   });
 }
 
-async function visitMuseAccount(uuid: string, web: boolean) {
+async function visitMuseAccount(uuid: string, web?: boolean) {
   const a = snapshot?.accounts.find(item => item.providerId === "muse" && item.uuid === uuid);
   if (!a) throw new Error("账号已移除");
-  if (a.authState === "authenticated" && Boolean(a.lightweightChat) === web) {
+  if (web !== undefined && a.authState === "authenticated" && Boolean(a.lightweightChat) === web) {
     acceptSnapshot(await invoke<ManagerSnapshot>("set_account_lightweight_chat", {
       providerId: "muse", uuid, enabled: !web
     }));
