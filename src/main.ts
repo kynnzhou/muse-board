@@ -56,6 +56,7 @@ if (typeof window !== "undefined") {
 }
 import "./styles.css";
 import "./board/shell.css";
+import { updateChatMotion } from "./board/lakeMotion";
 import { applyLakeOptions, lakeOptionsHtml, preference, remember } from "./board/LakeShell";
 let lakeLayout = preference("layout") === "lake";
 applyLakeOptions();
@@ -19677,6 +19678,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       lightweightChat: Boolean(acc.lightweightChat),
     });
   }
+  if (lakeLayout && modal.kind === "none") updateChatMotion();
   document.querySelectorAll<HTMLButtonElement>("[data-lake-option]").forEach(button => {
     button.onclick = () => {
       remember(button.dataset.lakeOption!, button.value);

@@ -297,3 +297,18 @@ html[data-lake] .mb-cover { overflow:hidden; }
   html[data-lake][data-lake-motion=full] .lake-count { animation:lake-rise 170ms var(--lake-ease); }
   html[data-lake][data-lake-motion=full] .mb-meter i { transform-origin:left; animation:lake-meter 280ms var(--lake-ease); transition:width 260ms var(--lake-ease); }
 }
+
+html[data-lake] #app .wx-desktop .wx-chat-row { border-radius:10px; transition:background-color 140ms,box-shadow 140ms; }
+html[data-lake] #app .wx-desktop .wx-chat-row.active { background:var(--mb-wash); box-shadow:inset 3px 0 var(--mb-blue); }
+html[data-lake] #app .wx-desktop .wx-chat-row:not(.active):hover { background:var(--mb-pane); box-shadow:var(--lake-hairline); }
+html[data-lake] #app .wx-desktop .group-composer { transition:box-shadow 160ms,border-color 160ms; }
+html[data-lake] #app .wx-desktop .group-composer:focus-within { box-shadow:0 0 0 3px color-mix(in srgb,var(--mb-blue) 12%,transparent),var(--lake-lift); }
+html[data-lake] #app .wx-desktop .chat-drop-active .group-composer { outline:2px dashed var(--mb-blue); outline-offset:3px; background:var(--mb-wash) !important; }
+html[data-lake] #app .wx-desktop .group-send-btn { border-radius:9px; min-height:32px; box-shadow:var(--lake-hairline); }
+html[data-lake] #app .wx-desktop .group-send-btn.primary { color:white; background:var(--mb-accent); }
+html[data-lake] #app .wx-desktop #cue-direct-stop-btn { color:var(--mb-red); border-color:currentColor; }
+html[data-lake] #app .wx-desktop .direct-approval-card { border-radius:12px; padding:14px; border:1px solid var(--mb-stroke); border-inline-start:3px solid var(--mb-gold); background:var(--mb-pane); }
+html[data-lake] #app .wx-desktop .direct-approval-actions { display:flex; flex-wrap:wrap; gap:8px; }
+html[data-lake] #app .wx-desktop .direct-approval-actions button:disabled { opacity:.55; cursor:default; }
+html[data-lake] #app .wx-desktop .group-media-img { border-radius:12px; transition:box-shadow 150ms; }
+html[data-lake] #app .wx-desktop .group-media-img:hover { box-shadow:var(--lake-lift); }

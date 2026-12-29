@@ -17,3 +17,21 @@ export function arrive(element: Element | null, offset = "translateY(6px)", dura
   animation.onfinish = () => running.delete(element);
   return animation;
 }
+
+// The desktop replaces chat DOM on every streaming update. The old tail must
+// still be present, otherwise this is a topic change or history navigation.
+const tails = new Map<string,string>();
+export function updateChatMotion() {
+  for (const list of document.querySelectorAll<HTMLElement>(".group-messages[data-chat-scroll-key]")) {
+    const key = list.dataset.chatScrollKey!;
+    const last = list.querySelector<HTMLElement>(".group-msg[data-msg-id]:last-of-type");
+    const id = last?.dataset.msgId;
+    const before = tails.get(key);
+    if (!id || !last) { tails.delete(key); continue; }
+    if (id === before) continue;
+    tails.delete(key);
+    tails.set(key,id);
+    if (tails.size > 32) tails.delete(tails.keys().next().value!);
+    if (before && list.querySelector('[data-msg-id="' + CSS.escape(before) + '"]')) arrive(last);
+  }
+}
