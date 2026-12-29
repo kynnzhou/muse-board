@@ -7,6 +7,7 @@ import { tr } from "./boardMessages";
 import { text } from "./productionLanguage";
 import type { Job } from "./queue";
 import logo from "./art/mark.png";
+import { arrive } from "./lakeMotion";
 import "./lake.css";
 
 export type LakeHost = {
@@ -67,6 +68,25 @@ export function LakeShell({ host, page, rows, go, controls, queueLabel, version,
   const input = useRef<HTMLInputElement>(null);
   const [history, setHistory] = useState({ stack: [page], at: 0 });
   const {stack, at} = history;
+  const previous = useRef<HTMLElement | null>(null);
+  const direction = useRef(1);
+  const lastPage = useRef("");
+  useLayoutEffect(() => {
+    if (host.mode === "blocked" || lastPage.current === page) return;
+    const active = document.querySelector<HTMLElement>(".lake-shell > nav [aria-current]");
+    if (previous.current && active && previous.current !== active) {
+      const dy = previous.current.getBoundingClientRect().top - active.getBoundingClientRect().top;
+      arrive(active.querySelector(".lake-indicator"), "translateY(" + dy + "px)", 180);
+    }
+    previous.current = active;
+    const content = document.querySelector(host.mode === "settings" ? ".settings-content-col" : host.mode === "chat" ? ".wx-workspace-body:not(:has(.wx-stage-webview))" : ".mb-panel > .mb-main");
+    if (!lastPage.current) {
+      arrive(document.querySelector(".lake-brand"), "translateY(-5px)", 420);
+      arrive(content, "translateY(8px)", 420);
+    } else arrive(content, "translateX(" + direction.current * 10 + "px)", 200);
+    direction.current = 1;
+    lastPage.current = page;
+  }, [page, host.mode]);
   const blocked = locked || host.mode === "blocked";
   const settings = host.mode === "settings";
   useLayoutEffect(() => {
@@ -84,6 +104,7 @@ export function LakeShell({ host, page, rows, go, controls, queueLabel, version,
   }, [page, blocked, settings]);
   function jump(to: number) {
     if (!stack[to]) return;
+    direction.current = to < at ? -1 : 1;
     setHistory({stack, at: to});
     go(stack[to]);
   }
@@ -111,6 +132,7 @@ export function LakeShell({ host, page, rows, go, controls, queueLabel, version,
     if (!panel) return;
     const node = dialog.current!;
     host.overlay(true); node.showModal(); input.current?.focus();
+    arrive(node, "translateY(-8px) scale(.985)");
     return () => { node.close(); host.overlay(false); };
   }, [panel]);
   useEffect(() => {
@@ -132,7 +154,7 @@ export function LakeShell({ host, page, rows, go, controls, queueLabel, version,
   const selected = page === "任务记录" ? "任务工作台" : page;
   const links = (items: typeof primary | typeof manage) => items.map(([key, Icon]) =>
     <button key={key} title={tr(key)} aria-label={tr(key)} aria-current={selected === key ? "page" : undefined} onClick={() => navigate(key)}>
-      <Icon/><span>{key === "任务工作台" ? text("工作台","Board") : key === "会话中心" ? text("会话","Chats") : tr(key)}</span>
+      {selected === key && <i className="lake-indicator"/>}<Icon/><span>{key === "任务工作台" ? text("工作台","Board") : key === "会话中心" ? text("会话","Chats") : tr(key)}</span>
     </button>);
   const pinned = pins.flatMap(id => rows.filter(r => r.account.uuid === id));
   const shortcuts = [...pinned, ...rows.filter(r => !pinned.includes(r))].slice(0, 3);
@@ -143,7 +165,7 @@ export function LakeShell({ host, page, rows, go, controls, queueLabel, version,
       {shortcuts.map(r => <button key={r.account.uuid} title={name(r)} aria-label={name(r)} onClick={() => navigate("会话中心",r.account.uuid)}>
         <i className={"mb-art art-" + rows.indexOf(r)%6}/><span>{name(r)}</span><i className={"lake-dot is-"+r.phase}/></button>)}</>}
     <div className="lake-bottom">
-      <button title={tr("应用设置")} aria-label={tr("应用设置")} aria-current={settings?"page":undefined} onClick={() => navigate("应用设置")}><Settings2/><span>{text("设置","Settings")}</span></button>
+      <button title={tr("应用设置")} aria-label={tr("应用设置")} aria-current={settings?"page":undefined} onClick={() => navigate("应用设置")}>{settings && <i className="lake-indicator"/>}<Settings2/><span>{text("设置","Settings")}</span></button>
       <button title={tr(version || "检查更新")} aria-label={tr("检查更新")} onClick={() => navigate("检查更新")}><RefreshCw/>{version && <i className="mb-release-dot"/>}</button>
     </div>
   </>;
@@ -156,7 +178,7 @@ export function LakeShell({ host, page, rows, go, controls, queueLabel, version,
       <div className="lake-brand"><img src={logo} alt=""/><b>Muse Board</b></div>
       <div className="lake-actions" inert={settings}>
         <button title={tr("切换侧栏")} aria-label={tr("切换侧栏")} onClick={() => {
-          if (matchMedia("(max-width: 660px)").matches) return open("menu");
+          if (matchMedia("(max-width: 1120px)").matches) return open("menu");
           remember("collapsed",small?"0":"1"); collapse(!small);
         }}><PanelLeft className="lake-fold"/><Menu className="lake-menu"/></button>
         <button className="lake-back" title={text("后退","Back")} disabled={!at} onClick={() => jump(at-1)}><ChevronLeft/></button>

@@ -264,3 +264,17 @@ html[data-lake][data-lake-motion=off] *,html[data-lake][data-lake-motion=off] *:
 @media (prefers-reduced-motion:reduce) {
   html[data-lake] *,html[data-lake] *::before,html[data-lake] *::after { animation:none !important; transition:none !important; scroll-behavior:auto !important; }
 }
+
+html[data-lake] .lake-shell > nav button[aria-current] { background:transparent; box-shadow:none; isolation:isolate; }
+.lake-indicator { position:absolute; inset:0; border-radius:inherit; z-index:-1; background:var(--lake-pick); box-shadow:var(--lake-hairline),0 2px 6px #254a8110; pointer-events:none; }
+@media(min-width:661px) and (max-width:1120px) {
+  .lake-shell .lake-menu { display:block; } .lake-shell .lake-fold { display:none; }
+}
+@media(prefers-reduced-motion:no-preference) {
+  html[data-lake][data-lake-motion=full] .lake-shell :is(.lake-brand,nav) { transition:width 240ms var(--lake-ease); }
+  html[data-lake][data-lake-motion=full] .mb-panel:not(.demo) { transition:left 240ms var(--lake-ease),background-color 320ms; }
+  html[data-lake][data-lake-motion=full] #app .wx-desktop:not(:has(.wx-stage-webview)) { transition:padding-left 240ms var(--lake-ease); }
+  html[data-lake][data-lake-motion=full] :is(.mb-main,.mb-row,.lake-shell,.mb-detail,.mb-dialog,.settings-content-col) { transition:color 320ms,background-color 320ms; }
+  html[data-lake][data-lake-motion=full] .lake-actions .lake-search { transition:background-color 160ms,box-shadow 160ms; }
+  html[data-lake][data-lake-motion=full] .lake-actions .lake-search:hover { box-shadow:var(--lake-hairline),var(--lake-lift); }
+}
