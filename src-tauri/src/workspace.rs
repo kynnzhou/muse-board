@@ -20,9 +20,15 @@ type Out = Result<Value, String>;
 fn err(e: rusqlite::Error) -> String {
   format!("任务库操作失败: {e}")
 }
+// Keep the index predicate identical to the scheduler's reservation query.
+const RESERVED: &str = "json_extract(body,'$.status') IN ('running','submitted','waiting_approval')
+  AND (json_extract(body,'$.isolated')=1 OR json_extract(body,'$.studioProtocol')=1)";
 fn db(root: &Path) -> Result<Connection, String> {
   let db = Connection::open(root.join("board-work.sqlite3")).map_err(err)?;
-  db.execute_batch("CREATE TABLE IF NOT EXISTS work(id TEXT PRIMARY KEY,caller TEXT NOT NULL,request TEXT,signature TEXT,body TEXT NOT NULL,UNIQUE(caller,request));").map_err(err)?;
+  db.execute_batch(&format!(
+    "CREATE TABLE IF NOT EXISTS work(id TEXT PRIMARY KEY,caller TEXT NOT NULL,request TEXT,signature TEXT,body TEXT NOT NULL,UNIQUE(caller,request));
+     CREATE INDEX IF NOT EXISTS work_active ON work(json_extract(body,'$.status')) WHERE {RESERVED};"
+  )).map_err(err)?;
   Ok(db)
 }
 pub fn field<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -141,13 +147,24 @@ pub fn get(root: &Path, id: &str) -> Out {
   )
 }
 pub fn list(root: &Path) -> Result<Vec<Value>, String> {
+  query_tasks(root, "SELECT body FROM work WHERE json_extract(body,'$.status')!='removed' ORDER BY rowid DESC", [])
+}
+
+pub(crate) fn list_for_caller(root: &Path, caller: &str) -> Result<Vec<Value>, String> {
+  query_tasks(root, "SELECT body FROM work WHERE caller=?1 AND json_extract(body,'$.status')!='removed' ORDER BY rowid DESC", [caller])
+}
+
+pub(crate) fn recent_local_tasks(root: &Path) -> Result<Vec<Value>, String> {
+  // Walk backwards in rowid order, stopping at the limit without sorting all callers.
+  query_tasks(root, "SELECT body FROM work NOT INDEXED WHERE json_extract(body,'$.caller') IN ('board','local-mcp')
+    AND json_extract(body,'$.status')!='removed'
+    ORDER BY rowid DESC LIMIT 200", [])
+}
+
+fn query_tasks(root: &Path, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Value>, String> {
   let conn = db(root)?;
-  let mut q = conn
-    .prepare(
-      "SELECT body FROM work WHERE json_extract(body,'$.status')!='removed' ORDER BY rowid DESC",
-    )
-    .map_err(err)?;
-  let rows = q.query_map([], |r| r.get(0)).map_err(err)?;
+  let mut q = conn.prepare(sql).map_err(err)?;
+  let rows = q.query_map(args, |r| r.get(0)).map_err(err)?;
   rows.map(|s| decode(s.map_err(err)?)).collect()
 }
 fn find_reply<'a>(snap: &'a ManagerSnapshot, t: &Value) -> Option<&'a GroupChatMessage> {
@@ -783,6 +800,48 @@ pub async fn run(app: &AppHandle, mgr: &Arc<SessionManager>, action: &str, args:
 #[cfg(test)]
 mod tests {
   use super::*;
+  #[test]
+  fn local_and_caller_lists_preserve_order_and_exclude_removed_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut expected = Vec::new();
+    for i in 0..205 {
+      let caller = if i % 2 == 0 { "board" } else { "local-mcp" };
+      let (task, _) = claim(root, caller, &json!({}), json!({"sample":i})).unwrap();
+      expected.push(task);
+    }
+    let (mut removed, _) = claim(root, "board", &json!({}), json!({})).unwrap();
+    removed["status"] = json!("removed");
+    save(root, &removed).unwrap();
+    claim(root, "external", &json!({}), json!({})).unwrap();
+
+    assert_eq!(recent_local_tasks(root).unwrap(), expected.iter().rev().take(200).cloned().collect::<Vec<_>>());
+    assert_eq!(list_for_caller(root, "board").unwrap(), expected.into_iter().rev()
+      .filter(|t| t["caller"] == "board").collect::<Vec<_>>());
+    assert!(list_for_caller(root, "unknown").unwrap().is_empty());
+  }
+
+  #[test]
+  fn existing_task_db_gets_reservation_index_without_changing_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (mut isolated, _) = claim(root, "board", &json!({}), json!({"isolated":true})).unwrap();
+    isolated["status"] = json!("running");
+    save(root, &isolated).unwrap();
+    let (mut regular, _) = claim(root, "board", &json!({}), json!({})).unwrap();
+    regular["status"] = json!("running");
+    save(root, &regular).unwrap();
+    db(root).unwrap().execute_batch("DROP INDEX work_active").unwrap();
+
+    let conn = db(root).unwrap();
+    let sql = format!("SELECT body FROM work WHERE {RESERVED}");
+    let plan: String = conn.query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [], |r| r.get(3)).unwrap();
+    assert!(plan.contains("USING INDEX work_active"), "{plan}");
+    let tasks = query_tasks(root, &sql, []).unwrap();
+    assert_eq!(tasks, vec![isolated]);
+    assert_eq!(get(root, field(&regular, "id")).unwrap(), regular);
+  }
+
   #[test]
   fn handoff_only_carries_bounded_task_text() {
     let summary=handoff_context(&json!({"prompt":"原稿","accountId":"private",

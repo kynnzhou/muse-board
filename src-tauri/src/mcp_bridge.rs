@@ -1578,7 +1578,7 @@ async fn execute_diehao_mcp_tool_with_exclude(
       let root=mgr.app_data_dir().await;
       let snap=mgr.get_snapshot().await;
       let mut items=Vec::new();
-      for t in work::list(&root)?.into_iter().filter(|t|t["caller"]=="board"||t["caller"]=="local-mcp").take(200){
+      for t in work::recent_local_tasks(&root)? {
         items.push(work_result(work::refresh(&root,&snap,t)?));
       }
       Ok(json!({"tasks":items}))

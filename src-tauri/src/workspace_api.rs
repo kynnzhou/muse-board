@@ -111,7 +111,7 @@ impl Client<'_> {
       let snap = self.mgr.get_snapshot().await;
       let mut rows = Vec::new();
       let mut before = field(&args, "before");
-      for t in workspace::list(self.root)?
+      for t in workspace::list_for_caller(self.root, self.id)?
         .into_iter()
         .filter(|t| owns(t, self.id))
       {
@@ -196,7 +196,7 @@ impl Client<'_> {
     let mut info = json!({"kind":"chat","prompt":prompt});
     let uid = if args.get("conversation_id").is_some() {
       let cid = string(&args, "conversation_id")?;
-      let last = workspace::list(self.root)?
+      let last = workspace::list_for_caller(self.root, self.id)?
         .into_iter()
         .find(|t| {
           t["kind"] == "chat"
