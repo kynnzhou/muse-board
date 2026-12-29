@@ -43,10 +43,17 @@ try {
   await page.addInitScript(images => {
     const api = window.__TAURI_INTERNALS__, invoke = api.invoke;
     window.writes = [];
+    const trashed = new Set();
+    window.restored = [];
     api.invoke = async (cmd,args) => {
       if (cmd === 'board_workspace') {
         const {action,args:payload} = args;
-        if (action==='asset_list') return images.map((_,i)=>({id:String(i),name:'Lake '+(i+1)+'.webp', mimeType:'image/webp', sizeBytes:4096,archivedAtMs:1700000000000,sourceKind:'direct',sourceId:'muse:row-0',sourceMessageId:'image',accountUuid:'row-0'}));
+        if (action==='asset_trash') {
+          if (payload.id==='1') throw Error('busy');
+          trashed.add(payload.id); return;
+        }
+        if (action==='asset_restore') { trashed.delete(payload.id); window.restored.push(payload.id); return; }
+        if (action==='asset_list'||action==='asset_rescan') return images.map((_,i)=>({id:String(i),name:'Lake '+(i+1)+'.webp', mimeType:'image/webp', sizeBytes:4096,archivedAtMs:1700000000000,sourceKind:'direct',sourceId:'muse:row-0',sourceMessageId:'image',accountUuid:'row-0'})).filter(a=>trashed.has(a.id)===!!payload.trashed);
         if (action==='asset_preview') return images[+payload.id];
         if (action==='studio_create') {
           window.writes.push(action);
@@ -118,10 +125,29 @@ try {
       await nav('团队中心'); await page.waitForSelector('.mb-team'); await snap('lake-team');
       await nav('员工'); await page.waitForSelector('.emp-detail'); await snap('lake-employee');
       await nav('素材库'); await page.waitForSelector('.lake-cover img'); await snap('lake-assets');
-      await page.locator('.mb-asset-info input').first().check();
+      await page.locator('.lake-cover').first().click();
+      await page.waitForSelector('.lake-lightbox img');
+      await page.keyboard.press('ArrowRight');
+      await page.waitForSelector('.lake-lightbox img[alt="Lake 2.webp"]');
+      await page.getByRole('button',{name:'放大',exact:true}).click();
+      await page.waitForSelector('.lake-lightbox [data-zoomed=true]');
+      await snap('lake-preview');
+      await page.keyboard.press('Escape');
+      await page.waitForSelector('.lake-lightbox',{state:'detached'});
+      const picks = page.locator('.mb-asset-info input');
+      await picks.first().check(); await picks.nth(1).check();
+      await page.locator('.lake-selection').getByRole('button',{name:'移入回收站'}).click();
+      await page.getByRole('button',{name:/撤销移入回收站/}).click();
+      await page.waitForFunction(()=>document.querySelectorAll('.lake-cover').length===4);
+      assert.deepEqual(await page.evaluate(()=>window.restored),['0']);
+      await picks.first().check();
       await page.getByRole('button',{name:'批量导出'}).click();
       await page.getByRole('button',{name:'用作参考'}).first().click();
-      await page.waitForSelector('.lake-canvas img');
+      await page.waitForSelector('.lake-canvas .lake-viewport img');
+      await page.locator('.lake-canvas .lake-viewport').dblclick();
+      await page.waitForSelector('.lake-lightbox img');
+      await page.keyboard.press('Escape');
+      await page.waitForSelector('.lake-lightbox',{state:'detached'});
       await page.locator('.st-prompt').fill('风吹过湖面，远处群山渐渐隐入晨雾。');
       await top('深色模式'); await snap('lake-studio');
       await page.getByRole('button',{name:'校对任务'}).click();

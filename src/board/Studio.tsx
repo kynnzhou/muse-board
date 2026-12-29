@@ -13,6 +13,7 @@ import {
   type Asset, type Batch, type Call, type Job, type Task,
 } from "./studioQueue";
 import "./studio.css";
+import { ImageStage } from "./ImageStage";
 import { AssetImage } from "./AssetImage";
 
 type Accounts = { uuid: string; alias: string }[];
@@ -531,8 +532,14 @@ export function Studio({ accounts, visible, reference, consumed }: { visible?: b
     <div className={"st-scroll" + (canvas ? " lake-create" : batch && lake ? " lake-batch" : "")} ref={area}>
       {canvas && <section className="lake-canvas" onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault(); run(()=>addFiles(Array.from(e.dataTransfer.files)));}}>
         {current ? <>
-          <AssetImage key={current.id} id={current.id} name={current.name} full/>
-          <div className="lake-film">{candidates.map(a=><button key={a.id} title={a.name} aria-pressed={a === current} onClick={()=>setFocus(a.id)}><AssetImage id={a.id} name={a.name}/></button>)}</div>
+          <ImageStage current={current} items={candidates} select={setFocus}/>
+          <div className="lake-film" onKeyDown={e=>{
+            if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+            e.preventDefault();
+            const index = (candidates.indexOf(current) + (e.key === "ArrowLeft" ? -1 : 1) + candidates.length) % candidates.length;
+            setFocus(candidates[index].id);
+            e.currentTarget.querySelectorAll("button")[index]?.focus();
+          }}>{candidates.map(a=><button key={a.id} title={a.name} aria-pressed={a === current} onClick={()=>setFocus(a.id)}><AssetImage id={a.id} name={a.name}/></button>)}</div>
           <small>{current.name} · {text("来源账号", "Source")} {current.accountUuid ? accountName(accounts,current.accountUuid) : "—"}</small>
         </> : <button disabled={uploading} onClick={()=>files.current?.click()}><ImagePlus/><strong>{text("拖入参考图或点击上传","Drop a reference image or click to upload")}</strong><small>{text("也可以直接输入提示词开始创作","Or start with a text prompt")}</small></button>}
       </section>}

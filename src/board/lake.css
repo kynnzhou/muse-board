@@ -312,3 +312,24 @@ html[data-lake] #app .wx-desktop .direct-approval-actions { display:flex; flex-w
 html[data-lake] #app .wx-desktop .direct-approval-actions button:disabled { opacity:.55; cursor:default; }
 html[data-lake] #app .wx-desktop .group-media-img { border-radius:12px; transition:box-shadow 150ms; }
 html[data-lake] #app .wx-desktop .group-media-img:hover { box-shadow:var(--lake-lift); }
+
+.lake-viewer { display:flex; flex-direction:column; flex:1; min-height:0; width:100%; gap:10px; }
+.lake-viewport { flex:1; min-height:0; overflow:hidden; border-radius:10px; cursor:zoom-in; }
+.lake-viewport[data-zoomed=true] { cursor:grab; touch-action:none; }
+.lake-viewport[data-zoomed=true]:active { cursor:grabbing; }
+.lake-viewport > div { width:100%; height:100%; }
+.lake-viewport .lake-image img { object-fit:contain; user-select:none; }
+html[data-lake] .mb-panel .lake-lightbox { width:min(94vw,1500px); height:92vh; background:var(--mb-bg); color:var(--mb-fg); margin:auto; border:0; padding:16px; border-radius:18px; box-shadow:var(--lake-shadow); }
+html[data-lake] .mb-panel .lake-lightbox[open] { display:flex; flex-direction:column; gap:12px; }
+.lake-lightbox::backdrop { background:#060d1acf; }
+.lake-lightbox strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:center; }
+.lake-zoom { display:flex; align-items:center; justify-content:center; gap:3px; flex-wrap:wrap; }
+html[data-lake] .mb-panel .lake-zoom button { display:grid; place-items:center; min-width:30px; height:30px; border-radius:8px; padding-inline:5px; font-size:13px; }
+html[data-lake] .mb-panel .lake-zoom button:enabled:hover { background:var(--mb-wash); color:var(--mb-blue); }
+.lake-zoom svg { width:16px; }
+html[data-lake] .mb-panel .lake-selection { background:var(--mb-wash); padding-block:8px; }
+html[data-lake] .mb-panel .mb-asset-actions button[aria-pressed=true] { color:var(--mb-gold); }
+html[data-lake][data-lake-motion=full] .lake-image img { animation:lake-fade 170ms ease-out; }
+html[data-lake][data-lake-motion=full] .lake-selection { animation:lake-rise 160ms var(--lake-ease); }
+html[data-lake][data-lake-motion=full] .mb-asset-actions button[aria-pressed=true] svg { animation:lake-confirm 200ms var(--lake-ease); }
+@keyframes lake-fade { from { opacity:0; } }

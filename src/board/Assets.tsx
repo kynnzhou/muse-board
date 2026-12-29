@@ -6,6 +6,7 @@ import { productionMessage, text } from "./productionLanguage";
 import { Button } from "./Button";
 import { referenceKey } from "./studioQueue";
 import "./assets.css";
+import { ImageStage } from "./ImageStage";
 import { AssetImage } from "./AssetImage";
 import { LayoutGrid, List, File, Film } from "lucide-react";
 
@@ -85,6 +86,8 @@ function videoChains(items: Asset[], visible: Asset[]) {
 
 export function Assets({ initialId = "", create }: { initialId?: string; create?: (id:string) => void } = {}) {
   const [grid, setGrid] = useState(!!create);
+  const [viewId, inspect] = useState("");
+  const [removed, rememberRemoved] = useState<string[]>([]);
   const [picked, choose] = useState<string[]>([]);
   const [items, setItems] = useState<Asset[]>([]);
   const [view, setView] = useState<"all" | "favorites" | "trash">("all");
@@ -112,6 +115,10 @@ export function Assets({ initialId = "", create }: { initialId?: string; create?
 
   async function run(action: string, asset?: Asset) {
     if (disabled) return;
+    if (create && asset && action === "asset_preview" && category(asset) === "image") {
+      inspect(asset.id);
+      return;
+    }
     setBusy(true);
     setError("");
     report("");
@@ -139,6 +146,7 @@ export function Assets({ initialId = "", create }: { initialId?: string; create?
           setItems((rows) => rows.filter((a) => a.id !== id));
           setPreview(undefined);
           if (action === "asset_trash") {
+            rememberRemoved([id]);
             const refs: string[] = JSON.parse(sessionStorage.getItem(referenceKey) ?? "[]");
             if (refs.includes(id)) {
               const remaining = refs.filter(ref => ref !== id);
@@ -184,6 +192,7 @@ export function Assets({ initialId = "", create }: { initialId?: string; create?
         setItems(rows=>rows.filter(a=>!done.has(a.id)));
         setPreview(undefined);
         if (action === "asset_trash") {
+          if (done.size) rememberRemoved([...done]);
           const refs: string[] = JSON.parse(sessionStorage.getItem(referenceKey) || "[]");
           sessionStorage.setItem(referenceKey, JSON.stringify(refs.filter(id=>!done.has(id))));
         }
@@ -193,9 +202,24 @@ export function Assets({ initialId = "", create }: { initialId?: string; create?
     } catch { setError(text("请检查本机参考图记录。", "Check local reference data.")); }
     finally { setBusy(false); }
   }
+  async function undo() {
+    if (disabled || !removed.length) return;
+    setBusy(true);
+    const failed: string[] = [];
+    for (const id of removed) {
+      try { await call("asset_restore", {id}); } catch { failed.push(id); }
+    }
+    rememberRemoved(failed);
+    report(failed.length ? text("部分素材未恢复，可重试。", "Some assets could not be restored. Try again.") : "已恢复素材。");
+    setBusy(false);
+    refresh(n => n+1);
+  }
+  const pictures = viewId ? visible.filter(a => !a.missing && /^image\/(png|jpeg|webp|gif)$/.test(a.mimeType) && a.sizeBytes <= 20*1024*1024) : [];
+  const picture = pictures.find(a=>a.id === viewId);
   const labels = { all: text("全部", "All"), favorites: text("收藏", "Favorites"), trash: text("回收站", "Trash") };
   return (
     <main className="mb-main mb-assets">
+      {picture && <ImageStage current={picture} items={pictures} select={inspect} close={()=>inspect("")}/>}
       <div className="mb-heading">
         <h1>{text("素材库", "Asset library")}</h1>
         <div className="mb-asset-actions">
@@ -212,7 +236,7 @@ export function Assets({ initialId = "", create }: { initialId?: string; create?
       <div className="mb-asset-filters">
         {(Object.keys(labels) as (keyof typeof labels)[]).map((key) => (
           <Button key={key} variant={key === view ? "primary" : "outline"} aria-pressed={key === view} disabled={disabled}
-            onClick={() => { if ((key === "trash") !== trash) refresh(0); setView(key); choose([]); setFilters(empty); report(""); setError(""); setPreview(undefined); }}>
+            onClick={() => { if ((key === "trash") !== trash) refresh(0); setView(key); rememberRemoved([]); choose([]); setFilters(empty); report(""); setError(""); setPreview(undefined); }}>
             {labels[key]}
           </Button>
         ))}
@@ -236,7 +260,8 @@ export function Assets({ initialId = "", create }: { initialId?: string; create?
       </div>
       <p role="status">{loading ? t("加载中…") : productionMessage(notice) || text(visible.length + " 件素材", visible.length === 1 ? "1 asset" : visible.length + " assets") + " · " +
         (trash ? text("回收期间不能作为参考图使用。", "Restore before using as a reference.") : t("原件保存在本机，清理会话缓存后仍可打开。"))}</p>
-      {!!selection.length && <div className="mb-asset-filters"><b>{text("已选", "Selected")} · {selection.length}</b>
+      {create && !!removed.length && <div className="mb-asset-filters"><Button disabled={disabled} onClick={undo}><RotateCcw/>{text("撤销移入回收站", "Undo move to trash")} · {removed.length}</Button></div>}
+      {!!selection.length && <div className="mb-asset-filters lake-selection"><b>{text("已选", "Selected")} · {selection.length}</b>
         {!trash && <Button disabled={disabled || selection.some(a=>a.missing)} onClick={()=>bulk("asset_export")}>{text("批量导出", "Export selected")}</Button>}
         <Button disabled={disabled} onClick={()=>bulk(trash?"asset_restore":"asset_trash")}>{trash ? text("恢复所选", "Restore selected") : text("移入回收站", "Move to trash")}</Button>
         <Button disabled={disabled} onClick={()=>choose([])}>{text("取消选择","Deselect")}</Button></div>}
