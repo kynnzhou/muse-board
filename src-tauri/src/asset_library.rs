@@ -312,23 +312,30 @@ fn export_copy(root: &Path, library: &Path, id: &str) -> Result<PathBuf, String>
 
 // A library refresh must never poll, submit or change a Studio task. Read only display fields.
 fn studio_details(root: &Path, rows: &mut [Value]) {
-  if !rows.iter().any(|r| r["sourceKind"] == "studio") { return; }
+  let keys: Vec<Value> = rows.iter().enumerate().filter(|(_, r)| r["sourceKind"] == "studio")
+    .map(|(i, r)| serde_json::json!([i, r["taskId"].as_str(), r["accountUuid"].as_str(), r["sourceMessageId"].as_str()])).collect();
+  if keys.is_empty() { return; }
   let path = root.join("board-work.sqlite3");
   if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) { return; }
   let Ok(db) = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return; };
   let Ok(mut stmt) = db.prepare(
-    "SELECT json_object('batchId',json_extract(body,'$.batchId'),'project',json_extract(body,'$.project'),
+    "SELECT json_extract(wanted.value,'$[0]'),json_object('batchId',json_extract(body,'$.batchId'),'project',json_extract(body,'$.project'),
        'extendId',json_extract(body,'$.extendId'),'referenceIds',json_extract(body,'$.referenceIds'),
        'employeeName',json_extract(body,'$.employeeName'),'employeeId',json_extract(body,'$.employeeId'),
        'versionOf',json_extract(body,'$.parentId'),'studioProtocol',json_extract(body,'$.studioProtocol'),
        'prompt',CASE WHEN json_extract(body,'$.caller')='board' AND json_extract(body,'$.kind') IN ('image','video') THEN json_extract(body,'$.prompt') END)
-     FROM work WHERE id=?1 AND json_extract(body,'$.accountId')=?2 AND json_extract(body,'$.messageId')=?3"
+     FROM json_each(?1) wanted JOIN work ON work.id=json_extract(wanted.value,'$[1]')
+     WHERE CASE WHEN json_valid(body) THEN
+       json_extract(body,'$.accountId')=json_extract(wanted.value,'$[2]')
+       AND json_extract(body,'$.messageId')=json_extract(wanted.value,'$[3]') ELSE 0 END"
   ) else { return; };
-  for row in rows.iter_mut().filter(|r| r["sourceKind"] == "studio") {
-    let Ok(raw) = stmt.query_row(params![row["taskId"].as_str(), row["accountUuid"].as_str(), row["sourceMessageId"].as_str()],
-      |r| r.get::<_, String>(0)) else { continue; };
+  // One read transaction avoids a filesystem round trip for every displayed asset.
+  let Ok(records) = stmt.query_map([Value::Array(keys).to_string()],
+    |r| Ok((r.get::<_, usize>(0)?, r.get::<_, String>(1)?))) else { return; };
+  for result in records {
+    let Ok((index, raw)) = result else { continue; };
     if let Ok(Value::Object(fields)) = serde_json::from_str(&raw) {
-      if let Some(record) = row.as_object_mut() { record.extend(fields); }
+      if let Some(record) = rows.get_mut(index).and_then(Value::as_object_mut) { record.extend(fields); }
     }
   }
 }
@@ -588,6 +595,41 @@ mod tests {
     assert!(!related.to_string().contains("private"));
     db.execute("UPDATE work SET body=json_set(body,'$.accountId','other')", []).unwrap();
     assert!(list()[0]["project"].is_null());
+  }
+
+  #[test]
+  fn studio_details_batch_keeps_order_duplicates_and_source_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Connection::open(dir.path().join("board-work.sqlite3")).unwrap();
+    db.execute_batch("CREATE TABLE work(id TEXT PRIMARY KEY,body TEXT)").unwrap();
+    let mut rows = Vec::new();
+    for i in 0..64 {
+      let id = format!("task-{i}");
+      let body = json!({"accountId":"account","messageId":id,"project":id,"caller":"board","kind":"image","prompt":"sky"});
+      db.execute("INSERT INTO work VALUES (?1,?2)", params![id, body.to_string()]).unwrap();
+      rows.push(json!({"sourceKind":"studio","taskId":id,"accountUuid":"account","sourceMessageId":id}));
+    }
+    rows.insert(1, rows[0].clone());
+    rows[2]["accountUuid"] = json!("other");
+    rows[3]["sourceMessageId"] = json!("other");
+    rows[4]["sourceKind"] = json!("direct");
+    db.execute("UPDATE work SET body='broken' WHERE id='task-4'", []).unwrap();
+    let original = rows.clone();
+    studio_details(dir.path(), &mut rows);
+    assert_eq!(rows.len(), original.len());
+    for (i, row) in rows.iter().enumerate() {
+      assert_eq!(row["taskId"], original[i]["taskId"]);
+      if (2..=5).contains(&i) {
+        assert_eq!(row, &original[i]);
+      } else {
+        assert_eq!(row["project"], row["taskId"]);
+        assert_eq!(row["prompt"], "sky");
+      }
+    }
+    db.execute_batch("DROP TABLE work").unwrap();
+    let mut unchanged = original.clone();
+    studio_details(dir.path(), &mut unchanged);
+    assert_eq!(unchanged, original);
   }
 
   fn request() -> Value {
