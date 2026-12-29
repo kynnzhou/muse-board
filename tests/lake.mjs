@@ -54,8 +54,14 @@ try {
           trashed.add(payload.id); return;
         }
         if (action==='asset_restore') { trashed.delete(payload.id); window.restored.push(payload.id); return; }
-        if (action==='asset_list'||action==='asset_rescan') return (window.largeList ? Array(300).fill(0) : images).map((_,i)=>({id:String(i),name:'Lake '+(i+1)+'.webp', mimeType:'image/webp', sizeBytes:4096,archivedAtMs:1700000000000,sourceKind:'direct',sourceId:'muse:row-0',sourceMessageId:'image',accountUuid:'row-0'})).filter(a=>trashed.has(a.id)===!!payload.trashed);
-        if (action==='asset_preview') return images[+payload.id % images.length];
+        if (action==='asset_list'||action==='asset_rescan') return (window.largeList ? Array(window.largeList).fill(0) : images).map((_,i)=>({id:String(i),name:'Lake '+(i+1)+'.webp', mimeType:'image/webp', sizeBytes:4096,archivedAtMs:1700000000000,sourceKind:'direct',sourceId:'muse:row-0',sourceMessageId:'image',accountUuid:'row-0'})).filter(a=>trashed.has(a.id)===!!payload.trashed);
+        if (action==='asset_preview') {
+          if (window.largeList && payload.thumbnail) {
+            window.thumbs++;
+            await new Promise(r=>setTimeout(r,25));
+          }
+          return images[+payload.id % images.length];
+        }
         if (action==='studio_create') {
           window.writes.push(action);
           return {...payload,id:'studio-1',status:'done',assetIds:['1']};

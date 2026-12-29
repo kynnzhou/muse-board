@@ -41,13 +41,35 @@ export async function exerciseLake(page, snap, lang) {
     assert.equal(await page.locator('.lake-shell').count(),1);
     assert.equal(await page.locator('.mb-panel').count(),1);
     assert.equal(await page.evaluate(()=>document.querySelector('.mb-main').getAnimations().length),0);
-    await page.evaluate(()=>{ window.largeList = true; });
-    await go(3,'.lake-gallery li:nth-child(300)');
-    await page.locator('.lake-gallery li').last().scrollIntoViewIfNeeded();
-    await page.waitForSelector('.lake-gallery li:last-child img');
-    assert.ok(await page.locator('.lake-gallery img').count()<70);
-    await page.evaluate(()=>{window.largeList=false;});
-    await go(0,'.mb-row');
+    for (const count of [300, 3000]) {
+      await page.evaluate(n=>{ window.largeList = n; window.thumbs = 0; }, count);
+      await go(3,'.lake-gallery li');
+      assert.equal(await page.locator('.lake-gallery li').count(), 96);
+      await page.locator('.lake-gallery li:first-child img').waitFor();
+      await page.locator('.lake-gallery li input').first().check();
+      await page.evaluate(async () => {
+        const rows = document.querySelectorAll('.lake-gallery li');
+        for (let i=0; i<rows.length; i+=6) {
+          rows[i].scrollIntoView({behavior:'instant'});
+          await new Promise(requestAnimationFrame);
+        }
+      });
+      await page.locator('.lake-gallery li').last().scrollIntoViewIfNeeded();
+      await page.locator('.lake-gallery li:last-child img').waitFor();
+      await page.waitForTimeout(500);
+      const requests = await page.evaluate(()=>window.thumbs);
+      console.log('gallery', count, 'requests', requests);
+      assert.ok(requests < 80);
+      assert.ok(await page.locator('.lake-gallery img').count()<40);
+      assert.equal(await page.locator('.lake-gallery li:first-child img').count(), 0);
+      const pager = page.locator('.asset-pages select');
+      await pager.selectOption(String(Math.ceil(count/96)-1));
+      await page.locator('.lake-gallery li:last-child .lake-cover[title="Lake '+count+'.webp"]').waitFor();
+      await pager.selectOption('0');
+      assert.ok(await page.locator('.lake-gallery li input').first().isChecked());
+      await page.evaluate(()=>{window.largeList=false;});
+      await go(0,'.mb-row');
+    }
   }
   for (const width of [1440,1024,768,390,320]) {
     await page.setViewportSize({width,height:760});

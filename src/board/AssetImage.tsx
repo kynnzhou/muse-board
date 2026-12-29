@@ -3,39 +3,51 @@ import { invoke } from "@tauri-apps/api/core";
 import { ImageOff, Images } from "lucide-react";
 import { text } from "./productionLanguage";
 
-// The archive returns full data URLs. Decode only visible items, serially for
-// thumbnails, and release the original once the downsampled copy is ready.
-let pending = Promise.resolve();
+// Serial decoding caps the peak memory of large originals. The viewport owns
+// pending work so scrolling past a thumbnail removes it before the next IPC.
+const pending = new Set<() => Promise<void>>();
+let loading = false;
+async function pump() {
+  if (loading) return;
+  loading = true;
+  try {
+    for (const job of pending) {
+      pending.delete(job);
+      await job();
+    }
+  } finally { loading = false; }
+}
+
 export function AssetImage({ id, name, full = false }: { id: string; name: string; full?: boolean }) {
   const frame = useRef<HTMLSpanElement>(null);
   const [src, setSrc] = useState("");
   useEffect(() => {
     let live = true;
+    let visible = full;
+    setSrc("");
     async function load() {
-      if (!live) return;
       try {
-        const data = await invoke<string>("board_workspace", { action:"asset_preview", args:{id} });
-        if (!live) return;
-        if (full) { setSrc(data); return; }
-        const image = new Image();
-        image.src = data;
-        await image.decode();
-        if (!live) return;
-        const scale = Math.min(1, 512 / Math.max(image.width, image.height));
-        const thumb = document.createElement("canvas");
-        thumb.width = Math.max(1, Math.round(image.width * scale));
-        thumb.height = Math.max(1, Math.round(image.height * scale));
-        thumb.getContext("2d")!.drawImage(image,0,0,thumb.width,thumb.height);
-        setSrc(thumb.toDataURL("image/webp"));
-      } catch { if (live) setSrc("error"); }
+        const data = await invoke<string>("board_workspace", { action:"asset_preview", args:{ id, thumbnail: !full } });
+        if (live && visible) setSrc(data);
+      } catch { if (live && visible) setSrc("error"); }
+    }
+    if (full) {
+      void load();
+      return () => { live = false; };
     }
     const observer = new IntersectionObserver(entries => {
-      if (!entries.some(e => e.isIntersecting)) return;
-      observer.disconnect();
-      if (full) void load(); else pending = pending.then(load);
-    });
+      if (!live) return;
+      visible = entries[entries.length - 1].isIntersecting;
+      if (visible) {
+        pending.add(load);
+        void pump();
+      } else {
+        pending.delete(load);
+        setSrc("");
+      }
+    }, { rootMargin: "160px" });
     observer.observe(frame.current!);
-    return () => { live = false; observer.disconnect(); };
+    return () => { live = false; pending.delete(load); observer.disconnect(); };
   }, [id, full]);
   return <span ref={frame} className="lake-image">{src === "error" ? <ImageOff aria-label={text("预览不可用","Preview unavailable")}/> : src ? <img src={src} alt={name}/> : <Images/>}</span>;
 }

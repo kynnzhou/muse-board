@@ -178,7 +178,14 @@ export function Assets({ initialId = "", create }: { initialId?: string; create?
     && (!term || [a.name, a.id, a.sourceId, a.sourceMessageId, a.accountUuid, a.mimeType, a.taskId, a.batchId,
       a.project, a.prompt, a.employeeId, a.versionOf, a.extendId, a.referenceIds, sourceLabel(a)].join(" ").toLowerCase().includes(term)));
   const groups = videoChains(items, visible);
-  const selection = visible.filter(a => picked.includes(a.id));
+  // Keep whole video chains on the same page. Selection and search span the library.
+  const pageSize = 96;
+  const [requestedPage, setPage] = useState(0);
+  const pages = Math.ceil(groups.size / pageSize);
+  const page = Math.max(0, Math.min(requestedPage, pages - 1));
+  useEffect(() => { setPage(0); }, [filters, view]);
+  const selected = new Set(picked);
+  const selection = visible.filter(a => selected.has(a.id));
   async function bulk(action: "asset_trash" | "asset_restore" | "asset_export") {
     if (disabled || !selection.length) return;
     setBusy(true); setError("");
@@ -265,10 +272,18 @@ export function Assets({ initialId = "", create }: { initialId?: string; create?
         {!trash && <Button disabled={disabled || selection.some(a=>a.missing)} onClick={()=>bulk("asset_export")}>{text("批量导出", "Export selected")}</Button>}
         <Button disabled={disabled} onClick={()=>bulk(trash?"asset_restore":"asset_trash")}>{trash ? text("恢复所选", "Restore selected") : text("移入回收站", "Move to trash")}</Button>
         <Button disabled={disabled} onClick={()=>choose([])}>{text("取消选择","Deselect")}</Button></div>}
+      {!loading && pages > 1 && <div className="mb-asset-filters asset-pages">
+        <Button disabled={disabled || !page} onClick={()=>setPage(page-1)}>{text("上一页","Previous")}</Button>
+        <select aria-label={text("素材页码","Asset page")} disabled={disabled} value={page}
+          onChange={e=>setPage(Number(e.target.value))}>
+          {Array.from({length:pages}, (_,i)=><option key={i} value={i}>{i+1} / {pages}</option>)}
+        </select>
+        <Button disabled={disabled || page+1>=pages} onClick={()=>setPage(page+1)}>{text("下一页","Next")}</Button>
+      </div>}
       {error && <p role="alert">{productionMessage(error)}</p>}
       {!loading && (visible.length ? (
-        <ul className={grid ? "lake-gallery" : ""} aria-label={t("附件归档")}>
-          {[...groups].map(([key, clips]) => (expanded === key ? clips : clips.slice(0, 1)).map((asset, index) => {
+        <ul key={page} className={grid ? "lake-gallery" : ""} aria-label={t("附件归档")}>
+          {[...groups].slice(page*pageSize, (page+1)*pageSize).map(([key, clips]) => (expanded === key ? clips : clips.slice(0, 1)).map((asset, index) => {
             const { id, missing, favorite } = asset;
             const action = (cmd: string, label: string, icon: React.ReactNode) => (
               <Button variant="icon" aria-label={label} disabled={disabled}
@@ -282,7 +297,7 @@ export function Assets({ initialId = "", create }: { initialId?: string; create?
                   {!missing && !trash && canPreview && category(asset)==="image" ? <AssetImage id={id} name={asset.name}/> : category(asset)==="video" ? <Film/> : <File/>}
                 </button>}
                 <div className="mb-asset-info">
-                  {create && <input type="checkbox" aria-label={text("选择 ","Select ")+asset.name} disabled={disabled} checked={picked.includes(id)} onChange={e=>choose(e.target.checked ? [...picked,id] : picked.filter(i=>i!==id))}/>}
+                  {create && <input type="checkbox" aria-label={text("选择 ","Select ")+asset.name} disabled={disabled} checked={selected.has(id)} onChange={e=>choose(e.target.checked ? [...picked,id] : picked.filter(i=>i!==id))}/>}
                   <strong dir="auto" title={asset.name}>{asset.name}</strong>
                   {index === 0 && clips.length > 1 && (
                     <Button variant="link" aria-expanded={expanded === key} onClick={() => expand(expanded === key ? "" : key)}>

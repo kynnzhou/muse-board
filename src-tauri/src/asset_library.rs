@@ -333,6 +333,31 @@ fn studio_details(root: &Path, rows: &mut [Value]) {
   }
 }
 
+// Decode in the blocking archive worker. A small compressed file can still
+// expand into a very large bitmap, so cap the decoder independently of file size.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn thumbnail(bytes: &[u8]) -> Result<Value, String> {
+  use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
+  use std::io::Cursor;
+  let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|_| "无法读取图片")?;
+  if !matches!(reader.format(), Some(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP | ImageFormat::Gif)) {
+    return Err("无法读取图片".into());
+  }
+  let mut limits = Limits::default();
+  limits.max_image_width = Some(16384);
+  limits.max_image_height = Some(16384);
+  limits.max_alloc = Some(128 * 1024 * 1024);
+  reader.limits(limits);
+  let mut decoder = reader.into_decoder().map_err(|_| "无法生成缩略图")?;
+  let orientation = decoder.orientation().ok();
+  let mut image = image::DynamicImage::from_decoder(decoder).map_err(|_| "无法生成缩略图")?;
+  if let Some(orientation) = orientation { image.apply_orientation(orientation); }
+  let mut output = Cursor::new(Vec::new());
+  if image.width().max(image.height()) > 512 { image = image.thumbnail(512, 512); }
+  image.write_to(&mut output, ImageFormat::Png).map_err(|_| "无法生成缩略图")?;
+  Ok(Value::String(format!("data:image/png;base64,{}", STANDARD.encode(output.into_inner()))))
+}
+
 pub fn handle(root: &Path, action: &str, args: Value) -> Result<Value, String> {
   let library = root.join("asset_library");
   let id = args["id"].as_str().ok_or("缺少归档编号");
@@ -409,6 +434,8 @@ pub fn handle(root: &Path, action: &str, args: Value) -> Result<Value, String> {
       let mut bytes = Vec::new();
       File::open(path).and_then(|f| f.take(LIMIT + 1).read_to_end(&mut bytes)).map_err(|_| "无法读取原件")?;
       if bytes.len() as u64 > LIMIT { return Err("请直接打开原件".into()); }
+      #[cfg(not(any(target_os = "android", target_os = "ios")))]
+      if args["thumbnail"] == true && mime.starts_with("image/") { return thumbnail(&bytes); }
       Ok(Value::String(format!("data:{mime};base64,{}", STANDARD.encode(bytes))))
     }
     "asset_open" => {
@@ -429,6 +456,27 @@ pub fn handle(root: &Path, action: &str, args: Value) -> Result<Value, String> {
 mod tests {
   use super::*;
   use serde_json::json;
+
+  #[cfg(not(any(target_os = "android", target_os = "ios")))]
+  #[test]
+  fn thumbnails_are_bounded_without_changing_the_original_or_bypassing_trash() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("media_cache/test.png");
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    image::RgbaImage::new(1200, 600).save(&path).unwrap();
+    let asset = handle(root, "asset_archive", request()).unwrap();
+    let args = json!({"id":asset["id"],"thumbnail":true});
+    let preview = handle(root, "asset_preview", args.clone()).unwrap();
+    let bytes = STANDARD.decode(preview.as_str().unwrap().split_once(',').unwrap().1).unwrap();
+    let img = image::load_from_memory(&bytes).unwrap();
+    assert_eq!((img.width(), img.height()), (512, 256));
+    assert_eq!(handle(root, "asset_preview", json!({"id":asset["id"]})).unwrap(),
+      format!("data:image/png;base64,{}", STANDARD.encode(fs::read(path).unwrap())));
+    handle(root, "asset_trash", args.clone()).unwrap();
+    assert!(handle(root, "asset_preview", args).is_err());
+    assert!(thumbnail(b"broken").is_err());
+  }
 
   #[test]
   fn upgrades_existing_records_and_restores_studio_access_without_moving_original() {
