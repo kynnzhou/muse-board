@@ -94,7 +94,11 @@ try {
       await page.locator('.lake-pop select').selectOption({label:'4'});
       await page.keyboard.press('Escape');
       await page.keyboard.press('Control+k');
+      await page.locator('.lake-pop input').fill('not-in-the-index-5168');
+      await page.waitForSelector('.lake-no-match');
       await page.locator('.lake-pop input').fill('账号管理');
+      await page.keyboard.press('ArrowDown');
+      assert.ok(await page.locator('.lake-results button:focus').count());
       await page.keyboard.press('Enter');
       await page.waitForSelector('.lake-pop',{state:'hidden'});
       await page.locator('.mb-row').first().click();

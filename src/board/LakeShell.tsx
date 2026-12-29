@@ -62,6 +62,7 @@ export function LakeShell({ host, page, rows, go, controls, queueLabel, version,
   const [panel, show] = useState("");
   const [query, search] = useState("");
   const [results, setResults] = useState<Result[]>([]);
+  const [loading, setLoading] = useState(false);
   const [partial, setPartial] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLInputElement>(null);
@@ -108,7 +109,7 @@ export function LakeShell({ host, page, rows, go, controls, queueLabel, version,
     go(stack[to]);
   }
   function open(value: string) {
-    search(""); setResults([]); setPartial(false); show(value);
+    search(""); setResults([]); setPartial(false); setLoading(value === "search" || value === "alerts"); show(value);
   }
   function navigate(to: string, id?: string) {
     show(""); go(to, id);
@@ -141,6 +142,7 @@ export function LakeShell({ host, page, rows, go, controls, queueLabel, version,
     if (panel === "search") calls.push(index("employee_list", "员工"), index("asset_list", "素材库"));
     void Promise.allSettled(calls).then(list => {
       if (!live) return;
+      setLoading(false);
       setPartial(list.some(r => r.status === "rejected"));
       setResults(list.flatMap(r => r.status === "fulfilled" ? r.value : []));
     });
@@ -191,7 +193,15 @@ export function LakeShell({ host, page, rows, go, controls, queueLabel, version,
         <button key={action} title={tr(label)} onClick={() => windowAction?.(action)}><Icon/></button>)}</div>}
     </header>
     <nav inert={settings} aria-label={tr("主导航")}>{side}</nav>
-    <dialog className="lake-pop" ref={dialog} aria-label={title} onCancel={() => show("")} onClick={e => {if (e.target === e.currentTarget) show("");}}>
+    <dialog className="lake-pop" ref={dialog} onKeyDown={e=>{
+      if (panel !== "search" || e.nativeEvent.isComposing || !["ArrowUp","ArrowDown"].includes(e.key)) return;
+      const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>(".lake-results button"));
+      const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
+      if (index === -1 && document.activeElement !== input.current) return;
+      e.preventDefault();
+      const next = index + (e.key === "ArrowDown" ? 1 : -1);
+      (buttons[next] || input.current)?.focus();
+    }} aria-label={title} onCancel={() => show("")} onClick={e => {if (e.target === e.currentTarget) show("");}}>
       <div><header><strong>{title}</strong><button aria-label={text("关闭","Close")} onClick={() => show("")}><X/></button></header>
         {panel === "menu" && <section className="lake-links">{side}</section>}
         {panel === "queue" && <><div onClick={e => {if ((e.target as Element).closest(".mb-link")) show("");}}>{controls}</div>{rows.filter(r => ["queued","running","sending","review","error"].includes(r.phase)).map(r => result("任务工作台",r.account.uuid,name(r),tr(({queued:"排队中",running:"生成中",sending:"派发中",review:"待审批",error:"异常"} as Record<string,string>)[r.phase])))}<button onClick={() => navigate("任务记录")}><History/>{tr("任务记录")}</button></>}
@@ -213,10 +223,12 @@ export function LakeShell({ host, page, rows, go, controls, queueLabel, version,
           {rows.filter(r => match(name(r))).map(r => result("会话中心",r.account.uuid,name(r)))}
           {term && rows.filter(r => match(r.prompt)).map(r => result("任务工作台",r.account.uuid,r.prompt))}
           {results.filter(r => match(r.title)).slice(0,60).map(r => result(r.page,r.id,r.title))}
+          {!loading && <p className="lake-no-match" role="status">{text("没有匹配的结果","No matching results")}</p>}
         </div><button onClick={() => {show(""); host.command();}}><Search/>{text("更多命令与群聊","More commands and groups")}</button></>}
         {panel === "alerts" && <>{alerts.map(r => result("任务工作台",r.account.uuid,name(r)+" · "+r.prompt,tr(r.phase === "review" ? "待审批" : r.phase === "error" ? "异常" : "已回复")))}
           {notifications.slice(0,60).map(r => result(r.page,r.id,r.title,tr(r.status === "waiting_approval" ? "待审批" : r.status === "failed" ? "异常" : r.status === "done" ? "已完成" : "待核对")))}
-          {!alerts.length && !notifications.length && <p>{text("暂无通知","No notifications")}</p>}</>}
+          {!loading && !alerts.length && !notifications.length && <p>{text("暂无通知","No notifications")}</p>}</>}
+        {loading && <p className="lake-loading" role="status">{text("正在读取本机记录…","Loading local records…")}</p>}
         {partial && <small>{text("部分本机记录暂时无法读取","Some local records are unavailable.")}</small>}
       </div>
     </dialog>

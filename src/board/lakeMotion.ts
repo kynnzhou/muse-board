@@ -35,3 +35,19 @@ export function updateChatMotion() {
     if (before && list.querySelector('[data-msg-id="' + CSS.escape(before) + '"]')) arrive(last);
   }
 }
+
+let lastOverlay = "";
+let lastToast = "";
+export function updateOverlayMotion(kind:string) {
+  const tab = document.querySelector<HTMLElement>(".settings-nav-item.active")?.dataset.settingsTab;
+  const overlay = kind + (tab || "");
+  if (overlay !== lastOverlay) {
+    if (kind === "settings" && lastOverlay.startsWith("settings")) arrive(document.querySelector(".settings-tab-body"));
+    else if (kind !== "settings") arrive(document.querySelector(".inline-modal .modal-card"), "translateY(6px) scale(.99)", 175);
+    lastOverlay = overlay;
+  }
+  const toast = document.querySelector(".wx-top-toast-text");
+  const value = toast?.textContent || "";
+  if (value && value !== lastToast) arrive(toast, "translateY(-4px)", 155);
+  lastToast = value;
+}

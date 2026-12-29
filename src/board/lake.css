@@ -355,3 +355,22 @@ html[data-lake] #app .settings-shell .setting-row:hover { border-color:color-mix
 html[data-lake][data-lake-motion=full] :is(.team-doc,.emp-detail,.team-compare,.aa-table,.aa-request) { animation:lake-rise 180ms var(--lake-ease); }
 html[data-lake][data-lake-motion=full] :is(.emp-ok,.aa-row small[role=status]) { animation:lake-confirm 160ms var(--lake-ease); }
 html[data-lake]:is([data-reduce-motion=true],[data-perf-mode=true]) :is(*),html[data-lake]:is([data-reduce-motion=true],[data-perf-mode=true]) *::before { transition:none !important; animation:none !important; }
+
+html[data-lake] :is(.lake-pop,.mb-dialog,.mb-popover,.direct-topics-popover,.wx-plus-menu,.wx-target-popover) { color:var(--mb-fg); background:var(--mb-bg); box-shadow:var(--lake-lift),0 0 0 1px var(--mb-stroke); }
+html[data-lake] :is(.mb-popover,.direct-topics-popover,.wx-plus-menu,.wx-target-popover) { border-radius:12px; padding:6px; }
+html[data-lake] :is(.mb-popover,.direct-topics-popover,.wx-plus-menu,.wx-target-popover) button:enabled:hover { background:var(--mb-wash); color:var(--mb-blue); }
+html[data-lake] :is(.mb-toast,.download-toast,.wx-top-toast) { border-radius:12px; box-shadow:var(--lake-lift); max-width:min(92vw,610px); overflow-wrap:anywhere; }
+html[data-lake] :is(.tc-empty,.team-empty,.mb-assets-empty,.lake-no-match) { color:var(--mb-muted); padding:24px; text-align:center; line-height:1.7; }
+html[data-lake] .lake-results button ~ .lake-no-match { display:none; }
+html[data-lake] .lake-loading { font-size:13px; color:var(--mb-muted); }
+.lake-loading::after { content:""; display:block; height:10px; margin-top:12px; border-radius:5px; background:linear-gradient(105deg,var(--mb-pane) 35%,var(--mb-stroke),var(--mb-pane) 65%) 100% 0/240% 100%; }
+html[data-lake][data-lake-motion=full] .lake-loading::after { animation:lake-load 1.4s ease-in-out 3; }
+@keyframes lake-load { to { background-position:0 0; } }
+html[data-lake][data-lake-motion=full] :is(.mb-dialog,.mb-popover,.direct-topics-popover,.wx-plus-menu,.wx-target-popover,.mb-toast,.lake-check) { animation:lake-rise 165ms var(--lake-ease); }
+html[data-lake][data-lake-motion=full] :is(.mb-btn,.lake-shell button,.group-send-btn,.modal-card .btn):enabled:active { scale:.975; }
+html[data-lake][data-lake-motion=simple] :is(.mb-dialog,.mb-popover,.mb-toast,.lake-check) { animation:lake-fade 100ms ease-out; }
+html[data-lake] .mb-panel .mb-dialog { max-width:calc(100% - 24px); overflow:auto; }
+html[data-lake] .lake-pop { max-height: min(80vh,720px); overflow:auto; }
+html[data-lake] .lake-pop header { position:sticky; top:-20px; padding-block:8px; z-index:1; background:var(--mb-bg); }
+html[data-lake] .lake-pop input { position:sticky; top:40px; z-index:1; }
+html[data-lake] .lake-results button { scroll-margin-top:100px; }

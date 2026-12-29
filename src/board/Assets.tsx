@@ -258,7 +258,7 @@ export function Assets({ initialId = "", create }: { initialId?: string; create?
         <input type="date" aria-label={text("归档日期", "Archive date")} value={day} onChange={(e) => setFilters({ ...filters, day: e.target.value })} />
         <Button variant="link" onClick={() => setFilters(empty)}>{text("清空筛选", "Clear filters")}</Button>
       </div>
-      <p role="status">{loading ? t("加载中…") : productionMessage(notice) || text(visible.length + " 件素材", visible.length === 1 ? "1 asset" : visible.length + " assets") + " · " +
+      <p className={loading && create ? "lake-loading" : undefined} role="status">{loading ? t("加载中…") : productionMessage(notice) || text(visible.length + " 件素材", visible.length === 1 ? "1 asset" : visible.length + " assets") + " · " +
         (trash ? text("回收期间不能作为参考图使用。", "Restore before using as a reference.") : t("原件保存在本机，清理会话缓存后仍可打开。"))}</p>
       {create && !!removed.length && <div className="mb-asset-filters"><Button disabled={disabled} onClick={undo}><RotateCcw/>{text("撤销移入回收站", "Undo move to trash")} · {removed.length}</Button></div>}
       {!!selection.length && <div className="mb-asset-filters lake-selection"><b>{text("已选", "Selected")} · {selection.length}</b>
