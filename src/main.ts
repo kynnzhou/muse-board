@@ -8495,7 +8495,9 @@ function reconcileChatScrollAfterMediaLoad(imgEl: HTMLElement): void {
 function bindChatMessageScrollTracking(): void {
   document.querySelectorAll<HTMLElement>(".group-messages[data-chat-scroll-key]").forEach((msgEl) => {
     const key = msgEl.dataset.chatScrollKey;
-    if (!key) return;
+    // A focused group composer replaces the messages but keeps their scroll container.
+    if (!key || msgEl.dataset.scrollBound) return;
+    msgEl.dataset.scrollBound = "1";
     const markUserIntent = () => {
       msgEl.dataset.userInteracted = "1";
     };
@@ -32118,7 +32120,7 @@ async function bootstrap(): Promise<void> {
     }
     streamRenderStates.clear();
   };
-  const paintStreamMessageNow = (key: string, id: string): void => {
+  const findStreamMessage = (key: string, id: string) => {
     if (!snapshot) return;
     const group = snapshot.groupChats.find((entry) => `group:${entry.id}` === key);
     const chat = group
@@ -32126,9 +32128,16 @@ async function bootstrap(): Promise<void> {
       : snapshot.cueDirectChats?.find(
           (entry) => `direct:${entry.providerId ?? "cue"}:${entry.accountUuid}` === key
         );
-    const message =
-      (group ?? chat)?.messages.find((entry) => entry.id === id) ??
-      chat?.archivedTopics?.flatMap((topic) => topic.messages).find((entry) => entry.id === id);
+    const current = (group ?? chat)?.messages.find(entry => entry.id === id);
+    if (current) return { message: current, group };
+    for (const topic of chat?.archivedTopics ?? []) {
+      const archived = topic.messages.find(entry => entry.id === id);
+      if (archived) return { message: archived, group };
+    }
+  };
+  const paintStreamMessageNow = (key: string, id: string): void => {
+    if (!snapshot) return;
+    const { group, message } = findStreamMessage(key, id) ?? {};
     if (!message || !["streaming", "queued", "sending"].includes(message.status)) return;
     const container = document.querySelector<HTMLElement>(
       `.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`
@@ -32153,13 +32162,7 @@ async function bootstrap(): Promise<void> {
   await Promise.allSettled([
     withBootTimeout(
       listen<[string, string, string]>("manager-stream-text", ({ payload: [key, id, content] }) => {
-    if (!snapshot) return;
-    const group = snapshot.groupChats.find((entry) => `group:${entry.id}` === key);
-    const chat = group ? undefined : snapshot.cueDirectChats?.find(
-      (entry) => `direct:${entry.providerId ?? "cue"}:${entry.accountUuid}` === key
-    );
-    const message = (group ?? chat)?.messages.find((entry) => entry.id === id)
-      ?? chat?.archivedTopics?.flatMap((topic) => topic.messages).find((entry) => entry.id === id);
+    const message = findStreamMessage(key, id)?.message;
     if (!message || !["streaming", "queued", "sending"].includes(message.status)) return;
     if (message.status !== "streaming") {
       message.status = "streaming";

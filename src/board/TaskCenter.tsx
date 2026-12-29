@@ -1,6 +1,6 @@
 import { text } from "./productionLanguage";
 import { boardError, boardLocale, tr } from "./boardMessages";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ArrowUpRight, Paperclip, RefreshCw, RotateCcw, Search, Send, Trash2 } from "lucide-react";
 import { Button } from "./Button";
@@ -143,12 +143,11 @@ function TaskActions({ task, disabled, run }: { task: Task; disabled: boolean; r
   );
 }
 
-function TaskDetail({ task, tasks, disabled, run, open }: {
-  task: Task; tasks: Task[]; disabled: boolean; run: Run; open: (id: string) => void;
+function TaskDetail({ task, tasks, byId, disabled, run, open }: {
+  task: Task; tasks: Task[]; byId: Map<string, Task>; disabled: boolean; run: Run; open: (id: string) => void;
 }) {
   const result = task.result;
   // Follow explicit links only. An account can have many unrelated conversations.
-  const byId = new Map(tasks.map(t => [t.id, t]));
   const parents: Task[] = [];
   let parent = task.parentId && byId.get(task.parentId);
   const seen = new Set([task.id]);
@@ -255,12 +254,18 @@ export function TaskCenter({ initialId = "", back }: { initialId?: string; back?
   useEffect(() => { void refresh(); }, []);
   useEffect(() => {
     if (readError || !tasks.some(active)) return;
-    const timer = window.setInterval(() => void refresh(), 5000);
-    return () => window.clearInterval(timer);
+    const poll = () => { if (!document.hidden) void refresh(); };
+    const timer = window.setInterval(poll, 5000);
+    document.addEventListener("visibilitychange", poll);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", poll);
+    };
   }, [tasks, readError]);
 
   const term = query.trim().toLowerCase();
-  const visible = tasks.filter(t =>
+  const byId = useMemo(() => new Map(tasks.map(t => [t.id, t])), [tasks]);
+  const visible = useMemo(() => tasks.filter(t =>
     (!project || t.project === project) && (!person || owner(t) === person) &&
     (!day || new Date(t.createdAt - new Date(t.createdAt).getTimezoneOffset()*60000).toISOString().slice(0,10) === day) &&
     (!status || t.status === status) && (!kind || t.kind === kind) &&
@@ -268,10 +273,15 @@ export function TaskCenter({ initialId = "", back }: { initialId?: string; back?
       t.project, t.batchId, t.topicId, t.groupId, t.result?.content, t.result?.error,
       ...(t.result?.replies?.map(r => r.content) ?? [])]
       .some(value => value?.toLowerCase().includes(term))),
-  );
+  ), [tasks, project, person, day, status, kind, term]);
   // Keep a stale approval target empty until the user chooses another task.
-  const missing = !!selected && !tasks.some(t => t.id === selected);
-  const current = visible.find(t => t.id === selected) ?? (missing ? undefined : visible[0]);
+  const missing = !!selected && !byId.has(selected);
+  const index = Math.max(0, visible.findIndex(t => t.id === selected));
+  const current = missing ? undefined : visible[index];
+  // Derive the page from the selected ID so a linked task stays visible after a refresh.
+  const pageSize = 60;
+  const pages = Math.ceil(visible.length / pageSize);
+  const page = Math.floor(index / pageSize);
   const disabled = loading || writing || !!readError;
   async function run(action: Action, value?: string) {
     if (!current || disabled || pending.current) return;
@@ -340,14 +350,20 @@ export function TaskCenter({ initialId = "", back }: { initialId?: string; back?
             <option key={id} value={id}>{tr(kinds[id] ?? id)}</option>
           ))}
         </select>
+        {pages > 1 && <label className="tc-pages">{text("页码", "Page")}
+          <select aria-label={text("任务页码", "Task page")} disabled={writing} value={page}
+            onChange={e => select(visible[Number(e.target.value) * pageSize].id)}>
+            {Array.from({ length: pages }, (_, i) => <option key={i} value={i}>{i + 1} / {pages}</option>)}
+          </select>
+        </label>}
       </div>
       {!loading && missing && <p role="status">{text("原任务已不可用，已返回列表。","The task is no longer available. Showing the list.")}</p>}
       {readError && <p role="alert" className="tc-error">{tr("读取任务失败，请刷新重试。")}{boardError(readError.message)}</p>}
       {error && <div role="alert" className="tc-line tc-error">{error.code} {tr("操作失败。")}{boardError(error.message)}<Button variant="link" onClick={() => setError(undefined)}>{tr("关闭提示")}</Button></div>}
       {visible.length ? (
         <div className="tc-split">
-          <nav className="tc-list" aria-label={tr("任务列表")}>
-            {visible.map(t => (
+          <nav key={"page-" + page} className="tc-list" aria-label={tr("任务列表")}>
+            {visible.slice(page * pageSize, (page + 1) * pageSize).map(t => (
               <button key={t.id} aria-current={t.id === current?.id} disabled={writing} onClick={() => select(t.id)}>
                 <span className="tc-line"><Status task={t} /><small>{dates[boardLocale()].format(t.createdAt)}</small></span>
                 <b>{t.prompt}</b>
@@ -355,7 +371,7 @@ export function TaskCenter({ initialId = "", back }: { initialId?: string; back?
               </button>
             ))}
           </nav>
-          {current && <TaskDetail key={current.id} task={current} tasks={tasks} disabled={disabled} run={run} open={open} />}
+          {current && <TaskDetail key={"task-" + current.id} task={current} tasks={tasks} byId={byId} disabled={disabled} run={run} open={open} />}
         </div>
       ) : !readError && (
         <div className="tc-empty" role="status">

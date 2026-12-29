@@ -16,7 +16,7 @@ test("archive recent and earlier attachments, retry locally and reopen by ID", a
     },
     plugins: [{ name: "isolated-chat", setup(builder) {
       builder.onLoad({ filter: /board[\\/]mount[.]tsx$/ }, () => ({
-        contents: "export function mountBoard(){} export function updateBoard(){} export const boardHasPendingWork=()=>false;",
+        contents: "export function mountBoard(open,state,actions){window.closeBoard=open && actions.close} export function updateBoard(){} export const boardHasPendingWork=()=>false;",
       }));
     } }],
     bundle: true, write: false, outdir: "out", jsx: "automatic",
@@ -64,6 +64,11 @@ test("archive recent and earlier attachments, retry locally and reopen by ID", a
               state.activeGroupId = "g1";
               state.groupChats = [{ id: "g1", name: "Test", members: [sender], messages: [message("new")],
                 createdAtMs: 123, workflowMode: "parallel", sharedSkills: [], memberRoles: [], threadBindings: [] }];
+              window.repeatSnapshot = () => {
+                state.stateVersion++;
+                state.groupChats[0].messages[0].content = "updated " + state.stateVersion;
+                window.listeners["manager-state-changed"]({ payload: structuredClone(state) });
+              };
             }
             return state;
           }
@@ -95,6 +100,29 @@ test("archive recent and earlier attachments, retry locally and reopen by ID", a
       }, kind);
       await page.addScriptTag({ content: outputFiles[0].text });
       await page.waitForFunction(() => window.__maamAppMounted);
+      await page.evaluate(() => window.closeBoard());
+      await page.waitForFunction(() => window.closeBoard === false);
+      if (kind === "group") {
+        const extraBindings = await page.evaluate(() => {
+          const input = document.querySelector("#group-chat-input");
+          input.focus();
+          input.value = "草稿 draft";
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+          input.setSelectionRange(1, 3);
+          const container = document.querySelector(".group-messages");
+          const original = container.addEventListener;
+          let count = 0;
+          container.addEventListener = function (event, ...args) {
+            if (event === "scroll") count++;
+            return original.call(this, event, ...args);
+          };
+          for (let i = 0; i < 20; i++) window.repeatSnapshot();
+          delete container.addEventListener;
+          return { count, connected: container.isConnected, focused: document.activeElement === input,
+            updated: container.textContent.includes("updated 21"), draft: input.value, caret: input.selectionStart };
+        });
+        assert.deepEqual(extraBindings, { count: 0, connected: true, focused: true, updated: true, draft: "草稿 draft", caret: 1 });
+      }
       const button = page.locator("[data-asset-archive]");
       assert.equal(await button.count(), 1, kind + " " + errors.join(", "));
       assert.equal(await page.locator("[data-media-save-cache]").count(), 1);

@@ -24,6 +24,8 @@
   color: var(--mb-fg);
 }
 .tc-filters label { flex: 1 1 240px; }
+.tc-filters label.tc-pages { flex: none; padding: 0 0 0 9px; }
+.tc-center .tc-pages select { max-width: 100%; border: 0; }
 .tc-filters svg, .tc-file svg { color: var(--mb-muted); }
 .tc-filters input { width: 100%; }
 .tc-center .tc-filters select { max-width: 45%; }
