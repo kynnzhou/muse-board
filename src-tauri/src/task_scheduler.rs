@@ -175,7 +175,7 @@ pub(crate) fn depleted(account: &AccountRecord) -> bool {
 // Independent tasks have no direct-chat placeholder. Count their reservations separately.
 pub(crate) fn reservations(root: &Path) -> Out {
   let conn = db(root)?;
-  let mut stmt = conn.prepare("SELECT body FROM work WHERE json_extract(body,'$.status') IN ('running','submitted','waiting_approval') AND (json_extract(body,'$.isolated')=1 OR json_extract(body,'$.studioProtocol')=1)").map_err(err)?;
+  let mut stmt = conn.prepare(&format!("SELECT body FROM work WHERE {}", super::RESERVED)).map_err(err)?;
   let bodies = stmt
     .query_map([], |row| row.get::<_, String>(0))
     .map_err(err)?

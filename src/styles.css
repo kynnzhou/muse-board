@@ -3969,6 +3969,28 @@ body,
   gap: 14px;
 }
 
+.chat-history-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+@media (max-width: 760px) {
+  .wx-desktop .group-input-row {
+    flex-wrap: wrap;
+  }
+
+  .wx-desktop .group-input-row > .composer-input-box {
+    flex-basis: 100%;
+    order: -1;
+  }
+
+  .wx-desktop .group-send-btn {
+    margin-left: auto;
+  }
+}
+
 .group-empty-chat {
   margin: auto;
   max-width: 400px;
@@ -4892,6 +4914,7 @@ body,
 }
 
 .group-chat-input {
+  field-sizing: content;
   flex: 1;
   min-height: 38px;
   max-height: 132px;

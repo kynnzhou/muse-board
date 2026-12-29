@@ -1,6 +1,7 @@
 // Modified for Muse Board, 2026-12-26.
 const APP_COMMANDS: &[&str] = &[
   "get_manager_state",
+  "get_board_state",
   "set_muse_auto_approval",
   "muse_review_status",
   "mark_manager_ui_painted",

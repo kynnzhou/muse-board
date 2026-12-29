@@ -68,6 +68,12 @@ function access<T>(
 }
 function CopyValue({ value, label }: { value: string; label: string }) {
   const [status, setStatus] = useState("");
+  useEffect(() => { setStatus(""); }, [value]);
+  useEffect(() => {
+    if (status !== text("已复制", "Copied")) return;
+    const timer = window.setTimeout(() => setStatus(""), 2200);
+    return () => clearTimeout(timer);
+  }, [status]);
   async function copy() {
     try {
       await navigator.clipboard.writeText(value);
@@ -139,7 +145,9 @@ function Consent({ reload }: {reload: () => void}) {
   </section>;
 }
 
-export function AgentAccess() {
+export function AgentAccess({ configure }: { configure?: () => void } = {}) {
+  const [section, selectSection] = useState(0);
+  const tabs = [text("本机", "Local"),text("远程", "Remote"),text("客户端", "Clients"),text("技能", "Skills")];
   const permissions = scopes();
   const events = operations();
   const [settings, setSettings] = useState<Settings>();
@@ -241,10 +249,12 @@ export function AgentAccess() {
         {loading && <p role="status">{text("正在读取本机连接设置…", "Loading connections…")} </p>}
         {settings && (
           <>
-            <div className="aa-guide">
+            {configure && <div className="team-tabs">{tabs.map((label,i)=><button key={i} aria-pressed={section===i} onClick={()=>selectSection(i)}>{label}</button>)}</div>}
+            {(!configure || section === 0) && <div className="aa-guide">
               <div className="aa-row">
                 <ShieldCheck />
                 <b>{text("本机 MCP", "Local MCP")} </b>
+                {configure && <Button onClick={configure}>{text("配置服务", "Configure service")}</Button>}
                 <small>
                   {settings.enabled === null
                     ? text("未读取到端口配置", "Port unknown")
@@ -269,11 +279,13 @@ export function AgentAccess() {
                   <li>{text("连接后执行 tools/list 并检查调用记录。丢失密钥时先撤销再新建。", "Run tools/list and check Activity. Revoke lost keys before replacing them.")}</li>
                 </ol>
               </details>
-            </div>
-            <Consent reload={reload} />
-            <AgentRemote />
-            <AgentSkill />
-            <div className="team-tabs">
+            </div>}
+            {configure ? <>
+              <div hidden={section !== 0}><Consent reload={reload}/></div>
+              <div hidden={section !== 1}><AgentRemote/></div>
+              <div hidden={section !== 3}><AgentSkill/></div>
+            </> : <><Consent reload={reload}/><AgentRemote/><AgentSkill/></>}
+            {(!configure || section === 2) && <><div className="team-tabs">
               <button
                 type="button"
                 aria-pressed={!history}
@@ -365,7 +377,7 @@ export function AgentAccess() {
                   </div>
                 )}
               </>
-            )}
+            )}</>}
           </>
         )}
       </main>

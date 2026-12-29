@@ -1,3 +1,5 @@
+import { loadMediaUrl, rememberSize } from "./mediaResources";
+import { chatWindow } from "./chatWindow";
 /// <reference types="vite/client" />
 // Modified for Muse Board, 2026-12-26.
 import boardLogo from "./board/art/mark.png";
@@ -56,6 +58,12 @@ if (typeof window !== "undefined") {
 }
 import "./styles.css";
 import "./board/shell.css";
+import { updateChatMotion, updateOverlayMotion } from "./board/lakeMotion";
+import { applyLakeOptions, lakeOptionsHtml, preference, remember } from "./board/LakeShell";
+let lakeLayout = preference("layout") === "lake";
+applyLakeOptions();
+let lakeOverlay = false;
+const editedSettings = new WeakSet<object>();
 import { reviewStatus, currentSummary, reviewSources, reviewRoot, reviewDelivery } from "./board/group-review";
 import { refreshReviewRows } from "./board/review";
 import {
@@ -592,7 +600,7 @@ const museNetDraftState: {
 };
 
 type ModalMode =
-  | { kind: "muse-board"; entry?: { account?: string; history?: boolean } }
+  | { kind: "muse-board"; entry?: { account?: string; history?: boolean; studio?: string } }
   | { kind: "none" }
   | ({ kind: "add"; providerId: ProviderId } & AccountDraft)
   | ({ kind: "rename"; account: AccountRecord } & AccountDraft)
@@ -1026,7 +1034,7 @@ function isSafeExternalHttpUrl(raw: string): boolean {
   return /^https?:\/\//i.test(raw.trim());
 }
 
-function base64ToUint8Array(dataBase64: string): Uint8Array {
+function base64ToUint8Array(dataBase64: string): Uint8Array<ArrayBuffer> {
   const binStr = atob(dataBase64);
   const bytes = new Uint8Array(binStr.length);
   for (let i = 0; i < binStr.length; i += 1) {
@@ -1340,22 +1348,8 @@ function setPdfPreviewCached(
   }
 }
 
-async function getOrCreateMediaBlobUrl(cacheFile: string): Promise<string> {
-  const cached = mediaObjectUrlCache.get(cacheFile);
-  if (cached) {
-    setMediaObjectUrlCached(cacheFile, cached);
-    return cached;
-  }
-  const payload = await fetchCachedMediaPayload(cacheFile);
-  const binStr = atob(payload.dataBase64);
-  const bytes = new Uint8Array(binStr.length);
-  for (let i = 0; i < binStr.length; i += 1) {
-    bytes[i] = binStr.charCodeAt(i);
-  }
-  const blob = new Blob([bytes], { type: payload.mimeType || "application/octet-stream" });
-  const blobUrl = URL.createObjectURL(blob);
-  setMediaObjectUrlCached(cacheFile, blobUrl);
-  return blobUrl;
+function getOrCreateMediaBlobUrl(cacheFile: string): Promise<string> {
+  return loadMediaUrl(cacheFile, mediaObjectUrlCache, fetchCachedMediaPayload, setMediaObjectUrlCached, base64ToUint8Array);
 }
 
 function pumpMediaHydrateQueue(): void {
@@ -1409,7 +1403,12 @@ function enqueueMediaHydrate(el: HTMLElement, cacheFile: string): void {
 }
 
 function hydrateCachedMediaElements(): void {
-  const useObserver = isMobileRuntimeHint() && typeof IntersectionObserver !== "undefined";
+  // Re-rendering replaces the chat DOM while older reads may still be in flight.
+  mediaHydrateObserver?.disconnect();
+  for (let i = mediaHydrateQueue.length - 1; i >= 0; i--) {
+    if (!mediaHydrateQueue[i].el.isConnected) mediaHydrateQueue.splice(i, 1);
+  }
+  const useObserver = typeof IntersectionObserver !== "undefined";
   if (useObserver && !mediaHydrateObserver) {
     mediaHydrateObserver = new IntersectionObserver(
       (entries) => {
@@ -1733,6 +1732,11 @@ function utf8ToBase64(text: string): string {
 
 function autoResizeComposerTextarea(el: HTMLTextAreaElement | null): void {
   if (!el) return;
+  // Let supported WebViews size during layout instead of forcing it on each render.
+  if (CSS.supports("field-sizing", "content")) {
+    el.style.height = "";
+    return;
+  }
   el.style.height = "auto";
   const next = Math.min(Math.max(el.scrollHeight, 36), 132);
   el.style.height = `${next}px`;
@@ -1794,7 +1798,9 @@ function archiveButton(owner: string, messageId: string, cacheFile?: string | nu
   const key = JSON.stringify([owner, messageId, cacheFile]);
   const pending = archiving.has(key);
   const label = pending ? tHtml("保存中…") : failedArchive === key ? tHtml("重试归档") : tHtml("归档");
-  return `<button class="${cls}" type="button" data-asset-archive="${escapeHtml(key)}" ${pending ? "disabled" : ""}>${label}</button>`;
+  const create = lakeLayout && cls === "mini-link-btn" && modal.kind === "none"
+    ? `<button class="${cls}" type="button" data-asset-archive="${escapeHtml(key)}" data-create-from-image ${pending ? "disabled" : ""}>${getLanguage() === "en" ? "Archive & create" : "归档并创作"}</button>` : "";
+  return `<button class="${cls}" type="button" data-asset-archive="${escapeHtml(key)}" ${pending ? "disabled" : ""}>${label}</button>${create}`;
 }
 
 async function archiveAttachment(button: HTMLButtonElement): Promise<void> {
@@ -1819,7 +1825,7 @@ async function archiveAttachment(button: HTMLButtonElement): Promise<void> {
   button.textContent = t("保存中…");
   let notice: string;
   try {
-    await invoke("board_workspace", {
+    const saved = await invoke<{id: string; mimeType: string; sizeBytes: number}>("board_workspace", {
       action: "asset_archive",
       args: {
         sourceKind, sourceId, sourceMessageId: message.id, taskId, cacheFile,
@@ -1831,6 +1837,13 @@ async function archiveAttachment(button: HTMLButtonElement): Promise<void> {
     });
     if (failedArchive === key) failedArchive = "";
     notice = t("已保存到本机附件归档。");
+    if (button.hasAttribute("data-create-from-image") && modal.kind === "none" && button.isConnected) {
+      if (["image/jpeg","image/png","image/webp"].includes(saved.mimeType) && saved.sizeBytes <= 20*1024*1024) {
+        await setModal({kind:"muse-board",entry:{studio:saved.id}});
+        return;
+      }
+      notice = getLanguage() === "en" ? "Archived. This image cannot be used as a reference." : "已归档，图片格式或大小不支持作为参考。";
+    }
   } catch {
     failedArchive = key;
     notice = t("归档失败，请检查本机缓存和磁盘空间后重试。无需重发消息。");
@@ -3446,10 +3459,16 @@ function getEffectiveRailWidth(): number {
   return 0; // Platform filters now live inside the session column.
 }
 
+function desktopContentWidth(): number {
+  if (!document.documentElement.hasAttribute("data-lake")) return window.innerWidth;
+  const style = getComputedStyle(document.documentElement);
+  return window.innerWidth - parseFloat(style.getPropertyValue("--lake-side")) - parseFloat(style.getPropertyValue("--lake-edge"));
+}
+
 function getEffectiveListWidth(): number {
   const raw = desktopSidebarLayout.listVisible ? desktopSidebarLayout.listWidth : 0;
   if (raw <= 0) return 0;
-  const vw = window.innerWidth;
+  const vw = desktopContentWidth();
   if (Number.isFinite(vw) && vw > 320) {
     const rw = getEffectiveRailWidth();
     const maxList = Math.max(0, Math.floor(vw - rw - 260));
@@ -3588,7 +3607,7 @@ function topbarLeftPadding(zoomPercent?: number): number {
   return Math.max(92, Math.ceil(28 + (54 + 10) / zoom));
 }
 
-function applyDesktopSidebarDom(animate = false): void {
+function applyDesktopSidebarDom(animate = false, listWidth = getEffectiveListWidth()): void {
   const shell = document.querySelector<HTMLElement>(".desktop-shell.wx-desktop");
   if (!shell) return;
   if (desktopLayoutAnimTimer !== null) {
@@ -3608,7 +3627,7 @@ function applyDesktopSidebarDom(animate = false): void {
   }
 
   const rw = getEffectiveRailWidth();
-  const lw = getEffectiveListWidth();
+  const lw = listWidth;
   const topbarPl = topbarLeftPadding(
     modal.kind === "settings" ? modal.uiZoomPercent : snapshot?.settings.uiZoomPercent,
   );
@@ -3914,10 +3933,10 @@ function computeDesktopSplitLayout(): {
   const leftVisible = isDesktopSplitLeftVisible();
   const leftW = leftVisible ? getDesktopLeftPaneWidth() : 0;
   const minStageW = leftVisible ? 280 : 0;
-  const availWithList = window.innerWidth - leftW - minStageW - rightRailSpace - 230;
+  const availWithList = desktopContentWidth() - leftW - minStageW - rightRailSpace - 230;
   const effectiveListVisible = desktopSplitSocialListVisible && availWithList >= 260;
   const rightExtra = rightRailSpace + (effectiveListVisible ? 230 : 0);
-  const avail = window.innerWidth - leftW - minStageW - rightExtra;
+  const avail = desktopContentWidth() - leftW - minStageW - rightExtra;
   const maxAllowed = Math.max(220, Math.min(960, avail));
   const minPaneW = Math.min(260, maxAllowed);
   const splitWidth = Math.max(minPaneW, Math.min(desktopSplitSocialWidth, maxAllowed));
@@ -4093,7 +4112,7 @@ function waitNextFramePainted(): Promise<void> {
 }
 
 function computeDesktopOverlayShouldHide(): boolean {
-  return (
+  return (lakeOverlay ||
     modal.kind !== "none" ||
     hasActiveExtensionModal() ||
     Boolean(findDesktopExtensionTab(desktopTab)?.hidesNativeWebview) ||
@@ -4257,7 +4276,7 @@ function canShowDesktopDrawer(): boolean {
         })()
       : 76
     : 0;
-  return desktopDrawerOpen && window.innerWidth - getDesktopLeftPaneWidth() - splitExtra >= 605;
+  return desktopDrawerOpen && desktopContentWidth() - getDesktopLeftPaneWidth() - splitExtra >= 605;
 }
 
 async function setDesktopDrawerOpen(open: boolean): Promise<void> {
@@ -8482,7 +8501,9 @@ function reconcileChatScrollAfterMediaLoad(imgEl: HTMLElement): void {
 function bindChatMessageScrollTracking(): void {
   document.querySelectorAll<HTMLElement>(".group-messages[data-chat-scroll-key]").forEach((msgEl) => {
     const key = msgEl.dataset.chatScrollKey;
-    if (!key) return;
+    // A focused group composer replaces the messages but keeps their scroll container.
+    if (!key || msgEl.dataset.scrollBound) return;
+    msgEl.dataset.scrollBound = "1";
     const markUserIntent = () => {
       msgEl.dataset.userInteracted = "1";
     };
@@ -8520,12 +8541,14 @@ function bindChatMessageScrollTracking(): void {
   });
 
   document.querySelectorAll<HTMLImageElement>(".group-messages img.group-media-img").forEach((img) => {
+    if (img.dataset.dimBound) return;
+    img.dataset.dimBound = "1";
     const recordDimAndReconcile = () => {
       if (img.naturalWidth > 0 && img.naturalHeight > 0) {
         const size = computeMediaImgDisplaySize(img.naturalWidth, img.naturalHeight);
         const dimKey = img.dataset.dimKey;
         if (dimKey) {
-          mediaImageDimensions.set(dimKey, size);
+          rememberSize(mediaImageDimensions, dimKey, size);
         }
         if (!img.style.width || !img.style.height) {
           img.style.width = `${size.width}px`;
@@ -8552,7 +8575,7 @@ function bindChatMessageScrollTracking(): void {
         };
         const vk = video.dataset.videoKey;
         if (vk) {
-          mediaVideoDimensions.set(vk, dim);
+          rememberSize(mediaVideoDimensions, vk, dim);
         }
         video.style.width = `${dim.width}px`;
         video.style.height = `${dim.height}px`;
@@ -8923,6 +8946,8 @@ if (typeof document !== "undefined") {
 
 async function closeCurrentModal(): Promise<void> {
   if (closingCurrentModal) return;
+  if (modal.kind === "settings" && editedSettings.has(modal) &&
+      !window.confirm(getLanguage() === "en" ? "Discard unsaved settings?" : "放弃未保存的设置？")) return;
   closingCurrentModal = true;
   try {
     const prev = modalReturnStack.pop();
@@ -10459,6 +10484,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     `;
 
     const appearanceTabHtml = `
+      ${isMobile ? "" : `<div class="appearance-section"><div class="appearance-row-head">
+        <div class="appearance-title">${getLanguage() === "en" ? "Desktop layout" : "桌面布局"}</div>
+        <div class="appearance-seg" role="group">
+          ${[false,true].map(enabled => `<button class="appearance-seg-btn ${enabled === lakeLayout ? "active" : ""}" type="button" data-layout-lake="${enabled}" aria-pressed="${enabled === lakeLayout}">${getLanguage() === "en" ? (enabled ? "Mist Lake" : "Classic") : (enabled ? "雾湖" : "经典")}</button>`).join("")}
+        </div></div></div>`}
+      ${lakeLayout && !isMobile ? lakeOptionsHtml() : ""}
       <div class="appearance-section">
         <div class="appearance-row-head">
           <div>
@@ -15412,6 +15443,7 @@ let earlierMessages: {
   messages: GroupChatMessage[];
   lastRecent: GroupChatMessage[];
 } | null = null;
+let chatBrowse = { owner: "", query: "", page: 0 };
 
 function getRecentMessagesForOwner(state: ManagerSnapshot, owner: string): GroupChatMessage[] {
   if (owner.startsWith("group:")) {
@@ -15473,17 +15505,40 @@ function chatPage(state: ManagerSnapshot, owner: string, recent: GroupChatMessag
     m.content.toLowerCase().includes(query) || (m.senderName ?? "").toLowerCase().includes(query);
   const messages = query ? recent.filter(matches) : recent;
   const history = query ? loaded.filter(matches) : loaded;
+  if (chatBrowse.owner !== owner || chatBrowse.query !== query) {
+    chatBrowse = { owner, query, page: 0 };
+  }
+  const scrollKey = owner.startsWith("direct:") ? owner.split(":").slice(0, 3).join(":") : owner;
+  if (!query && forceChatScrollBottomKeys.has(scrollKey)) chatBrowse.page = 0;
+  if (!query && pendingScrollMessageId && recent.some((message) => message.id === pendingScrollMessageId)) {
+    chatBrowse.page = 0;
+  }
+  const view = chatWindow(history, messages, Boolean(query), chatBrowse.page);
+  chatBrowse.page = view.page;
   return {
-    owner, messages, history, before,
+    owner, messages: view.recent, history: view.history, before,
+    page: view.page, maxPage: view.maxPage, searching: Boolean(query),
     visible: messages.length + history.length, total: recent.length + loaded.length,
   };
 }
 
-function renderHistory({ owner, before, history }: ReturnType<typeof chatPage>): string {
-  const button = before > 0
-    ? `<button class="mini-link-btn" type="button" data-history-owner="${escapeHtml(owner)}" data-history-before="${before}">${tHtml("加载更早的消息")}</button>`
+function renderChatHistoryNav({ owner, before, page, maxPage, searching }: ReturnType<typeof chatPage>): string {
+  const ownerAttr = escapeHtml(owner);
+  const older = page < maxPage
+    ? `<button class="mini-link-btn" type="button" data-chat-page="${page + 1}" data-chat-owner="${ownerAttr}">${tHtml(searching ? "较早的匹配" : "较早的消息")}</button>`
+    : before > 0
+      ? `<button class="mini-link-btn" type="button" data-history-owner="${ownerAttr}" data-history-before="${before}">${tHtml("加载更早的消息")}</button>`
+      : "";
+  const newer = page > 0 ? `<button class="mini-link-btn" type="button" data-chat-page="${page - 1}" data-chat-owner="${ownerAttr}">${tHtml(searching ? "较新的匹配" : "较新的消息")}</button>` : "";
+  const latest = !searching && page > 1
+    ? `<button class="mini-link-btn" type="button" data-chat-page="0" data-chat-owner="${ownerAttr}">${tHtml("回到最新消息")}</button>`
     : "";
-  return button + history.map((message) => {
+  const status = searching && maxPage > 0 ? `<span class="chat-search-count">${tHtml("第 {0} / {1} 页", page + 1, maxPage + 1)}</span>` : "";
+  return older || newer || latest ? `<div class="chat-history-nav">${older}${newer}${latest}${status}</div>` : "";
+}
+
+function renderHistory({ owner, history }: ReturnType<typeof chatPage>): string {
+  return history.map((message) => {
     const name = message.role === "user" ? t("我") : message.senderName;
     const role = message.role === "user" ? "user" : "assistant";
     const content = message.noteActions?.length ? stripNoteActionBlocksForDisplay(message.content) : message.content;
@@ -15499,6 +15554,38 @@ function renderHistory({ owner, before, history }: ReturnType<typeof chatPage>):
   }).join("");
 }
 
+function renderChatPageChange(container: HTMLElement, patchGroup = true): void {
+  const key = container.dataset.chatScrollKey;
+  const group = patchGroup && snapshot && modal.kind === "none" && !imeComposing
+    ? snapshot.groupChats.find((entry) => `group:${entry.id}` === key) : undefined;
+  if (group && snapshot) {
+    const page = chatPage(snapshot, `group:${group.id}`, group.messages, groupSearchQuery.trim().toLowerCase());
+    container.innerHTML = renderGroupMessagesHtml(snapshot, group, computeGroupMemberAliasesForRender(snapshot, group), page);
+    const count = document.querySelector<HTMLElement>("#group-search-input")?.parentElement?.querySelector<HTMLElement>(".chat-search-count");
+    if (count) {
+      count.textContent = t("匹配 {0} / {1}", page.visible, page.total);
+      count.hidden = !groupSearchQuery.trim();
+    }
+    bindGroupMessageRegionEvents(snapshot, container);
+    hydrateCachedMediaElements();
+    bindChatMessageScrollTracking();
+  } else {
+    rerenderPreservingScroll();
+  }
+  if (!key || imeComposing) return;
+  const updated = document.querySelector<HTMLElement>(`[data-chat-scroll-key="${CSS.escape(key)}"]`);
+  if (updated) {
+    const latest = !chatBrowse.query && chatBrowse.page === 0;
+    setChatScrollTopProgrammatically(updated, latest ? updated.scrollHeight : 0, latest);
+  }
+}
+
+function renderChatSearchChange(patchMessages = false): void {
+  const container = document.querySelector<HTMLElement>(".group-messages[data-chat-scroll-key]");
+  if (container) renderChatPageChange(container, patchMessages);
+  else rerenderPreservingScroll();
+}
+
 async function loadHistory(button: HTMLButtonElement): Promise<void> {
   const owner = button.dataset.historyOwner;
   const before = Number(button.dataset.historyBefore);
@@ -15512,9 +15599,6 @@ async function loadHistory(button: HTMLButtonElement): Promise<void> {
     if (!button.isConnected || !page.length) return;
     const curStart = snapshot?.historyStarts?.[owner] ?? 0;
     const curRecent = snapshot ? getRecentMessagesForOwner(snapshot, owner) : [];
-    const height = container.scrollHeight;
-    const top = container.scrollTop;
-    const key = container.dataset.chatScrollKey!;
     if (earlierMessages?.owner === owner && earlierMessages.from === before) {
       earlierMessages = {
         ...earlierMessages,
@@ -15539,9 +15623,8 @@ async function loadHistory(button: HTMLButtonElement): Promise<void> {
     } else {
       return;
     }
-    rerenderPreservingScroll();
-    const updated = document.querySelector<HTMLElement>(`[data-chat-scroll-key="${CSS.escape(key)}"]`);
-    if (updated) setChatScrollTopProgrammatically(updated, top + updated.scrollHeight - height, false);
+    if (chatBrowse.owner === owner && !chatBrowse.query) chatBrowse.page++;
+    renderChatPageChange(container);
   } catch (error) {
     showInlineNotice(String(error));
   } finally {
@@ -15810,7 +15893,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       }
       ${cfg.drawerHtml ?? ""}
       ${cueStageError ? `<div class="update-error-box cue-direct-err" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
-      <div class="group-messages" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${renderHistory(page)}${msgsHtml}</div>
+      <div class="group-messages" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${renderChatHistoryNav(page)}${renderHistory(page)}${msgsHtml}</div>
       <div class="group-composer cue-direct-composer">
         <input id="direct-file-input" type="file" multiple hidden />
         <div id="direct-slash-menu" class="group-mention-menu slash-menu" hidden></div>
@@ -17556,8 +17639,9 @@ function bindReviewSources(root: ParentNode) {
       if (!id || !snapshot || modal.kind !== "none") return;
       const group = resolveEffectiveActiveGroup(snapshot);
       if (!group?.messages.some((m) => m.id === id)) return;
-      if (groupSearchQuery) {
+      if (groupSearchQuery || chatBrowse.page > 0) {
         groupSearchQuery = "";
+        chatBrowse.page = 0;
         render();
       }
       const row = document.querySelector<HTMLElement>(`.group-msg[data-msg-id="${CSS.escape(id)}"]`);
@@ -17582,7 +17666,7 @@ function renderGroupMessagesHtml(
     groupAliasCounts.set(k, (groupAliasCounts.get(k) ?? 0) + 1);
   }
   let prevGroupMsgMs: number | null = null;
-  return renderHistory(page) + (activeGroup.messages.length === 0
+  return renderChatHistoryNav(page) + renderHistory(page) + (activeGroup.messages.length === 0
     ? `
       <div class="group-empty-chat">
         <div class="group-empty-title">${tHtml("群聊已就绪")}</div>
@@ -18227,7 +18311,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         groupSearchOpen
           ? `<div class="chat-search-bar">
               <input id="group-search-input" class="chat-search-input" placeholder="${tHtml("搜索当前群聊消息内容或成员名称…")}" value="${escapeHtml(groupSearchQuery)}" />
-              ${groupQ ? `<span class="chat-search-count">${tHtml("匹配 {0} / {1}", page.visible, page.total)}</span>` : ""}
+              <span class="chat-search-count" ${groupQ ? "" : "hidden"}>${tHtml("匹配 {0} / {1}", page.visible, page.total)}</span>
               <button id="group-search-clear-btn" class="mini-link-btn" type="button">${tHtml("关闭")}</button>
             </div>`
           : ""
@@ -18428,6 +18512,9 @@ function render(): void {
     pendingRenderAfterComposition = false;
   }
   document.documentElement.dataset.platform = snapshot.platform;
+  document.documentElement.toggleAttribute("data-lake", lakeLayout && !isMobilePlatform(snapshot.platform));
+  // Read responsive shell dimensions before replacing its children.
+  const listWidth = getEffectiveListWidth();
   const sameModal = modal.kind !== "none" && modal.kind === lastRenderedModalKind;
   saveScrollPosition(sameModal);
 
@@ -18694,7 +18781,7 @@ function render(): void {
         ${renderModal(snapshot, provider)}
       </div>
     `;
-    applyDesktopSidebarDom(false);
+    applyDesktopSidebarDom(false, listWidth);
     syncDesktopLeftPaneWidthToBackend(false);
   }
 
@@ -19374,10 +19461,10 @@ function bindGroupMessageRegionEvents(
   });
 }
 
-async function visitMuseAccount(uuid: string, web: boolean) {
+async function visitMuseAccount(uuid: string, web?: boolean) {
   const a = snapshot?.accounts.find(item => item.providerId === "muse" && item.uuid === uuid);
   if (!a) throw new Error("账号已移除");
-  if (a.authState === "authenticated" && Boolean(a.lightweightChat) === web) {
+  if (web !== undefined && a.authState === "authenticated" && Boolean(a.lightweightChat) === web) {
     acceptSnapshot(await invoke<ManagerSnapshot>("set_account_lightweight_chat", {
       providerId: "muse", uuid, enabled: !web
     }));
@@ -19648,7 +19735,35 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       lightweightChat: Boolean(acc.lightweightChat),
     });
   }
+  if (lakeLayout) {
+    if (modal.kind === "none") updateChatMotion();
+    updateOverlayMotion(modal.kind);
+  }
+  document.querySelectorAll<HTMLButtonElement>("[data-lake-option]").forEach(button => {
+    button.onclick = () => {
+      remember(button.dataset.lakeOption!, button.value);
+      applyLakeOptions();
+      button.parentElement?.querySelectorAll("button").forEach(option => {
+        option.classList.toggle("active", button === option);
+        option.setAttribute("aria-pressed", String(button === option));
+      });
+    };
+  });
+  document.querySelectorAll<HTMLElement>("[data-layout-lake]").forEach(button => {
+    button.onclick = () => {
+      lakeLayout = button.dataset.layoutLake === "true";
+      remember("layout", lakeLayout ? "lake" : "classic");
+      rerenderPreservingScroll();
+    };
+  });
   mountBoard(modal.kind === "muse-board", state, {
+    lake: lakeLayout && !isMobilePlatform(state.platform) ? {
+      mode: state.conflicts.length || hasActiveExtensionModal() ? "blocked" : modal.kind === "muse-board" ? "board" : modal.kind === "none" ? "chat" : modal.kind === "settings" ? "settings" : "blocked",
+      openBoard: () => { void setModal({kind:"muse-board"}); },
+      configure: tab => { void openSettingsModal(tab); },
+      overlay: visible => { lakeOverlay = visible; syncDesktopOverlayActive(); },
+      command: () => { void setModal({kind:"command-palette", query:""}).then(() => document.getElementById("cmd-palette-input")?.focus()); },
+    } : undefined,
     entry: modal.kind === "muse-board" ? modal.entry : undefined,
     windowAction: (action) => { void invoke("window_control", { action }).catch(() => {}); },
     theme: (dark) => {
@@ -21529,7 +21644,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (!groupSearchOpen) {
       groupSearchQuery = "";
     }
-    rerenderPreservingScroll();
+    renderChatSearchChange();
     if (groupSearchOpen) {
       document.querySelector<HTMLInputElement>("#group-search-input")?.focus();
     }
@@ -21537,13 +21652,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector<HTMLInputElement>("#group-search-input")?.addEventListener("input", (ev) => {
     groupSearchQuery = (ev.currentTarget as HTMLInputElement).value;
-    rerenderPreservingScroll();
+    renderChatSearchChange(true);
   });
 
   document.querySelector("#group-search-clear-btn")?.addEventListener("click", () => {
     groupSearchOpen = false;
     groupSearchQuery = "";
-    rerenderPreservingScroll();
+    renderChatSearchChange();
   });
 
   document.querySelector("#group-export-md-btn")?.addEventListener("click", () => {
@@ -22991,6 +23106,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  if (lakeLayout) document.querySelector(".settings-modal-card")?.addEventListener("input", event => {
+    if (modal.kind === "settings" && !(event.target as Element).matches("#modal-language-select,[type=search],#modal-ui-zoom-slider,[id^=appearance-]")) editedSettings.add(modal);
+  }, true);
   document.querySelectorAll<HTMLButtonElement>("[data-settings-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (modal.kind !== "settings" || modal.saving) return;
@@ -25802,19 +25920,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!directSearchOpen) {
         directSearchQuery = "";
       }
-      rerenderPreservingScroll();
+      renderChatSearchChange();
       if (directSearchOpen) {
         document.querySelector<HTMLInputElement>("#direct-search-input")?.focus();
       }
     });
     document.querySelector<HTMLInputElement>("#direct-search-input")?.addEventListener("input", (ev) => {
       directSearchQuery = (ev.currentTarget as HTMLInputElement).value;
-      rerenderPreservingScroll();
+      renderChatSearchChange();
     });
     document.querySelector("#direct-search-clear-btn")?.addEventListener("click", () => {
       directSearchOpen = false;
       directSearchQuery = "";
-      rerenderPreservingScroll();
+      renderChatSearchChange();
     });
     document.querySelector("#direct-export-md-btn")?.addEventListener("click", () => {
       const chat = (state.cueDirectChats ?? []).find(
@@ -30490,6 +30608,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
       }
       if (saved && modal === currentModal) {
+        editedSettings.delete(currentModal);
         if (modalReturnStack.at(-1)?.kind === "muse-board") await closeCurrentModal();
         else await setModal({ kind: "none" });
       }
@@ -32062,7 +32181,7 @@ async function bootstrap(): Promise<void> {
     }
     streamRenderStates.clear();
   };
-  const paintStreamMessageNow = (key: string, id: string): void => {
+  const findStreamMessage = (key: string, id: string) => {
     if (!snapshot) return;
     const group = snapshot.groupChats.find((entry) => `group:${entry.id}` === key);
     const chat = group
@@ -32070,9 +32189,16 @@ async function bootstrap(): Promise<void> {
       : snapshot.cueDirectChats?.find(
           (entry) => `direct:${entry.providerId ?? "cue"}:${entry.accountUuid}` === key
         );
-    const message =
-      (group ?? chat)?.messages.find((entry) => entry.id === id) ??
-      chat?.archivedTopics?.flatMap((topic) => topic.messages).find((entry) => entry.id === id);
+    const current = (group ?? chat)?.messages.find(entry => entry.id === id);
+    if (current) return { message: current, group };
+    for (const topic of chat?.archivedTopics ?? []) {
+      const archived = topic.messages.find(entry => entry.id === id);
+      if (archived) return { message: archived, group };
+    }
+  };
+  const paintStreamMessageNow = (key: string, id: string): void => {
+    if (!snapshot) return;
+    const { group, message } = findStreamMessage(key, id) ?? {};
     if (!message || !["streaming", "queued", "sending"].includes(message.status)) return;
     const container = document.querySelector<HTMLElement>(
       `.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`
@@ -32081,6 +32207,8 @@ async function bootstrap(): Promise<void> {
     const body = container.querySelector<HTMLElement>(
       `.group-msg[data-msg-id="${CSS.escape(id)}"] .group-msg-text`
     );
+    // Streaming recent messages must not repaint an older history page.
+    if (!body && chatBrowse.page > 0 && !chatBrowse.query) return;
     if (!body || (group ? groupSearchQuery : directSearchQuery)) {
       if (imeComposing) pendingRenderAfterComposition = true;
       else rerenderPreservingScroll();
@@ -32097,13 +32225,7 @@ async function bootstrap(): Promise<void> {
   await Promise.allSettled([
     withBootTimeout(
       listen<[string, string, string]>("manager-stream-text", ({ payload: [key, id, content] }) => {
-    if (!snapshot) return;
-    const group = snapshot.groupChats.find((entry) => `group:${entry.id}` === key);
-    const chat = group ? undefined : snapshot.cueDirectChats?.find(
-      (entry) => `direct:${entry.providerId ?? "cue"}:${entry.accountUuid}` === key
-    );
-    const message = (group ?? chat)?.messages.find((entry) => entry.id === id)
-      ?? chat?.archivedTopics?.flatMap((topic) => topic.messages).find((entry) => entry.id === id);
+    const message = findStreamMessage(key, id)?.message;
     if (!message || !["streaming", "queued", "sending"].includes(message.status)) return;
     if (message.status !== "streaming") {
       message.status = "streaming";
@@ -32557,6 +32679,15 @@ async function bootstrap(): Promise<void> {
       void loadHistory(historyButton);
       return;
     }
+    const chatPageButton = target?.closest<HTMLButtonElement>("button[data-chat-page]");
+    if (chatPageButton) {
+      const container = chatPageButton.closest<HTMLElement>("[data-chat-scroll-key]");
+      if (container && chatPageButton.dataset.chatOwner === chatBrowse.owner) {
+        chatBrowse.page = Number(chatPageButton.dataset.chatPage);
+        renderChatPageChange(container);
+      }
+      return;
+    }
     const insertWfBtn = target?.closest<HTMLButtonElement>("button[data-insert-workflow-prompt]");
     if (insertWfBtn) {
       const mode = insertWfBtn.dataset.insertWorkflowPrompt;
@@ -32636,6 +32767,7 @@ async function bootstrap(): Promise<void> {
       !ev.altKey
     ) {
       if (!ev.shiftKey && ev.key.toLowerCase() === "k") {
+        if (lakeLayout && modal.kind !== "none" && modal.kind !== "command-palette") return;
         ev.preventDefault();
         if (modal.kind === "command-palette") {
           await setModal({ kind: "none" });
@@ -32982,6 +33114,7 @@ async function bootstrap(): Promise<void> {
     }
     syncDesktopLeftPaneWidthToBackend(false);
   };
+  window.addEventListener("lake-layout", handleDesktopLayoutChange);
   window.addEventListener("resize", handleDesktopLayoutChange);
   window.visualViewport?.addEventListener("resize", handleDesktopLayoutChange);
   requestAnimationFrame(handleDesktopLayoutChange);

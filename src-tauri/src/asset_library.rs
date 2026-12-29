@@ -312,25 +312,57 @@ fn export_copy(root: &Path, library: &Path, id: &str) -> Result<PathBuf, String>
 
 // A library refresh must never poll, submit or change a Studio task. Read only display fields.
 fn studio_details(root: &Path, rows: &mut [Value]) {
-  if !rows.iter().any(|r| r["sourceKind"] == "studio") { return; }
+  let keys: Vec<Value> = rows.iter().enumerate().filter(|(_, r)| r["sourceKind"] == "studio")
+    .map(|(i, r)| serde_json::json!([i, r["taskId"].as_str(), r["accountUuid"].as_str(), r["sourceMessageId"].as_str()])).collect();
+  if keys.is_empty() { return; }
   let path = root.join("board-work.sqlite3");
   if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) { return; }
   let Ok(db) = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return; };
   let Ok(mut stmt) = db.prepare(
-    "SELECT json_object('batchId',json_extract(body,'$.batchId'),'project',json_extract(body,'$.project'),
+    "SELECT json_extract(wanted.value,'$[0]'),json_object('batchId',json_extract(body,'$.batchId'),'project',json_extract(body,'$.project'),
        'extendId',json_extract(body,'$.extendId'),'referenceIds',json_extract(body,'$.referenceIds'),
        'employeeName',json_extract(body,'$.employeeName'),'employeeId',json_extract(body,'$.employeeId'),
        'versionOf',json_extract(body,'$.parentId'),'studioProtocol',json_extract(body,'$.studioProtocol'),
        'prompt',CASE WHEN json_extract(body,'$.caller')='board' AND json_extract(body,'$.kind') IN ('image','video') THEN json_extract(body,'$.prompt') END)
-     FROM work WHERE id=?1 AND json_extract(body,'$.accountId')=?2 AND json_extract(body,'$.messageId')=?3"
+     FROM json_each(?1) wanted JOIN work ON work.id=json_extract(wanted.value,'$[1]')
+     WHERE CASE WHEN json_valid(body) THEN
+       json_extract(body,'$.accountId')=json_extract(wanted.value,'$[2]')
+       AND json_extract(body,'$.messageId')=json_extract(wanted.value,'$[3]') ELSE 0 END"
   ) else { return; };
-  for row in rows.iter_mut().filter(|r| r["sourceKind"] == "studio") {
-    let Ok(raw) = stmt.query_row(params![row["taskId"].as_str(), row["accountUuid"].as_str(), row["sourceMessageId"].as_str()],
-      |r| r.get::<_, String>(0)) else { continue; };
+  // One read transaction avoids a filesystem round trip for every displayed asset.
+  let Ok(records) = stmt.query_map([Value::Array(keys).to_string()],
+    |r| Ok((r.get::<_, usize>(0)?, r.get::<_, String>(1)?))) else { return; };
+  for result in records {
+    let Ok((index, raw)) = result else { continue; };
     if let Ok(Value::Object(fields)) = serde_json::from_str(&raw) {
-      if let Some(record) = row.as_object_mut() { record.extend(fields); }
+      if let Some(record) = rows.get_mut(index).and_then(Value::as_object_mut) { record.extend(fields); }
     }
   }
+}
+
+// Decode in the blocking archive worker. A small compressed file can still
+// expand into a very large bitmap, so cap the decoder independently of file size.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn thumbnail(bytes: &[u8]) -> Result<Value, String> {
+  use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
+  use std::io::Cursor;
+  let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|_| "无法读取图片")?;
+  if !matches!(reader.format(), Some(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP | ImageFormat::Gif)) {
+    return Err("无法读取图片".into());
+  }
+  let mut limits = Limits::default();
+  limits.max_image_width = Some(16384);
+  limits.max_image_height = Some(16384);
+  limits.max_alloc = Some(128 * 1024 * 1024);
+  reader.limits(limits);
+  let mut decoder = reader.into_decoder().map_err(|_| "无法生成缩略图")?;
+  let orientation = decoder.orientation().ok();
+  let mut image = image::DynamicImage::from_decoder(decoder).map_err(|_| "无法生成缩略图")?;
+  if let Some(orientation) = orientation { image.apply_orientation(orientation); }
+  let mut output = Cursor::new(Vec::new());
+  if image.width().max(image.height()) > 512 { image = image.thumbnail(512, 512); }
+  image.write_to(&mut output, ImageFormat::Png).map_err(|_| "无法生成缩略图")?;
+  Ok(Value::String(format!("data:image/png;base64,{}", STANDARD.encode(output.into_inner()))))
 }
 
 pub fn handle(root: &Path, action: &str, args: Value) -> Result<Value, String> {
@@ -409,6 +441,8 @@ pub fn handle(root: &Path, action: &str, args: Value) -> Result<Value, String> {
       let mut bytes = Vec::new();
       File::open(path).and_then(|f| f.take(LIMIT + 1).read_to_end(&mut bytes)).map_err(|_| "无法读取原件")?;
       if bytes.len() as u64 > LIMIT { return Err("请直接打开原件".into()); }
+      #[cfg(not(any(target_os = "android", target_os = "ios")))]
+      if args["thumbnail"] == true && mime.starts_with("image/") { return thumbnail(&bytes); }
       Ok(Value::String(format!("data:{mime};base64,{}", STANDARD.encode(bytes))))
     }
     "asset_open" => {
@@ -429,6 +463,27 @@ pub fn handle(root: &Path, action: &str, args: Value) -> Result<Value, String> {
 mod tests {
   use super::*;
   use serde_json::json;
+
+  #[cfg(not(any(target_os = "android", target_os = "ios")))]
+  #[test]
+  fn thumbnails_are_bounded_without_changing_the_original_or_bypassing_trash() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("media_cache/test.png");
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    image::RgbaImage::new(1200, 600).save(&path).unwrap();
+    let asset = handle(root, "asset_archive", request()).unwrap();
+    let args = json!({"id":asset["id"],"thumbnail":true});
+    let preview = handle(root, "asset_preview", args.clone()).unwrap();
+    let bytes = STANDARD.decode(preview.as_str().unwrap().split_once(',').unwrap().1).unwrap();
+    let img = image::load_from_memory(&bytes).unwrap();
+    assert_eq!((img.width(), img.height()), (512, 256));
+    assert_eq!(handle(root, "asset_preview", json!({"id":asset["id"]})).unwrap(),
+      format!("data:image/png;base64,{}", STANDARD.encode(fs::read(path).unwrap())));
+    handle(root, "asset_trash", args.clone()).unwrap();
+    assert!(handle(root, "asset_preview", args).is_err());
+    assert!(thumbnail(b"broken").is_err());
+  }
 
   #[test]
   fn upgrades_existing_records_and_restores_studio_access_without_moving_original() {
@@ -540,6 +595,41 @@ mod tests {
     assert!(!related.to_string().contains("private"));
     db.execute("UPDATE work SET body=json_set(body,'$.accountId','other')", []).unwrap();
     assert!(list()[0]["project"].is_null());
+  }
+
+  #[test]
+  fn studio_details_batch_keeps_order_duplicates_and_source_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Connection::open(dir.path().join("board-work.sqlite3")).unwrap();
+    db.execute_batch("CREATE TABLE work(id TEXT PRIMARY KEY,body TEXT)").unwrap();
+    let mut rows = Vec::new();
+    for i in 0..64 {
+      let id = format!("task-{i}");
+      let body = json!({"accountId":"account","messageId":id,"project":id,"caller":"board","kind":"image","prompt":"sky"});
+      db.execute("INSERT INTO work VALUES (?1,?2)", params![id, body.to_string()]).unwrap();
+      rows.push(json!({"sourceKind":"studio","taskId":id,"accountUuid":"account","sourceMessageId":id}));
+    }
+    rows.insert(1, rows[0].clone());
+    rows[2]["accountUuid"] = json!("other");
+    rows[3]["sourceMessageId"] = json!("other");
+    rows[4]["sourceKind"] = json!("direct");
+    db.execute("UPDATE work SET body='broken' WHERE id='task-4'", []).unwrap();
+    let original = rows.clone();
+    studio_details(dir.path(), &mut rows);
+    assert_eq!(rows.len(), original.len());
+    for (i, row) in rows.iter().enumerate() {
+      assert_eq!(row["taskId"], original[i]["taskId"]);
+      if (2..=5).contains(&i) {
+        assert_eq!(row, &original[i]);
+      } else {
+        assert_eq!(row["project"], row["taskId"]);
+        assert_eq!(row["prompt"], "sky");
+      }
+    }
+    db.execute_batch("DROP TABLE work").unwrap();
+    let mut unchanged = original.clone();
+    studio_details(dir.path(), &mut unchanged);
+    assert_eq!(unchanged, original);
   }
 
   fn request() -> Value {

@@ -139,6 +139,12 @@ async fn get_manager_state(mgr: State<'_, Arc<SessionManager>>) -> Result<Manage
 }
 
 #[tauri::command]
+async fn get_board_state(mgr: State<'_, Arc<SessionManager>>) -> Result<session_manager::BoardSnapshot, String> {
+  if let Some(error) = mgr.storage_error().await { return Err(error); }
+  Ok(mgr.get_board_snapshot().await)
+}
+
+#[tauri::command]
 fn mark_manager_ui_painted(app: AppHandle) {
   #[cfg(windows)]
   if !MANAGER_UI_MOUNTED.load(Ordering::SeqCst) {
@@ -4651,6 +4657,7 @@ pub fn run() {
     })
     .invoke_handler(tauri::generate_handler![
       get_manager_state,
+      get_board_state,
       set_muse_auto_approval,
       muse_review_status,
       mark_manager_ui_painted,

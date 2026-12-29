@@ -128,6 +128,8 @@ test("TaskCenter with a simulated workspace", async t => {
   await list.getByText(/C-5/).waitFor({ state: "hidden" });
   assert.deepEqual((await writes()).at(-1), { action: "task_remove", args: { id: "child5" } });
   await query.fill("T-01");
+  assert.equal(await detail.count(), 0);
+  await pick("T-01");
   await click("2. 深色");
   assert.equal(await page.getByLabel("追问内容").inputValue(), "深色");
   await page.evaluate(() => { window.fail = "task_reply"; });
@@ -173,4 +175,64 @@ test("TaskCenter with a simulated workspace", async t => {
   await click("刷新");
   await page.getByText("暂无任务记录").waitFor();
   assert.deepEqual(errors, []);
+});
+
+test("large task lists keep selection and search across pages", async t => {
+  const browser = await chromium.launch({
+    channel: process.env.CHROME_PATH ? undefined : "msedge",
+    executablePath: process.env.CHROME_PATH, headless: true,
+  });
+  t.after(() => browser.close());
+  for (const size of [1000, 10000]) {
+    const page = await browser.newPage();
+    await page.setContent('<div class="mb-panel"></div>');
+    await page.evaluate(mockBridge);
+    await page.evaluate(n => {
+      const sample = window.tasks.at(-1);
+      window.tasks = Array.from({ length: n }, (_, i) => ({
+        ...sample, id: String(i), code: "ID-" + i, prompt: "设计 cover " + i, createdAt: sample.createdAt - i,
+      }));
+    }, size);
+    await page.addStyleTag({ content: outputFiles.find(f => f.path.endsWith(".css")).text });
+    const start = performance.now();
+    await page.addScriptTag({ content: outputFiles.find(f => f.path.endsWith(".js")).text });
+    const rows = page.locator(".tc-list > button");
+    await rows.first().waitFor();
+    console.log({ size, rows: await rows.count(), initialMs: Math.round(performance.now() - start) });
+    const query = page.locator(".tc-filters input[type=search]");
+    await query.fill("ID-" + (size - 1));
+    await page.locator(".tc-detail").getByText("设计 cover " + (size - 1), { exact: true }).first().waitFor();
+    assert.equal(await rows.count(), 1);
+    await query.fill("");
+    await rows.nth(1).waitFor();
+    assert.ok(await rows.count() <= 100);
+    const pager = page.locator(".tc-pages select");
+    await pager.selectOption({ index: (await pager.locator("option").count()) - 1 });
+    await rows.last().click();
+    assert.match(await rows.last().innerText(), new RegExp("ID-" + (size - 1)));
+    assert.equal(await rows.last().getAttribute("aria-current"), "true");
+    await query.fill("cover 0");
+    assert.equal(await rows.count(), 1);
+    await query.fill("");
+    assert.equal(await rows.last().getAttribute("aria-current"), "true");
+    if (process.env.TASK_BENCH) {
+      for (let run = 1; run <= 3; run++) {
+        const times = await query.evaluate(async input => {
+          const samples = [];
+          const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+          for (let i = 0; i < 100; i++) {
+            const start = performance.now();
+            set.call(input, ["设计", "cover 1", "cover 2", ""][i % 4]);
+            input.dispatchEvent(new Event("input", { bubbles: true }));
+            await new Promise(requestAnimationFrame);
+            document.querySelector(".tc-list").getBoundingClientRect();
+            samples.push(performance.now() - start);
+          }
+          return samples.sort((a, b) => a - b);
+        });
+        console.log({ size, run, median: times[49], p95: times[94] });
+      }
+    }
+    await page.close();
+  }
 });

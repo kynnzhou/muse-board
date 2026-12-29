@@ -6,6 +6,9 @@ import { productionMessage, text } from "./productionLanguage";
 import { Button } from "./Button";
 import { referenceKey } from "./studioQueue";
 import "./assets.css";
+import { ImageStage } from "./ImageStage";
+import { AssetImage } from "./AssetImage";
+import { LayoutGrid, List, File, Film } from "lucide-react";
 
 type Asset = {
   id: string;
@@ -81,10 +84,14 @@ function videoChains(items: Asset[], visible: Asset[]) {
   return groups;
 }
 
-export function Assets() {
+export function Assets({ initialId = "", create }: { initialId?: string; create?: (id:string) => void } = {}) {
+  const [grid, setGrid] = useState(!!create);
+  const [viewId, inspect] = useState("");
+  const [removed, rememberRemoved] = useState<string[]>([]);
+  const [picked, choose] = useState<string[]>([]);
   const [items, setItems] = useState<Asset[]>([]);
   const [view, setView] = useState<"all" | "favorites" | "trash">("all");
-  const [filters, setFilters] = useState(empty);
+  const [filters, setFilters] = useState({ ...empty, query: initialId });
   const [revision, refresh] = useState(0);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -96,7 +103,7 @@ export function Assets() {
   const disabled = busy || loading;
   useEffect(() => {
     let active = true;
-    setLoading(true);
+    setLoading(true); choose([]);
     setError("");
     setPreview(undefined);
     call<Asset[]>(revision ? "asset_rescan" : "asset_list", { trashed: trash, details: true })
@@ -108,6 +115,10 @@ export function Assets() {
 
   async function run(action: string, asset?: Asset) {
     if (disabled) return;
+    if (create && asset && action === "asset_preview" && category(asset) === "image") {
+      inspect(asset.id);
+      return;
+    }
     setBusy(true);
     setError("");
     report("");
@@ -131,9 +142,11 @@ export function Assets() {
       } else {
         await call(action, { id });
         if (action === "asset_trash" || action === "asset_restore") {
+          choose(ids => ids.filter(i=>i!==id));
           setItems((rows) => rows.filter((a) => a.id !== id));
           setPreview(undefined);
           if (action === "asset_trash") {
+            rememberRemoved([id]);
             const refs: string[] = JSON.parse(sessionStorage.getItem(referenceKey) ?? "[]");
             if (refs.includes(id)) {
               const remaining = refs.filter(ref => ref !== id);
@@ -165,12 +178,62 @@ export function Assets() {
     && (!term || [a.name, a.id, a.sourceId, a.sourceMessageId, a.accountUuid, a.mimeType, a.taskId, a.batchId,
       a.project, a.prompt, a.employeeId, a.versionOf, a.extendId, a.referenceIds, sourceLabel(a)].join(" ").toLowerCase().includes(term)));
   const groups = videoChains(items, visible);
+  // Keep whole video chains on the same page. Selection and search span the library.
+  const pageSize = 96;
+  const [requestedPage, setPage] = useState(0);
+  const pages = Math.ceil(groups.size / pageSize);
+  const page = Math.max(0, Math.min(requestedPage, pages - 1));
+  useEffect(() => { setPage(0); }, [filters, view]);
+  const selected = new Set(picked);
+  const selection = visible.filter(a => selected.has(a.id));
+  async function bulk(action: "asset_trash" | "asset_restore" | "asset_export") {
+    if (disabled || !selection.length) return;
+    setBusy(true); setError("");
+    const done = new Set<string>();
+    try {
+      for (const {id} of selection) {
+        try { await call(action, {id}); done.add(id); } catch { /* Keep failures selected for retry. */ }
+        report(text("已处理", "Processed") + " " + done.size + " / " + selection.length);
+      }
+      if (action !== "asset_export") {
+        setItems(rows=>rows.filter(a=>!done.has(a.id)));
+        setPreview(undefined);
+        if (action === "asset_trash") {
+          if (done.size) rememberRemoved([...done]);
+          const refs: string[] = JSON.parse(sessionStorage.getItem(referenceKey) || "[]");
+          sessionStorage.setItem(referenceKey, JSON.stringify(refs.filter(id=>!done.has(id))));
+        }
+      }
+      choose(ids=>ids.filter(id=>!done.has(id)));
+      if (done.size !== selection.length) setError(text("部分操作失败，请检查选中的素材。", "Some operations failed. Check the selected assets."));
+    } catch { setError(text("请检查本机参考图记录。", "Check local reference data.")); }
+    finally { setBusy(false); }
+  }
+  async function undo() {
+    if (disabled || !removed.length) return;
+    setBusy(true);
+    const failed: string[] = [];
+    for (const id of removed) {
+      try { await call("asset_restore", {id}); } catch { failed.push(id); }
+    }
+    rememberRemoved(failed);
+    report(failed.length ? text("部分素材未恢复，可重试。", "Some assets could not be restored. Try again.") : "已恢复素材。");
+    setBusy(false);
+    refresh(n => n+1);
+  }
+  const pictures = viewId ? visible.filter(a => !a.missing && /^image\/(png|jpeg|webp|gif)$/.test(a.mimeType) && a.sizeBytes <= 20*1024*1024) : [];
+  const picture = pictures.find(a=>a.id === viewId);
   const labels = { all: text("全部", "All"), favorites: text("收藏", "Favorites"), trash: text("回收站", "Trash") };
   return (
     <main className="mb-main mb-assets">
+      {picture && <ImageStage current={picture} items={pictures} select={inspect} close={()=>inspect("")}/>}
       <div className="mb-heading">
         <h1>{text("素材库", "Asset library")}</h1>
         <div className="mb-asset-actions">
+          {create && <>
+            <Button variant="icon" aria-label={text("网格视图","Grid view")} aria-pressed={grid} onClick={()=>setGrid(true)}><LayoutGrid/></Button>
+            <Button variant="icon" aria-label={text("列表视图","List view")} aria-pressed={!grid} onClick={()=>setGrid(false)}><List/></Button>
+          </>}
           <Button disabled={disabled} onClick={() => void run("asset_reveal_export")}><FolderOpen size={15} />{text("导出目录", "Exports")}</Button>
           <Button disabled={disabled} onClick={() => { refresh((n) => n + 1); report(""); }}>
             <ScanSearch size={15} />{text("重新扫描", "Rescan")}
@@ -180,7 +243,7 @@ export function Assets() {
       <div className="mb-asset-filters">
         {(Object.keys(labels) as (keyof typeof labels)[]).map((key) => (
           <Button key={key} variant={key === view ? "primary" : "outline"} aria-pressed={key === view} disabled={disabled}
-            onClick={() => { if ((key === "trash") !== trash) refresh(0); setView(key); setFilters(empty); report(""); setError(""); setPreview(undefined); }}>
+            onClick={() => { if ((key === "trash") !== trash) refresh(0); setView(key); rememberRemoved([]); choose([]); setFilters(empty); report(""); setError(""); setPreview(undefined); }}>
             {labels[key]}
           </Button>
         ))}
@@ -202,12 +265,25 @@ export function Assets() {
         <input type="date" aria-label={text("归档日期", "Archive date")} value={day} onChange={(e) => setFilters({ ...filters, day: e.target.value })} />
         <Button variant="link" onClick={() => setFilters(empty)}>{text("清空筛选", "Clear filters")}</Button>
       </div>
-      <p role="status">{loading ? t("加载中…") : productionMessage(notice) || text(visible.length + " 件素材", visible.length === 1 ? "1 asset" : visible.length + " assets") + " · " +
+      <p className={loading && create ? "lake-loading" : undefined} role="status">{loading ? t("加载中…") : productionMessage(notice) || text(visible.length + " 件素材", visible.length === 1 ? "1 asset" : visible.length + " assets") + " · " +
         (trash ? text("回收期间不能作为参考图使用。", "Restore before using as a reference.") : t("原件保存在本机，清理会话缓存后仍可打开。"))}</p>
+      {create && !!removed.length && <div className="mb-asset-filters"><Button disabled={disabled} onClick={undo}><RotateCcw/>{text("撤销移入回收站", "Undo move to trash")} · {removed.length}</Button></div>}
+      {!!selection.length && <div className="mb-asset-filters lake-selection"><b>{text("已选", "Selected")} · {selection.length}</b>
+        {!trash && <Button disabled={disabled || selection.some(a=>a.missing)} onClick={()=>bulk("asset_export")}>{text("批量导出", "Export selected")}</Button>}
+        <Button disabled={disabled} onClick={()=>bulk(trash?"asset_restore":"asset_trash")}>{trash ? text("恢复所选", "Restore selected") : text("移入回收站", "Move to trash")}</Button>
+        <Button disabled={disabled} onClick={()=>choose([])}>{text("取消选择","Deselect")}</Button></div>}
+      {!loading && pages > 1 && <div className="mb-asset-filters asset-pages">
+        <Button disabled={disabled || !page} onClick={()=>setPage(page-1)}>{text("上一页","Previous")}</Button>
+        <select aria-label={text("素材页码","Asset page")} disabled={disabled} value={page}
+          onChange={e=>setPage(Number(e.target.value))}>
+          {Array.from({length:pages}, (_,i)=><option key={i} value={i}>{i+1} / {pages}</option>)}
+        </select>
+        <Button disabled={disabled || page+1>=pages} onClick={()=>setPage(page+1)}>{text("下一页","Next")}</Button>
+      </div>}
       {error && <p role="alert">{productionMessage(error)}</p>}
       {!loading && (visible.length ? (
-        <ul aria-label={t("附件归档")}>
-          {[...groups].map(([key, clips]) => (expanded === key ? clips : clips.slice(0, 1)).map((asset, index) => {
+        <ul key={page} className={grid ? "lake-gallery" : ""} aria-label={t("附件归档")}>
+          {[...groups].slice(page*pageSize, (page+1)*pageSize).map(([key, clips]) => (expanded === key ? clips : clips.slice(0, 1)).map((asset, index) => {
             const { id, missing, favorite } = asset;
             const action = (cmd: string, label: string, icon: React.ReactNode) => (
               <Button variant="icon" aria-label={label} disabled={disabled}
@@ -217,7 +293,11 @@ export function Assets() {
               && asset.sizeBytes <= 20 * 1024 * 1024;
             return (
               <li key={id}>
+                {grid && <button className="lake-cover" title={asset.name} disabled={disabled || !!missing || trash || !canPreview} onClick={()=>run("asset_preview",asset)}>
+                  {!missing && !trash && canPreview && category(asset)==="image" ? <AssetImage id={id} name={asset.name}/> : category(asset)==="video" ? <Film/> : <File/>}
+                </button>}
                 <div className="mb-asset-info">
+                  {create && <input type="checkbox" aria-label={text("选择 ","Select ")+asset.name} disabled={disabled} checked={selected.has(id)} onChange={e=>choose(e.target.checked ? [...picked,id] : picked.filter(i=>i!==id))}/>}
                   <strong dir="auto" title={asset.name}>{asset.name}</strong>
                   {index === 0 && clips.length > 1 && (
                     <Button variant="link" aria-expanded={expanded === key} onClick={() => expand(expanded === key ? "" : key)}>
@@ -235,7 +315,8 @@ export function Assets() {
                     {!missing && <>
                       {canPreview && action("asset_preview", text("预览", "Preview"), <Eye />)}
                       {canPreview && /^image\/(png|jpeg|webp)$/.test(asset.mimeType) &&
-                        <Button disabled={disabled} onClick={() => void run("reference", asset)}>{text("用作参考", "Use as reference")}</Button>}
+                        <Button disabled={disabled} onClick={() => create ? create(id) : void run("reference", asset)}>{text("用作参考", "Use as reference")}</Button>}
+                      {create && category(asset)==="video" && asset.taskId && <Button disabled={disabled} onClick={()=>create(id)}>{text("续接视频","Extend video")}</Button>}
                       {action("copy", text("复制素材 ID", "Copy asset ID"), <Copy />)}
                       {action("asset_reveal", text("定位原件", "Reveal original"), <FolderOpen />)}
                       {action("asset_export", text("导出副本", "Export copy"), <Download />)}

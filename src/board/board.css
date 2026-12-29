@@ -1489,3 +1489,7 @@
   user-select: text;
   -webkit-user-select: text;
 }
+.mb-page-loading {
+  padding: 32px;
+  color: var(--text-muted);
+}

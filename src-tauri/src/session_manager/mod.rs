@@ -88,6 +88,8 @@ use webview_scripts::*;
 
 mod accounts_proxy;
 mod auth_providers;
+mod board_snapshot;
+pub(crate) use board_snapshot::BoardSnapshot;
 mod bridges_im;
 mod cloud_sync;
 mod direct_chat;
@@ -2780,6 +2782,11 @@ impl SessionManager {
     .map_err(|e| format!("应用全局快捷键中断: {e}"))?
   }
 
+  fn next_snapshot_version() -> u64 {
+    static VERSION: AtomicU64 = AtomicU64::new(1);
+    VERSION.fetch_add(1, Ordering::SeqCst)
+  }
+
   pub(crate) fn snapshot_from_locked(locked: &InnerState) -> ManagerSnapshot {
     let (active_account, switching_account) = match &locked.active_slot {
       Some(slot) if slot.committed => (Some(slot.account_key.clone()), None),
@@ -2820,11 +2827,8 @@ impl SessionManager {
       })
       .collect::<Vec<_>>();
 
-    static SNAPSHOT_STATE_VERSION: std::sync::atomic::AtomicU64 =
-      std::sync::atomic::AtomicU64::new(1);
-
     ManagerSnapshot {
-      state_version: SNAPSHOT_STATE_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+      state_version: Self::next_snapshot_version(),
       platform: current_platform_name(),
       providers,
       accounts: locked.store.accounts.clone(),
