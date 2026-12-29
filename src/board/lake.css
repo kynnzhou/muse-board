@@ -278,3 +278,22 @@ html[data-lake] .lake-shell > nav button[aria-current] { background:transparent;
   html[data-lake][data-lake-motion=full] .lake-actions .lake-search { transition:background-color 160ms,box-shadow 160ms; }
   html[data-lake][data-lake-motion=full] .lake-actions .lake-search:hover { box-shadow:var(--lake-hairline),var(--lake-lift); }
 }
+
+@keyframes lake-detail { from { opacity:.45; translate:12px 0; } }
+@keyframes lake-confirm { from { opacity:.45; scale:.93; } }
+@keyframes lake-rise { from { opacity:.45; translate:0 5px; } }
+@keyframes lake-meter { from { scale:0 1; } }
+html[data-lake] .mb-main .mb-list .lake-task:hover { background:var(--mb-pane); }
+html[data-lake] .mb-main .mb-list .lake-task[aria-pressed=true] { background:var(--mb-wash); box-shadow:inset 3px 0 var(--mb-blue); }
+html[data-lake] .mb-cover { overflow:hidden; }
+@media(prefers-reduced-motion:no-preference) {
+  html[data-lake][data-lake-motion=full] .mb-panel .mb-row { transition:translate 160ms var(--lake-ease),border-color 160ms,box-shadow 160ms,background-color 180ms; }
+  html[data-lake][data-lake-motion=full] .mb-grid .mb-cover .mb-art { transition:scale 280ms var(--lake-ease); }
+  html[data-lake][data-lake-motion=full] .mb-grid .mb-row:hover .mb-art { scale:1.025; }
+  html[data-lake][data-lake-motion=full] .mb-panel .mb-row:hover { translate:0 -2px; }
+  html[data-lake][data-lake-motion=full] .mb-grid .mb-row:hover:not([aria-pressed=true]) { box-shadow:var(--lake-lift); }
+  html[data-lake][data-lake-motion=full] :is(.mb-detail,.tc-detail) { animation:lake-detail 195ms var(--lake-ease); }
+  html[data-lake][data-lake-motion=full] :is(.mb-badge.is-done,.mb-badge.is-review,input[type=checkbox]:checked) { animation:lake-confirm 160ms var(--lake-ease); }
+  html[data-lake][data-lake-motion=full] .lake-count { animation:lake-rise 170ms var(--lake-ease); }
+  html[data-lake][data-lake-motion=full] .mb-meter i { transform-origin:left; animation:lake-meter 280ms var(--lake-ease); transition:width 260ms var(--lake-ease); }
+}

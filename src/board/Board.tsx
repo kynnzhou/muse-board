@@ -98,7 +98,7 @@ function matches(r: Job, f: string) {
 function Status({ phase }: { phase: Phase }) {
   const [label, Icon] = phases[phase];
   return (
-    <span className={"mb-badge is-" + phase}>
+    <span key={phase} className={"mb-badge is-" + phase}>
       <Icon />
       {tr(label)}
     </span>
@@ -696,7 +696,7 @@ export function Board({
             <span>{quota(r)}</span>
           </div>
           {typeof a.quotaPercent === "number" && (
-            <div className="mb-meter">
+            <div className="mb-meter" role="meter" aria-label={tr("账号额度")} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.max(0, Math.min(100, a.quotaPercent))}>
               <i
                 style={{
                   width: Math.max(0, Math.min(100, a.quotaPercent)) + "%",

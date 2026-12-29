@@ -184,7 +184,7 @@ export function LakeShell({ host, page, rows, go, controls, queueLabel, version,
         <button className="lake-back" title={text("后退","Back")} disabled={!at} onClick={() => jump(at-1)}><ChevronLeft/></button>
         <button className="lake-forward" title={text("前进","Forward")} disabled={at+1>=stack.length} onClick={() => jump(at+1)}><ChevronRight/></button>
         <button className="lake-search" title={text("全局搜索","Search")} onClick={() => open("search")}><Search/><span>{text("搜索任务、会话和素材","Search tasks, chats, assets")}</span><kbd>{platform === "macos" ? "⌘ K" : "Ctrl K"}</kbd></button>
-        <button title={tr("任务队列")} onClick={() => open("queue")}><Layers3/><span>{queueLabel}</span></button>
+        <button title={tr("任务队列")} onClick={() => open("queue")}><Layers3/><span key={queueLabel} aria-live="polite" className="lake-count">{queueLabel}</span></button>
         <button title={text("通知","Notifications")} onClick={() => open("alerts")}><Bell/>{alerts.some(r => r.phase !== "done") && <i className="mb-release-dot"/>}</button>
         <button title={tr(dark ? "浅色模式" : "深色模式")} onClick={toggleTheme}>{dark?<Sun/>:<Moon/>}</button>
       </div>
