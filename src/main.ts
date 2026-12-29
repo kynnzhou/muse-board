@@ -1,3 +1,4 @@
+import { loadMediaUrl, rememberSize } from "./mediaResources";
 /// <reference types="vite/client" />
 // Modified for Muse Board, 2026-12-26.
 import boardLogo from "./board/art/mark.png";
@@ -1032,7 +1033,7 @@ function isSafeExternalHttpUrl(raw: string): boolean {
   return /^https?:\/\//i.test(raw.trim());
 }
 
-function base64ToUint8Array(dataBase64: string): Uint8Array {
+function base64ToUint8Array(dataBase64: string): Uint8Array<ArrayBuffer> {
   const binStr = atob(dataBase64);
   const bytes = new Uint8Array(binStr.length);
   for (let i = 0; i < binStr.length; i += 1) {
@@ -1346,22 +1347,8 @@ function setPdfPreviewCached(
   }
 }
 
-async function getOrCreateMediaBlobUrl(cacheFile: string): Promise<string> {
-  const cached = mediaObjectUrlCache.get(cacheFile);
-  if (cached) {
-    setMediaObjectUrlCached(cacheFile, cached);
-    return cached;
-  }
-  const payload = await fetchCachedMediaPayload(cacheFile);
-  const binStr = atob(payload.dataBase64);
-  const bytes = new Uint8Array(binStr.length);
-  for (let i = 0; i < binStr.length; i += 1) {
-    bytes[i] = binStr.charCodeAt(i);
-  }
-  const blob = new Blob([bytes], { type: payload.mimeType || "application/octet-stream" });
-  const blobUrl = URL.createObjectURL(blob);
-  setMediaObjectUrlCached(cacheFile, blobUrl);
-  return blobUrl;
+function getOrCreateMediaBlobUrl(cacheFile: string): Promise<string> {
+  return loadMediaUrl(cacheFile, mediaObjectUrlCache, fetchCachedMediaPayload, setMediaObjectUrlCached, base64ToUint8Array);
 }
 
 function pumpMediaHydrateQueue(): void {
@@ -1415,7 +1402,12 @@ function enqueueMediaHydrate(el: HTMLElement, cacheFile: string): void {
 }
 
 function hydrateCachedMediaElements(): void {
-  const useObserver = isMobileRuntimeHint() && typeof IntersectionObserver !== "undefined";
+  // Re-rendering replaces the chat DOM while older reads may still be in flight.
+  mediaHydrateObserver?.disconnect();
+  for (let i = mediaHydrateQueue.length - 1; i >= 0; i--) {
+    if (!mediaHydrateQueue[i].el.isConnected) mediaHydrateQueue.splice(i, 1);
+  }
+  const useObserver = typeof IntersectionObserver !== "undefined";
   if (useObserver && !mediaHydrateObserver) {
     mediaHydrateObserver = new IntersectionObserver(
       (entries) => {
@@ -8541,12 +8533,14 @@ function bindChatMessageScrollTracking(): void {
   });
 
   document.querySelectorAll<HTMLImageElement>(".group-messages img.group-media-img").forEach((img) => {
+    if (img.dataset.dimBound) return;
+    img.dataset.dimBound = "1";
     const recordDimAndReconcile = () => {
       if (img.naturalWidth > 0 && img.naturalHeight > 0) {
         const size = computeMediaImgDisplaySize(img.naturalWidth, img.naturalHeight);
         const dimKey = img.dataset.dimKey;
         if (dimKey) {
-          mediaImageDimensions.set(dimKey, size);
+          rememberSize(mediaImageDimensions, dimKey, size);
         }
         if (!img.style.width || !img.style.height) {
           img.style.width = `${size.width}px`;
@@ -8573,7 +8567,7 @@ function bindChatMessageScrollTracking(): void {
         };
         const vk = video.dataset.videoKey;
         if (vk) {
-          mediaVideoDimensions.set(vk, dim);
+          rememberSize(mediaVideoDimensions, vk, dim);
         }
         video.style.width = `${dim.width}px`;
         video.style.height = `${dim.height}px`;
