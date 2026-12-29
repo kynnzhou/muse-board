@@ -182,3 +182,10 @@ test("restart restores only unsent original drafts and never starts work", () =>
     else delete globalThis.localStorage;
   }
 });
+
+ test("quota labels agree with used meters and preserve extra balance", () => {
+  assert.equal(quotaLabel({quotaPercent: 76}), "已用 24%");
+  assert.equal(quotaLabel({quotaPercent: null, quotaText: "无限额度"}), "无限额度");
+  assert.equal(quotaLabel({quotaDetail: {planUsedPercent: 18, planValue: "已用 6%", extraLabel: "额外额度", extraValue: "剩余 310 亿个词元"}}), "已用 18% · 额外额度 剩余 310 亿个词元");
+  assert.equal(quotaLabel({quotaPercent: 76, quotaDetail: {planUsedPercent: null, planValue: "无限额度"}}), "无限额度");
+});

@@ -302,6 +302,82 @@ try {
   },{ms,background,cooling});
   const runtimeReload = (p,foreground=false) => p.evaluate(front=>
     window.__museBoardReview.recover(1, Date.now()+2000, false, front),foreground);
+  // Completed receipts age independently. The avatar can stay idle even
+  // while every minute changes at least one string on the mounted panel.
+  const ages = ['已允许一次','已允许本次会话','已允许这项任务','超时','已允许'];
+  const clocks = await start(readyPanel.replace('</h3>', '</h3>'+ages.map(x=>'<p>'+x+' · 刚刚</p>').join('')));
+  await fakeTime(clocks);
+  await apply(clocks,all,1);
+  await runtimePulse(clocks,0);
+  for (let n=1;n<=5;n++) {
+    await clocks.locator('p').nth(n-1).evaluate((el,i)=>el.textContent=el.textContent.replace('刚刚',i+'分钟前'),n);
+    await runtimePulse(clocks,12000);
+  }
+  assert.equal(await clocks.evaluate(()=>window.__museBoardReview.status),'idleCheck');
+  assert.equal(await runtimePulse(clocks,32000),'idleStalled');
+  await clocks.locator('p').first().evaluate(el=>el.textContent='新请求 · 1分钟前');
+  assert.equal(await runtimeReload(clocks),false);
+  await clocks.close();
+  const wrapped = await start('<div><div><header>示例 空闲中</header>'+selectedShield+
+    '</div><section aria-label="批准记录"><h3>批准记录</h3></section></div>');
+  await fakeTime(wrapped);
+  await apply(wrapped,all,1);
+  await runtimePulse(wrapped,0);
+  assert.equal(await runtimePulse(wrapped,60000),'idleCheck');
+  assert.equal(await runtimePulse(wrapped,32000),'idleStalled');
+  await wrapped.locator('section').evaluate(el=>el.setAttribute('role','log'));
+  assert.equal(await runtimeReload(wrapped),false);
+  await wrapped.close();
+  const moved = await start(readyPanel);
+  await fakeTime(moved);
+  await apply(moved,all,1);
+  await moved.evaluate(()=>{
+    window.moves=0;
+    document.addEventListener('mousemove',e=>{
+      if(e.target===document && !e.isTrusted && e.buttons===0) {
+        window.moves++;
+        document.querySelector('header').innerText='示例 已连接';
+      }
+    });
+  });
+  await runtimePulse(moved,0);
+  await runtimePulse(moved,4000);
+  assert.equal(await moved.evaluate(()=>window.moves),0);
+  await runtimePulse(moved,4000);
+  await runtimePulse(moved,4000);
+  assert.deepEqual(await moved.evaluate(()=>[window.moves,window.__museBoardReview.connected]),[1,true]);
+  await runtimePulse(moved,96000);
+  await check(moved,[]);
+  await moved.close();
+  // No soft nudge from the foreground, during cooldown, while the host
+  // disallows panel work, or after a new task or dialog appears.
+  const parked = await start(readyPanel);
+  await fakeTime(parked);
+  await apply(parked,all,1);
+  await parked.evaluate(()=>{
+    window.moves=0;
+    document.addEventListener('mousemove',e=>{ if(e.target===document) window.moves++; });
+  });
+  const stepIdle = (background,allow,cooldown,html='')=>parked.evaluate(([background,allow,cooldown,html])=>{
+    document.querySelector('main').innerHTML=html;
+    window.time+=allow && background ? 4000 : 8000;
+    window.__museBoardReview.pulse(background,false,false,cooldown,'',allow);
+    return window.moves;
+  },[background,allow,cooldown,html]);
+  assert.equal(await stepIdle(false,true,false),0);
+  assert.equal(await stepIdle(false,true,false),0);
+  assert.equal(await stepIdle(true,false,false),0);
+  assert.equal(await stepIdle(true,false,false),0);
+  assert.equal(await stepIdle(true,true,true),0);
+  for(const html of ['<dialog open></dialog>','<button>停止生成</button>','<div data-uploading="true"></div>',
+      '<div data-request-id="new" data-status="pending">待处理</div>']) {
+    assert.equal(await stepIdle(true,true,false,html),0);
+  }
+  assert.equal(await stepIdle(true,true,false),1);
+  assert.equal(await stepIdle(true,true,false),1);
+  await check(parked,[]);
+  await parked.close();
+  console.log('PASS mounted idle wake, changing receipt ages, wrapped panel and protected pages');
   const runtime = await start(readyPanel);
   await fakeTime(runtime);
   await apply(runtime,all,1);
@@ -340,7 +416,7 @@ try {
   await runtime.locator('header').evaluate(el=>el.textContent='示例 已连接');
   assert.deepEqual(await sample('checkingConnection'),['checkingConnection',true]);
   await runtime.locator('header').evaluate(el=>el.textContent='示例 空闲中');
-  assert.deepEqual(await sample(''),['waiting',false]);
+  assert.deepEqual(await sample(''),['idleWatching',false]);
   assert.deepEqual(await sample('',60000,false),['idleCheck',false]);
   await check(runtime,[]);
   await runtime.locator('main').evaluate(el=>el.innerHTML='<textarea>草稿</textarea><progress></progress>');
@@ -439,6 +515,80 @@ try {
   await sidebarLoaded;
   await busySidebar.close();
   console.log('PASS combined idle label, relative time, draft-safe panel retry, passive sidebar and real busy guards');
+  // Both the selected and the parked account can show a stalled status skeleton
+  // and a historical file preview. Neither is an upload or an active reply.
+  const skeleton = '<div aria-label="正在加载状态详情" aria-busy="true"></div>';
+  const previewHTML = '<main><section aria-label="聊天消息">' +
+    '<div><button><span role="progressbar" aria-label="正在加载"></span>项目概要 MD</button><button>回复</button></div>' +
+    '<div><button disabled aria-label="打开生成的图片示例.jpg" aria-busy="true"></button></div>' +
+    '</section><div id="extra"></div></main>';
+  const blockedPanel = '<div aria-label="正在加载旁聊" aria-busy="true"></div>' +
+    '<aside><header>示例 空闲中</header>'+selectedShield+skeleton+'</aside>'+previewHTML;
+  for (const background of [false,true]) {
+    const page=await start(blockedPanel);
+    await fakeTime(page);
+    await apply(page,all,1);
+    assert.equal(await tick(page,0,background),'loadingPanel');
+    assert.equal(await tick(page,24000,background),'stalled');
+    for(const [html,reason] of [
+      ['<textarea>本地草稿</textarea>','holdDraft'],
+      ['<div data-testid="composer"><button aria-busy="true">示例 MD</button></div>','holdUpload'],
+      ['<button>停止生成</button>','holdTask'],
+      ['<button>允许一次</button>','holdRequest'],
+      ['<dialog open>确认</dialog>','holdDialog'],
+      ['<div aria-label="聊天消息"><button>日报 MD<progress value="0.5"></progress></button></div>','holdProgress'],
+      ['<div aria-label="聊天消息"><button>日报 MD<span role="progressbar" aria-label="正在上传"></span></button></div>','holdUpload'],
+      ['<div aria-label="聊天消息"><button aria-busy="true">生成中</button></div>','holdProgress'],
+      ['<button aria-busy="true">消息 MD</button>','holdProgress'],
+      ['<div role="progressbar" aria-label="正在加载"></div>','holdProgress'],
+    ]) {
+      await page.locator('#extra').evaluate((el,html)=>el.innerHTML=html,html);
+      assert.equal(await tick(page,4000,background),reason,html);
+      assert.equal(await requestStartup(page,!background),false);
+    }
+    await page.locator('#extra').evaluate(el=>el.replaceChildren());
+    assert.equal(await tick(page,4000,background),'stalled');
+    await check(page,[]);
+    const loaded=page.waitForEvent('load');
+    await requestStartup(page,!background);
+    await loaded;
+    await page.close();
+  }
+  const interrupted = await start(blockedPanel);
+  await fakeTime(interrupted);
+  await apply(interrupted,all,1);
+  assert.equal(await runtimePulse(interrupted,0,false),'loadingPanel');
+  assert.equal(await runtimePulse(interrupted,32000,false),'viewStalled');
+  await interrupted.locator('header').click();
+  assert.equal(await requestStartup(interrupted,true),false);
+  assert.equal(await runtimePulse(interrupted,64000,false),'holdForeground');
+  assert.equal(await runtimePulse(interrupted,4000,true),'panelStalled');
+  await interrupted.close();
+  const stuck = await start(blockedPanel);
+  await fakeTime(stuck);
+  await apply(stuck,all,1);
+  await stuck.evaluate(()=>{
+    window.moves=0;
+    document.addEventListener('mousemove',()=>window.moves++);
+  });
+  assert.equal(await runtimePulse(stuck,0),'loadingPanel');
+  assert.equal(await runtimePulse(stuck,8000),'loadingPanel');
+  assert.equal(await stuck.evaluate(()=>window.moves),1);
+  assert.equal(await runtimePulse(stuck,24000,false),'viewStalled');
+  assert.equal(await runtimeReload(stuck,true),false);
+  assert.equal(await stuck.evaluate(()=>window.__museBoardReview.recover(1,Date.now()+2000,true,false)),false);
+  await stuck.locator('aside').evaluate(el=>el.insertAdjacentHTML('beforeend','<h3>批准记录</h3>'));
+  assert.equal(await requestStartup(stuck,true),false);
+  assert.equal(await runtimePulse(stuck,4000,false),'waiting');
+  await stuck.locator('h3').evaluate(el=>el.remove());
+  assert.equal(await runtimePulse(stuck,4000,false),'loadingPanel');
+  assert.equal(await runtimePulse(stuck,32000,false),'viewStalled');
+  await check(stuck,[]);
+  const visibleLoaded=stuck.waitForEvent('load');
+  await requestStartup(stuck,true);
+  await visibleLoaded;
+  await stuck.close();
+  console.log('PASS idle shield with history previews, selected account fallback, guards and late content');
   const frozen = await start('<aside><header>空闲中</header>'+tabs+'<div>动态</div></aside>');
   await fakeTime(frozen);
   await apply(frozen,all,1);

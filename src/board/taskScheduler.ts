@@ -1,5 +1,7 @@
 import type { AccountRecord, CueDirectChatRecord, GroupChatMessage } from "../types";
 
+import { planUsage } from "./quota.ts";
+
 export type Mode = "now" | "afterCurrent" | "paused";
 export type Policy = {
   paused: boolean;
@@ -22,7 +24,8 @@ export function quotaBlocked(a: AccountRecord) {
 
 export function quotaLabel(a: AccountRecord, label = (value: string) => value) {
   const q = a.quotaDetail;
-  const main = q?.planValue || a.quotaText || (a.quotaPercent != null ? "剩余 " + a.quotaPercent + "%" : "额度未知");
+  const used = planUsage(a);
+  const main = used === null ? q?.planValue || a.quotaText || "额度未知" : "已用 " + used + "%";
   return [label(main), q?.extraValue && label(q.extraLabel || "额外额度") + " " + label(q.extraValue)].filter(Boolean).join(" · ");
 }
 

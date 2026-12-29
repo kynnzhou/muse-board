@@ -16,6 +16,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { readDrafts } from "./queue";
 import { quotaLabel, type Policy } from "./taskScheduler";
 import type { ManagerSnapshot, ProxyTestResult } from "../types";
+import { planUsage } from "./quota";
 import { AssignmentReview } from "./AssignmentReview";
 import {
   assignmentCurrent,
@@ -702,6 +703,7 @@ export function Board({
   function inspector(r: Job) {
     const { account: a, phase, prompt, message: m, error } = r,
       id = a.uuid;
+    const used = planUsage(a);
     return (
       <aside className="mb-detail" aria-label={tr("详情")} key={id}>
         <div className="mb-detail-head">
@@ -724,14 +726,10 @@ export function Board({
             <span>{tr("账号额度")}</span>
             <span>{quota(r)}</span>
           </div>
-          {typeof a.quotaPercent === "number" && (
-            <div className="mb-meter" role="meter" aria-label={tr("账号额度")} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.max(0, Math.min(100, a.quotaPercent))}>
-              <i
-                style={{
-                  width: Math.max(0, Math.min(100, a.quotaPercent)) + "%",
-                }}
-              />
-            </div>
+          {used !== null && (
+            <svg className="mb-meter" role="meter" aria-label={tr("账号已用额度")} aria-valuenow={used} aria-valuemin={0} aria-valuemax={100} width="100%" height="5">
+              <rect width={used + "%"} height="100%" />
+            </svg>
           )}
           {a.quotaDetail?.planSubtext && <small>{quotaText(a.quotaDetail.planSubtext)}</small>}
           {!!a.videoQuotaCooldownUntilMs && <Cooldown until={a.videoQuotaCooldownUntilMs}/>}

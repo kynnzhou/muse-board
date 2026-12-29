@@ -761,3 +761,48 @@
 .review-source span:first-child { max-width: 110px; font-weight: 600; }
 .review-source span:nth-child(2) { color: var(--text-sub); }
 .review-source span:last-child { color: var(--primary); }
+
+/* Account details share the native drawer's fixed 258px allocation. */
+.mb-account-drawer .wx-drawer-section-title {
+  color: var(--mb-muted);
+  font-size: 12px;
+  margin: 4px 0 -3px 2px;
+}
+.mb-account-drawer .wx-drawer-card {
+  padding: 12px;
+  gap: 9px;
+}
+.mb-account-drawer .wx-drawer-kv { font-size: 12px; }
+.mb-plan {
+  font-size: 12px;
+  color: var(--mb-fg);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.mb-plan-line {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+  align-items: baseline;
+}
+.mb-plan-line strong { font-weight: 600; }
+.mb-plan .quota-val { font-size: 13px; white-space: normal; }
+.mb-plan .quota-val.normal { color: var(--mb-blue); }
+.mb-plan .quota-bar-track {
+  display: block;
+  flex: none;
+  height: 6px;
+  background: var(--mb-wash);
+}
+.mb-plan .quota-bar-fill.normal { fill: var(--mb-blue); }
+.mb-plan-meta { color: var(--mb-muted); }
+.mb-plan-extra {
+  border-top: 1px solid var(--mb-stroke);
+  padding-top: 10px;
+  display: grid;
+  gap: 4px;
+}
+.mb-account-drawer .wx-drawer-actions { gap: 6px; }
+.mb-account-drawer .wx-drawer-btn { padding: 9px 12px; }
+.mb-account-drawer .wx-drawer-btn.danger { color: var(--mb-red); }
