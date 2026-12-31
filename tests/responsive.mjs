@@ -84,6 +84,7 @@ try {
   await click("账号管理");
   await page.locator(".mb-row").filter({ hasText: "视频制作" }).click();
   await page.getByRole("switch", {name:"脚本模式 · 四种按钮"}).click();
+  await page.getByRole("button", { name: "确认开启" }).click();
   await page.waitForSelector('.mb-approval-toggle input:checked');
   await page.getByText(/已模拟点击/).first().waitFor();
   await page.mouse.move(700, 100);

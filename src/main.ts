@@ -1,5 +1,10 @@
 import { loadMediaUrl, rememberSize } from "./mediaResources";
 import { chatWindow } from "./chatWindow";
+import { groupMessageBody, groupResendBody } from "./groupDispatch";
+import { DirectSends } from "./directSend";
+import { AttachmentReads, TopicDrafts } from "./topicDrafts";
+import { currentTopicId, deferDeletion, deletionTarget } from "./topicDeletion";
+import { SendDrafts } from "./sendDrafts";
 /// <reference types="vite/client" />
 // Modified for Muse Board, 2026-12-26.
 import { planUsage, quotaPercent } from "./board/quota";
@@ -2226,7 +2231,7 @@ let cueStageBusy = false;
 let cueTokenDraft = "";
 let cueStageError = "";
 let cueShowTokenPaste = false;
-let cueDirectSending = false;
+const directSends = new DirectSends();
 let dotCallbackDraft = "";
 let dotShowManualPaste = false;
 let geminiCookieDraft = "";
@@ -2391,6 +2396,32 @@ let groupSearchQuery = "";
 let groupRoundExpanded = false;
 const cueDirectDrafts: Record<string, string> = {};
 const directAttachedFiles: Record<string, DirectDraftAttachment[]> = {};
+const topicDrafts = new TopicDrafts();
+const attachmentReads = new AttachmentReads();
+
+function directDraftKey(state: ManagerSnapshot, provider: string, uuid: string) {
+  const chat = state.cueDirectChats?.find(c => (c.providerId ?? "cue") === provider && c.accountUuid === uuid);
+  return topicDrafts.key(provider, uuid, chat, directSends.phase(`direct:${provider}:${uuid}`) === "sending");
+}
+
+function topicBusy(state: ManagerSnapshot, provider: string, uuid: string) {
+  if (!directSends.phase(`direct:${provider}:${uuid}`) && !attachmentReads.busy(directDraftKey(state, provider, uuid))) return false;
+  showInlineNotice(t("正在处理附件或发送消息，请稍后再试"));
+  return true;
+}
+
+function hasDirectDraft(key: string) {
+  return Boolean(cueDirectDrafts[key] || directAttachedFiles[key]?.length || directOutbox.recoverable(key).length);
+}
+
+function topicSwitchBlocked(state: ManagerSnapshot, provider: string, uuid: string) {
+  if (topicBusy(state, provider, uuid)) return true;
+  // The native switch does not archive an empty conversation, so it has no return destination.
+  const chat = state.cueDirectChats?.find(c => (c.providerId ?? "cue") === provider && c.accountUuid === uuid);
+  if (chat?.messages.length || !hasDirectDraft(directDraftKey(state, provider, uuid))) return false;
+  showInlineNotice(t("请先处理该话题的未发送草稿"));
+  return true;
+}
 
 type ProviderLogoSpec = { src: string; fullBleed: boolean; monoDark?: boolean };
 
@@ -4331,6 +4362,27 @@ const groupAttachedFiles: Record<string, DirectDraftAttachment[]> = {};
 const groupTargets: Record<string, AccountKey[]> = {};
 const groupAutoChannels: Record<string, string[]> = {};
 const groupSelectedTemplateIds: Record<string, string> = {};
+const directOutbox = new SendDrafts(cueDirectDrafts, directAttachedFiles);
+const groupOutbox = new SendDrafts(groupDrafts, groupAttachedFiles, {
+  replies: groupReplyToMsgId, targets: groupTargets, channels: groupAutoChannels, templates: groupSelectedTemplateIds,
+});
+
+function recoveryButtons(outbox: SendDrafts<DirectDraftAttachment>, key: string, sending: boolean) {
+  return outbox.recoverable(key).map(d => {
+    const preview = d.text.trim().slice(0, 32) || d.files[0]?.name || t("收件人");
+    return `<button class="mini-link-btn" type="button" data-recover-draft="${d.version}" ${sending ? "disabled" : ""}>${escapeHtml(t("恢复草稿：{0}", preview))}</button>`;
+  }).join("");
+}
+
+function bindRecovery(selector: string, outbox: SendDrafts<DirectDraftAttachment>, key: string) {
+  document.querySelectorAll<HTMLButtonElement>(`${selector} [data-recover-draft]`).forEach(button => {
+    button.addEventListener("click", () => {
+      if (attachmentReads.busy(key)) return;
+      outbox.recover(key, Number(button.dataset.recoverDraft));
+      rerenderPreservingScroll();
+    });
+  });
+}
 let groupTaskFilter: "all" | GroupTaskCardStatus = "all";
 let drawerTaskFormOpen = false;
 let drawerTaskTitleDraft = "";
@@ -9128,7 +9180,6 @@ async function setModal(
   }
   if (prevKind === "cue-auth" && next.kind !== "cue-auth") {
     cueStageBusy = false;
-    cueDirectSending = false;
   }
   if (next.kind !== prevKind) {
     if (prevKind === "settings" && modal.kind === "settings" && next.kind !== "settings") {
@@ -15646,14 +15697,53 @@ async function loadHistory(button: HTMLButtonElement): Promise<void> {
   }
 }
 
+function confirmTopicDeletion(title: string, count: number): Promise<boolean> {
+  return new Promise(resolve => {
+    const dialog = document.createElement("dialog");
+    dialog.className = "topic-delete-dialog";
+    dialog.setAttribute("aria-labelledby", "topic-delete-title");
+    dialog.innerHTML = `<div class="modal-card">
+      <div class="modal-title" id="topic-delete-title">${tHtml("删除话题")}</div>
+      <div class="modal-desc">${escapeHtml(t("删除「{0}」及其中的 {1} 条消息？", title, count))}</div>
+      <div class="modal-footer">
+        <button class="btn" autofocus>${tHtml("保留")}</button>
+        <button class="btn danger">${tHtml("删除话题")}</button>
+      </div>
+    </div>`;
+    const [keep, remove] = dialog.querySelectorAll("button");
+    const status = dialog.querySelector<HTMLElement>(".modal-title")!;
+    let undo: (() => void) | undefined;
+    dialog.onkeydown = event => event.stopPropagation();
+    dialog.oncancel = () => undo?.();
+    dialog.onclose = () => {
+      undo?.();
+      dialog.remove();
+      resolve(dialog.returnValue === "delete");
+    };
+    keep.onclick = () => { undo?.(); dialog.close(); };
+    remove.onclick = () => {
+      remove.remove();
+      keep.textContent = t("撤销");
+      keep.focus();
+      undo = deferDeletion(seconds => {
+        status.textContent = t("将在 {0} 秒后删除话题", seconds);
+      }, () => dialog.close("delete"));
+    };
+    document.body.append(dialog);
+    dialog.showModal();
+  });
+}
+
 function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): string {
   const directChat: CueDirectChatRecord | undefined = (state.cueDirectChats ?? []).find(
     (c) => (c.providerId ?? "cue") === cfg.providerId && c.accountUuid === cfg.uuid
   );
   const allMessages = directChat?.messages ?? [];
   const q = directSearchQuery.trim().toLowerCase();
-  const draftKey = `${cfg.providerId}:${cfg.uuid}`;
-  const owner = `direct:${draftKey}:${directChat?.activeTopicId ?? ""}`;
+  const draftKey = directDraftKey(state, cfg.providerId, cfg.uuid);
+  const session = `direct:${cfg.providerId}:${cfg.uuid}`;
+  const cueDirectSending = directSends.phase(session);
+  const owner = `${session}:${directChat?.activeTopicId ?? ""}`;
   const page = chatPage(state, owner, allMessages, q);
   const draftVal = cueDirectDrafts[draftKey] ?? "";
   const attached = directAttachedFiles[draftKey] ?? [];
@@ -15826,7 +15916,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
               <div class="direct-topic-title">${escapeHtml(activeTopicTitle)}</div>
               <div class="direct-topic-meta">${tHtml("进行中 · {0} 条消息", allMessages.length + (state.historyStarts?.[owner] ?? 0))}</div>
             </div>
-            ${allMessages.length > 0 ? `<button class="mini-link-btn danger" data-delete-topic-id="__current__" type="button" title="${tHtml("清空当前对话记录")}">${tHtml("清空")}</button>` : ""}
+            ${allMessages.length > 0 ? `<button class="mini-link-btn danger" data-delete-current data-delete-topic-id="${escapeHtml(currentTopicId(directChat))}" type="button" title="${tHtml("清空当前对话记录")}">${tHtml("清空")}</button>` : ""}
           </div>
           ${archivedTopics
             .map(
@@ -15834,7 +15924,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
               <div class="direct-topic-item">
                 <button class="direct-topic-pick" data-switch-topic-id="${escapeHtml(t.id)}" type="button">
                   <div class="direct-topic-title">${escapeHtml(t.title)}</div>
-                  <div class="direct-topic-meta">${tHtml("{0} · {1} 条消息", formatShortTime(t.updatedAtMs), t.messages.length + (state.historyStarts?.[`direct:${draftKey}:${t.id}`] ?? 0))}</div>
+                  <div class="direct-topic-meta">${tHtml("{0} · {1} 条消息", formatShortTime(t.updatedAtMs), t.messages.length + (state.historyStarts?.[`${session}:${t.id}`] ?? 0))}</div>
                 </button>
                 <button class="mini-link-btn danger" data-delete-topic-id="${escapeHtml(t.id)}" type="button" title="${tHtml("删除话题")}">×</button>
               </div>
@@ -15909,10 +15999,11 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       ${cueStageError ? `<div class="update-error-box cue-direct-err" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
       <div class="group-messages" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${renderChatHistoryNav(page)}${renderHistory(page)}${msgsHtml}</div>
       <div class="group-composer cue-direct-composer">
+        ${recoveryButtons(directOutbox, draftKey, !!cueDirectSending)}
         <input id="direct-file-input" type="file" multiple hidden />
         <div id="direct-slash-menu" class="group-mention-menu slash-menu" hidden></div>
         <div class="group-input-row">
-          <button id="direct-attach-btn" class="btn direct-attach-btn" type="button" title="${escapeHtml(attachTitle)}" ${cueDirectSending ? "disabled" : ""}>+</button>
+          <button id="direct-attach-btn" class="btn direct-attach-btn" type="button" title="${escapeHtml(attachTitle)}">+</button>
           <button id="direct-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("管理 / 插入 Prompt 模板（输入 / 也可呼出）")}">${ICON_TEMPLATE}</button>
           <button id="direct-note-btn" class="btn direct-attach-btn" type="button" title="${tHtml("从笔记本引用内容")}">${ICON_NOTEBOOK_SM}</button>
           ${!isMobile ? `<button class="btn direct-attach-btn" data-insert-workflow-prompt="direct" type="button" title="${tHtml("让当前 AI 生成可导入创意工作台的工作流")}">✨</button>` : ""}
@@ -15928,7 +16019,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
           ${
             hasBusyMsg
               ? `<button id="cue-direct-stop-btn" class="btn danger-outline group-send-btn" type="button" data-stop-msg-id="${escapeHtml(allMessages.slice().reverse().find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued")?.id ?? "")}">${tHtml("停止")}</button>`
-              : `<button id="cue-direct-send-btn" class="btn primary group-send-btn" type="button" ${cueDirectSending ? "disabled" : ""}>${cueDirectSending ? t("发送中…") : t("发送")}</button>`
+              : `<button id="cue-direct-send-btn" class="btn primary group-send-btn" type="button" ${cueDirectSending ? "disabled" : ""}>${cueDirectSending === "preparing" ? t("准备中…") : cueDirectSending ? t("发送中…") : t("发送")}</button>`
           }
         </div>
       </div>
@@ -18476,11 +18567,12 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         `
         }
         <div class="group-input-wrap">
+          ${recoveryButtons(groupOutbox, activeGroup.id, groupSending)}
           <div id="group-mention-menu" class="group-mention-menu" hidden></div>
           <div id="group-slash-menu" class="group-mention-menu slash-menu" hidden></div>
           <input id="group-file-input" type="file" multiple hidden />
           <div class="group-input-row">
-            <button id="group-attach-btn" class="btn direct-attach-btn" type="button" title="${tHtml(isMobilePlatform(state.platform) ? "附加图片或文件（单次最多 6 个，单文件 ≤ 50MB）" : "附加图片或文件（≤ 50MB 直接上传，> 50MB 自动按本地路径引用；最多 6 个）")}" ${groupSending ? "disabled" : ""}>+</button>
+            <button id="group-attach-btn" class="btn direct-attach-btn" type="button" title="${tHtml(isMobilePlatform(state.platform) ? "附加图片或文件（单次最多 6 个，单文件 ≤ 50MB）" : "附加图片或文件（≤ 50MB 直接上传，> 50MB 自动按本地路径引用；最多 6 个）")}">+</button>
             <button id="group-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("Prompt 快捷指令模板（输入 / 呼出）")}">${ICON_TEMPLATE}</button>
             <button id="group-note-btn" class="btn direct-attach-btn" type="button" title="${tHtml("从笔记本引用内容")}">${ICON_NOTEBOOK_SM}</button>
             ${!isMobilePlatform(state.platform) ? `<button class="btn direct-attach-btn" data-insert-workflow-prompt="group" type="button" title="${tHtml("让群内 AI 生成可导入创意工作台的工作流")}">✨</button>` : ""}
@@ -19285,14 +19377,11 @@ function bindGroupMessageRegionEvents(
         const validTargets = (msg.targets ?? []).filter((t) =>
           activeGroup.members.some((m) => sameAccountKey(m, t))
         );
-        const targetMembers =
-          validTargets.length > 0 && validTargets.length < activeGroup.members.length
-            ? validTargets
-            : null;
+        const resend = groupResendBody(msg.content, validTargets);
+        if (!resend) throw new Error(t("原收件人不可用，请重新选择成员"));
         await callCommand("send_group_message", {
           groupId: gid,
-          content: msg.content,
-          targetMembers,
+          ...resend,
           autoChannels: null,
           attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
           replyToId: msg.replyToId ?? null,
@@ -19526,15 +19615,15 @@ async function visitMuseReview(target: NotificationClickTarget) {
       return;
     }
     if (topic) {
-      const draftKey = `muse:${uuid}`;
+      const draftKey = directDraftKey(snapshot!, "muse", uuid);
       const currentInput = snapshot?.activeAccount?.providerId === "muse"
         && snapshot.activeAccount.uuid === uuid
         ? document.querySelector<HTMLTextAreaElement>("#cue-direct-input")?.value ?? ""
         : "";
       if (
-        (cueDirectDrafts[draftKey] ?? "").trim()
+        hasDirectDraft(draftKey)
         || currentInput.trim()
-        || (directAttachedFiles[draftKey]?.length ?? 0) > 0
+        || attachmentReads.busy(draftKey) || directSends.phase(`direct:muse:${uuid}`)
       ) {
         window.alert("当前账号还有未发送的草稿或附件，请先处理后再查看历史审批。");
         return;
@@ -21706,14 +21795,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const validTargets = (msg.targets ?? []).filter((t) =>
           activeGroup.members.some((m) => sameAccountKey(m, t))
         );
-        const targetMembers =
-          validTargets.length > 0 && validTargets.length < activeGroup.members.length
-            ? validTargets
-            : null;
+        const resend = groupResendBody(msg.content, validTargets);
+        if (!resend) throw new Error(t("原收件人不可用，请重新选择成员"));
         await callCommand("send_group_message", {
           groupId: gid,
-          content: msg.content,
-          targetMembers,
+          ...resend,
           autoChannels: null,
           attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
           replyToId: msg.replyToId ?? null,
@@ -22244,9 +22330,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   const appendGroupFiles = async (files: FileList | File[] | null) => {
     const gid = state.activeGroupId;
     if (!gid) return;
-    await appendComposerFiles(files, groupAttachedFiles, gid, (msg) => {
+    await attachmentReads.run(gid, () => appendComposerFiles(files, groupAttachedFiles, gid, (msg) => {
       if (snapshot) snapshot.notice = msg;
-    });
+    }));
   };
 
   const pickDesktopComposerFiles = async (
@@ -22295,9 +22381,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#group-attach-btn")?.addEventListener("click", () => {
     const gid = state.activeGroupId;
     if (!gid) return;
-    void pickDesktopComposerFiles(groupAttachedFiles, gid, "#group-file-input", (msg) => {
+    void attachmentReads.run(gid, () => pickDesktopComposerFiles(groupAttachedFiles, gid, "#group-file-input", (msg) => {
       if (snapshot) snapshot.notice = msg;
-    });
+    }));
   });
   document.querySelector<HTMLInputElement>("#group-file-input")?.addEventListener("change", (ev) => {
     const input = ev.currentTarget as HTMLInputElement;
@@ -22325,13 +22411,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const group = resolveEffectiveActiveGroup(state);
     const gid = group?.id ?? null;
     if (!gid || groupSending) return;
-    const raw = (groupDrafts[gid] ?? "").trim();
-    const files = groupAttachedFiles[gid] ?? [];
-    if (!raw && files.length === 0) return;
+    if (attachmentReads.busy(gid)) return showInlineNotice(t("正在处理附件或发送消息，请稍后再试"));
+    if (!groupDrafts[gid]?.trim() && !groupAttachedFiles[gid]?.length) return;
     groupSending = true;
-    let replyToId: string | null = null;
+    const draft = groupOutbox.take(gid);
+    const { files, replyToId } = draft;
     let ok = false;
     try {
+      forceChatScrollBottomKeys.add(`group:${gid}`);
+      rerenderPreservingScroll();
       const textFiles = files.filter((f) => !f.isBinary && f.textContent != null);
       const binFiles = files.filter((f) => f.isBinary && (f.dataBase64 != null || Boolean(f.localPath)));
       const attachBlock = textFiles
@@ -22340,25 +22428,25 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           return `${t("[附件: {0}]", f.name)}\n\`\`\`${ext}\n${(f.textContent ?? "").trimEnd()}\n\`\`\``;
         })
         .join("\n\n");
-      const combinedContent = [raw, attachBlock].filter(Boolean).join("\n\n");
+      const body = groupMessageBody(draft.text, attachBlock);
       const uploadAttachments = await buildUploadAttachmentsWithPdfText(binFiles);
-      const group = state.groupChats.find((g) => g.id === gid);
-      const chosen = (groupTargets[gid] ?? []).filter((t) =>
+      const chosen = draft.targets.filter((t) =>
         group?.members.some((m) => sameAccountKey(m, t))
       );
+      if (draft.targets.length && !chosen.length) throw new Error(t("原收件人不可用，请重新选择成员"));
       const membersForMention = (group?.members ?? []).map((m) => ({
         key: m,
         alias: resolveMemberMeta(state, m).alias,
         providerShort: memberProviderTag(m.providerId),
       }));
-      const inline = extractComposerAtMentions(combinedContent, membersForMention);
+      const inline = extractComposerAtMentions(body.content, membersForMention);
       let chosenAutoChannels: string[] = [];
       if (!inline.isAll) {
         const explicitForConflict = inline.hasMention ? inline.targets : chosen;
         const conflictCats = new Set(
           explicitForConflict.map((t) => resolveMemberCategory(state, t).id)
         );
-        chosenAutoChannels = (groupAutoChannels[gid] ?? []).filter(
+        chosenAutoChannels = draft.channels.filter(
           (catId) =>
             !conflictCats.has(catId) &&
             (group?.members ?? []).some((m) => {
@@ -22366,38 +22454,24 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
               return !meta.loggedOut && resolveMemberCategory(state, m).id === catId;
             })
         );
-        groupAutoChannels[gid] = chosenAutoChannels;
       }
-      replyToId = groupReplyToMsgId[gid] ?? null;
-      forceChatScrollBottomKeys.add(`group:${gid}`);
-      groupDrafts[gid] = "";
-      groupAttachedFiles[gid] = [];
-      groupReplyToMsgId[gid] = null;
-      render();
-      restoreScrollPosition();
       ok = await callCommand("send_group_message", {
         groupId: gid,
-        content: combinedContent,
+        ...body,
         targetMembers: chosen.length > 0 ? chosen : null,
         autoChannels: chosenAutoChannels.length > 0 ? chosenAutoChannels : null,
         attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
         replyToId,
-        templateId: groupSelectedTemplateIds[gid] || null,
+        templateId: draft.templateId || null,
       });
       if (ok) {
         forceChatScrollBottomKeys.add(`group:${gid}`);
       }
+    } catch (err) {
+      if (snapshot) snapshot.notice = String(err);
     } finally {
       groupSending = false;
-      if (!ok) {
-        if (!groupDrafts[gid] && raw) groupDrafts[gid] = raw;
-        if ((groupAttachedFiles[gid] ?? []).length === 0 && files.length > 0) {
-          groupAttachedFiles[gid] = files;
-        }
-        if (!groupReplyToMsgId[gid] && replyToId) {
-          groupReplyToMsgId[gid] = replyToId;
-        }
-      }
+      groupOutbox.settle(draft, ok, attachmentReads.busy(gid));
       render();
       restoreScrollPosition();
     }
@@ -22785,6 +22859,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       renderMentionMenu();
     };
 
+    bindRecovery(".group-input-wrap", groupOutbox, activeGid);
     const groupSlashMenuCtrl = bindSlashTemplateMenu(
       groupInputEl,
       document.querySelector<HTMLElement>("#group-slash-menu"),
@@ -22818,9 +22893,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const plainText = ev.clipboardData?.getData("text/plain") ?? "";
       if (!plainText && activeGid && !isMobilePlatform(state.platform)) {
         const gid = activeGid;
-        void tryPasteNativeClipboardImage(groupAttachedFiles, gid, (msg) => {
+        void attachmentReads.run(gid, () => tryPasteNativeClipboardImage(groupAttachedFiles, gid, (msg) => {
           if (snapshot) snapshot.notice = msg;
-        });
+        }));
       }
     };
     const groupStageEl = groupInputEl.closest<HTMLElement>(".group-chat-stage");
@@ -25913,7 +25988,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   if (activeDirectTarget) {
     const activeCueUuid = activeDirectTarget.uuid;
     const activeDirectPid = activeDirectTarget.providerId;
-    const activeDraftKey = `${activeDirectPid}:${activeCueUuid}`;
+    const activeDraftKey = directDraftKey(state, activeDirectPid, activeCueUuid);
+    const expectedTopicId = state.cueDirectChats?.find(c => (c.providerId ?? "cue") === activeDirectPid
+      && c.accountUuid === activeCueUuid)?.activeTopicId ?? "";
+    const directScrollKey = `direct:${activeDirectPid}:${activeCueUuid}`;
     const runCueStageAction = async (fn: () => Promise<void>) => {
       if (cueStageBusy) return;
       cueStageBusy = true;
@@ -26008,34 +26086,31 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
     document.querySelectorAll<HTMLButtonElement>("[data-resend-direct-msg-id]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        if (cueDirectSending) return;
         const mid = btn.dataset.resendDirectMsgId;
         const chat = (state.cueDirectChats ?? []).find(
           (c) => (c.providerId ?? "cue") === activeDirectPid && c.accountUuid === activeCueUuid
         );
         const msg = chat?.messages.find((m) => m.id === mid);
         if (!msg) return;
-        const directScrollKey = `direct:${activeDirectPid}:${activeCueUuid}`;
-        cueDirectSending = true;
-        cueStageError = "";
-        forceChatScrollBottomKeys.add(directScrollKey);
-        rerenderPreservingScroll();
-        try {
+        await directSends.run(directScrollKey, async sending => {
+          cueStageError = "";
+          forceChatScrollBottomKeys.add(directScrollKey);
+          rerenderPreservingScroll();
           const uploadAttachments = await rebuildAttachmentsFromMessageMedia(msg.media);
           if (!msg.content.trim() && uploadAttachments.length === 0) return;
-          snapshot = await invoke<ManagerSnapshot>("send_direct_message", {
+          sending();
+          acceptSnapshot(await invoke<ManagerSnapshot>("send_direct_message", {
             providerId: activeDirectPid,
             uuid: activeCueUuid,
+            expectedTopicId,
             content: msg.content,
             attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
-          });
+          }));
           forceChatScrollBottomKeys.add(directScrollKey);
-        } catch (err) {
+        }, rerenderPreservingScroll).catch(err => {
           cueStageError = String(err);
-        } finally {
-          cueDirectSending = false;
           rerenderPreservingScroll();
-        }
+        });
       });
     });
     document.querySelector("#ext-direct-edit-btn")?.addEventListener("click", async () => {
@@ -26049,14 +26124,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
 
     const appendDirectFiles = async (files: FileList | File[] | null) => {
-      await appendComposerFiles(files, directAttachedFiles, activeDraftKey, (msg) => {
+      await attachmentReads.run(activeDraftKey, () => appendComposerFiles(files, directAttachedFiles, activeDraftKey, (msg) => {
         cueStageError = msg;
-      });
+      }));
     };
     document.querySelector("#direct-attach-btn")?.addEventListener("click", () => {
-      void pickDesktopComposerFiles(directAttachedFiles, activeDraftKey, "#direct-file-input", (msg) => {
+      void attachmentReads.run(activeDraftKey, () => pickDesktopComposerFiles(directAttachedFiles, activeDraftKey, "#direct-file-input", (msg) => {
         cueStageError = msg;
-      });
+      }));
     });
     document.querySelector<HTMLInputElement>("#direct-file-input")?.addEventListener("change", (ev) => {
       const input = ev.currentTarget as HTMLInputElement;
@@ -26535,45 +26610,46 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
 
     const cueDirectInput = document.querySelector<HTMLTextAreaElement>("#cue-direct-input");
+    bindRecovery(".cue-direct-composer", directOutbox, activeDraftKey);
     const submitCueDirect = async () => {
-      if (cueDirectSending || document.querySelector("#cue-direct-stop-btn")) return;
-      const baseText = (cueDirectDrafts[activeDraftKey] ?? cueDirectInput?.value ?? "").trim();
-      const files = directAttachedFiles[activeDraftKey] ?? [];
-      if (!baseText && files.length === 0) return;
-      const uploadAllAsBinary = activeDirectPid === "muse";
-      const textFiles = uploadAllAsBinary ? [] : files.filter((f) => !f.isBinary && f.textContent != null);
-      const binFiles = uploadAllAsBinary
-        ? files.filter((f) => f.dataBase64 != null || f.textContent != null || Boolean(f.localPath))
-        : files.filter((f) => f.isBinary && (f.dataBase64 != null || Boolean(f.localPath)));
-      const attachBlock = textFiles
-        .map((f) => {
-          const ext = f.name.includes(".") ? f.name.split(".").pop()?.toLowerCase() ?? "text" : "text";
-          return `${t("[附件: {0}]", f.name)}\n\`\`\`${ext}\n${(f.textContent ?? "").trimEnd()}\n\`\`\``;
-        })
-        .join("\n\n");
-      const text = [baseText, attachBlock].filter(Boolean).join("\n\n");
-      const uploadAttachments = await buildUploadAttachmentsWithPdfText(binFiles);
-      const directScrollKey = `direct:${activeDirectPid}:${activeCueUuid}`;
-      cueDirectSending = true;
-      cueStageError = "";
-      forceChatScrollBottomKeys.add(directScrollKey);
-      rerenderPreservingScroll();
-      try {
-        snapshot = await invoke<ManagerSnapshot>("send_direct_message", {
-          providerId: activeDirectPid,
-          uuid: activeCueUuid,
-          content: text,
-          attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
-        });
-        forceChatScrollBottomKeys.add(directScrollKey);
-        cueDirectDrafts[activeDraftKey] = "";
-        directAttachedFiles[activeDraftKey] = [];
-      } catch (err) {
-        cueStageError = String(err);
-      } finally {
-        cueDirectSending = false;
-        rerenderPreservingScroll();
-      }
+      if (topicBusy(state, activeDirectPid, activeCueUuid) || cueStageBusy || document.querySelector("#cue-direct-stop-btn")) return;
+      cueDirectDrafts[activeDraftKey] ??= cueDirectInput?.value ?? "";
+      if (!cueDirectDrafts[activeDraftKey].trim() && !directAttachedFiles[activeDraftKey]?.length) return;
+      await directSends.run(directScrollKey, async sending => {
+        const draft = directOutbox.take(activeDraftKey);
+        try {
+          cueStageError = "";
+          forceChatScrollBottomKeys.add(directScrollKey);
+          rerenderPreservingScroll();
+          const files = draft.files;
+          const uploadAllAsBinary = activeDirectPid === "muse";
+          const textFiles = uploadAllAsBinary ? [] : files.filter((f) => !f.isBinary && f.textContent != null);
+          const binFiles = uploadAllAsBinary
+            ? files.filter((f) => f.dataBase64 != null || f.textContent != null || Boolean(f.localPath))
+            : files.filter((f) => f.isBinary && (f.dataBase64 != null || Boolean(f.localPath)));
+          const attachBlock = textFiles.map((f) => {
+            const ext = f.name.includes(".") ? f.name.split(".").pop()?.toLowerCase() ?? "text" : "text";
+            return `${t("[附件: {0}]", f.name)}\n\`\`\`${ext}\n${(f.textContent ?? "").trimEnd()}\n\`\`\``;
+          }).join("\n\n");
+          const text = [draft.text.trim(), attachBlock].filter(Boolean).join("\n\n");
+          const uploadAttachments = await buildUploadAttachmentsWithPdfText(binFiles);
+          sending();
+          const sent = await invoke<ManagerSnapshot>("send_direct_message", {
+            providerId: activeDirectPid,
+            uuid: activeCueUuid,
+            expectedTopicId,
+            content: text,
+            attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
+          });
+          if (!expectedTopicId) directDraftKey(sent, activeDirectPid, activeCueUuid);
+          acceptSnapshot(sent);
+          forceChatScrollBottomKeys.add(directScrollKey);
+          directOutbox.settle(draft, true);
+        } catch (err) {
+          directOutbox.settle(draft, false, attachmentReads.busy(activeDraftKey));
+          cueStageError = String(err);
+        }
+      }, rerenderPreservingScroll);
     };
 
     autoResizeComposerTextarea(cueDirectInput);
@@ -26590,9 +26666,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       const plainText = e.clipboardData?.getData("text/plain") ?? "";
       if (!plainText && !isMobilePlatform(state.platform)) {
-        void tryPasteNativeClipboardImage(directAttachedFiles, activeDraftKey, (msg) => {
+        void attachmentReads.run(activeDraftKey, () => tryPasteNativeClipboardImage(directAttachedFiles, activeDraftKey, (msg) => {
           cueStageError = msg;
-        });
+        }));
       }
     };
     const directStageEl = cueDirectInput?.closest<HTMLElement>(".cue-direct-stage") ?? null;
@@ -26636,41 +26712,49 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelectorAll<HTMLElement>("[data-switch-topic-id]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const topicId = btn.dataset.switchTopicId;
-        if (!topicId) return;
+        if (!topicId || topicSwitchBlocked(state, activeDirectPid, activeCueUuid)) return;
         directTopicsOpen = false;
         void runCueStageAction(async () => {
-          snapshot = await invoke<ManagerSnapshot>("switch_direct_chat_topic", {
+          acceptSnapshot(await invoke<ManagerSnapshot>("switch_direct_chat_topic", {
             providerId: activeDirectPid,
             uuid: activeCueUuid,
             topicId,
-          });
+          }));
         });
       });
     });
     document.querySelectorAll<HTMLElement>("[data-delete-topic-id]").forEach((btn) => {
-      btn.addEventListener("click", (ev) => {
+      btn.addEventListener("click", async (ev) => {
         ev.stopPropagation();
         const topicId = btn.dataset.deleteTopicId;
-        if (!topicId) return;
+        if (!topicId || cueStageBusy || topicBusy(state, activeDirectPid, activeCueUuid)) return;
+        const current = btn.hasAttribute("data-delete-current");
+        const target = deletionTarget(state, activeDirectPid, activeCueUuid, topicId, current);
+        if (!target) return showInlineNotice(t("话题已变化，请重新确认"));
+        if (target.busy) return showInlineNotice(t("话题中仍有活动或待审批任务，无法删除"));
+        const key = current ? activeDraftKey : topicDrafts.byId(activeDirectPid, activeCueUuid, topicId);
+        if (hasDirectDraft(key)) return showInlineNotice(t("请先处理该话题的未发送草稿"));
+        if (!await confirmTopicDeletion(target.title || t("当前对话"), target.args.expectedCount)) return;
+        if (!snapshot || topicBusy(snapshot, activeDirectPid, activeCueUuid)) return;
+        const latest = deletionTarget(snapshot, activeDirectPid, activeCueUuid, topicId, current);
+        if (!latest || latest.busy || hasDirectDraft(key) || latest.title !== target.title
+          || latest.args.expectedCount !== target.args.expectedCount || latest.args.expectedLastId !== target.args.expectedLastId) {
+          return showInlineNotice(t("话题已变化，请重新确认"));
+        }
         void runCueStageAction(async () => {
-          snapshot = await invoke<ManagerSnapshot>("delete_direct_chat_topic", {
-            providerId: activeDirectPid,
-            uuid: activeCueUuid,
-            topicId,
-          });
-          if (topicId === "__current__") {
-            directTopicsOpen = false;
-          }
+          acceptSnapshot(await invoke<ManagerSnapshot>("delete_direct_chat_topic", target.args));
+          directTopicsOpen = false;
         });
       });
     });
     document.querySelector("#cue-direct-new-topic-btn")?.addEventListener("click", () => {
+      if (topicSwitchBlocked(state, activeDirectPid, activeCueUuid)) return;
       directTopicsOpen = false;
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("clear_direct_chat", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("clear_direct_chat", {
           providerId: activeDirectPid,
           uuid: activeCueUuid,
-        });
+        }));
       });
     });
   }
@@ -31023,7 +31107,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const cur = groupDrafts[state.activeGroupId] ?? "";
         groupDrafts[state.activeGroupId] = cur.trim() ? `${cur}\n\n${snippet}` : snippet;
       } else if (state.activeAccount) {
-        const key = `${state.activeAccount.providerId}:${state.activeAccount.uuid}`;
+        const key = directDraftKey(state, state.activeAccount.providerId, state.activeAccount.uuid);
         const cur = cueDirectDrafts[key] ?? "";
         cueDirectDrafts[key] = cur.trim() ? `${cur}\n\n${snippet}` : snippet;
       }
@@ -31180,7 +31264,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const cur = groupDrafts[state.activeGroupId] ?? "";
       groupDrafts[state.activeGroupId] = cur.trim() ? `${cur}\n\n${snippet}` : snippet;
     } else if (state.activeAccount) {
-      const key = `${state.activeAccount.providerId}:${state.activeAccount.uuid}`;
+      const key = directDraftKey(state, state.activeAccount.providerId, state.activeAccount.uuid);
       const cur = cueDirectDrafts[key] ?? "";
       cueDirectDrafts[key] = cur.trim() ? `${cur}\n\n${snippet}` : snippet;
     }
@@ -31646,6 +31730,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const topicId = btn.dataset.jumpHitTopic;
       const msgId = btn.dataset.jumpMsgId;
       if (!pid || !uuid || !msgId) return;
+      if (topicId && topicSwitchBlocked(state, pid, uuid)) return;
       pendingScrollMessageId = msgId;
       desktopSearchQuery = "";
       mobileMessagesQuery = "";
@@ -31653,12 +31738,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       directTopicsOpen = false;
       if (topicId) {
         try {
-          snapshot = await invoke<ManagerSnapshot>("switch_direct_chat_topic", {
+          acceptSnapshot(await invoke<ManagerSnapshot>("switch_direct_chat_topic", {
             providerId: pid,
             uuid,
             topicId,
-          });
-        } catch {
+          }));
+        } catch (error) {
+          pendingScrollMessageId = null;
+          showInlineNotice(String(error));
+          return;
         }
       }
       await callCommand("switch_account", { providerId: pid, uuid });
@@ -32651,34 +32739,32 @@ async function bootstrap(): Promise<void> {
         return;
       }
       if (scrollKey.startsWith("direct:")) {
-        if (cueDirectSending) return;
         const rest = scrollKey.slice("direct:".length);
         const colonIdx = rest.indexOf(":");
         if (colonIdx <= 0) return;
         const providerId = rest.slice(0, colonIdx);
         const uuid = rest.slice(colonIdx + 1);
         if (!uuid) return;
-        cueDirectSending = true;
-        cueStageError = "";
-        forceChatScrollBottomKeys.add(scrollKey);
-        rerenderPreservingScroll();
-        void (async () => {
+        const expectedTopicId = snapshot.cueDirectChats?.find(c => (c.providerId ?? "cue") === providerId
+          && c.accountUuid === uuid)?.activeTopicId ?? "";
+        void directSends.run(scrollKey, async sending => {
+          cueStageError = "";
+          forceChatScrollBottomKeys.add(scrollKey);
+          sending();
           try {
             acceptSnapshot(
               await invoke<ManagerSnapshot>("send_direct_message", {
                 providerId,
                 uuid,
+                expectedTopicId,
                 content: choiceText,
               })
             );
             forceChatScrollBottomKeys.add(scrollKey);
           } catch (err) {
             cueStageError = String(err);
-          } finally {
-            cueDirectSending = false;
-            rerenderPreservingScroll();
           }
-        })();
+        }, rerenderPreservingScroll);
         return;
       }
       return;

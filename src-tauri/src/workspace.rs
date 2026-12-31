@@ -301,6 +301,7 @@ async fn follow(app: AppHandle, mgr: Arc<SessionManager>, id: String) -> Result<
       None,
       Some(ctx.clone()),
       false,
+      None,
     ))
     .await;
     if caller != "board" {
@@ -488,6 +489,7 @@ pub async fn dispatch(
       && t["extendId"].is_null()
       && (t["handoff"] == true || (args["action"] != "task_reply"
         && (t["parentId"].is_null() || args["action"] == "task_rerun"))),
+    None,
   ))
   .await
   {

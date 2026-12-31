@@ -16,6 +16,41 @@ function fixture(batch, handler) {
   return { queue, calls, saves, jobs: () => queue.batches[0].jobs };
 }
 
+test("leaving Studio keeps polling but requires explicit resume for new creates", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const b = makeBatch([input(1), input(2)], "", ["a", "b"]);
+  const f = fixture(b, (action, args) => action === "studio_create"
+    ? { ...args, status: "submitted", id: "first" } : done(f.calls[0].args, "first"));
+  const tick = () => f.queue.tick(["a", "b"]);
+  await tick();
+  const timer = setInterval(tick, 1800);
+  f.queue.setVisible(false);
+  t.mock.timers.tick(5400);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.jobs()[0].status, "done");
+  assert.ok(JSON.parse(f.saves.at(-1))[0].paused);
+  f.queue.setVisible(true);
+  await tick();
+  assert.deepEqual(f.calls.map(c => c.action), ["studio_create", "task_get"]);
+  f.queue.pause(b.id, false);
+  await tick();
+  assert.equal(f.calls.at(-1).action, "studio_create");
+  clearInterval(timer);
+});
+
+test("a late pre-dispatch refusal stays paused after returning", async () => {
+  const pending = Promise.withResolvers();
+  const f = fixture(makeBatch([input()], "", ["a"]), () => pending.promise);
+  const first = f.queue.tick(["a"]);
+  f.queue.setVisible(false);
+  f.queue.setVisible(true);
+  pending.reject(Error("提交前失败 · 已达到工作台并发上限"));
+  await first;
+  await f.queue.tick(["a"]);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.jobs()[0].status, "queued");
+});
+
 test("TXT preserves line numbers, skips comments and respects defaults", () => {
   const rows = parseRows("\uFEFF # comment\r\n\n 图, 一 \r\n视频", "video", "2", "test.TXT");
   assert.deepEqual(rows.map(x => [x.line, x.prompt, x.kind, x.repeat]), [[3, "图, 一", "video", "2"], [4, "视频", "video", "2"]]);

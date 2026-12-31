@@ -1,4 +1,5 @@
 import { text } from "./productionLanguage";
+import { reconcileSelection, selectTask } from "./taskSelection";
 import { boardError, boardLocale, tr } from "./boardMessages";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -213,7 +214,6 @@ function TaskDetail({ task, tasks, byId, disabled, run, open }: {
 
 export function TaskCenter({ initialId = "", back }: { initialId?: string; back?: React.ReactNode } = {}) {
   const [tasks, setTasks] = useState<Task[]>([]);
-  const [selected, select] = useState(initialId);
   const [query, search] = useState("");
   const [project, setProject] = useState("");
   const [person, setPerson] = useState("");
@@ -232,7 +232,7 @@ export function TaskCenter({ initialId = "", back }: { initialId?: string; back?
     setProject(""); setPerson(""); setDay("");
     setStatus("");
     setKind("");
-    select(id);
+    if (id || !selection.changed) select(id);
   }
 
   async function refresh() {
@@ -242,7 +242,6 @@ export function TaskCenter({ initialId = "", back }: { initialId?: string; back?
     try {
       const next = (await workspace<Task[]>("task_list", {})).sort(newest);
       setTasks(next);
-      select(id => id || next[0]?.id || "");
       setReadError(undefined);
     } catch (e) {
       setReadError({ message: String(e) });
@@ -274,10 +273,17 @@ export function TaskCenter({ initialId = "", back }: { initialId?: string; back?
       ...(t.result?.replies?.map(r => r.content) ?? [])]
       .some(value => value?.toLowerCase().includes(term))),
   ), [tasks, project, person, day, status, kind, term]);
-  // Keep a stale approval target empty until the user chooses another task.
-  const missing = !!selected && !byId.has(selected);
-  const index = Math.max(0, visible.findIndex(t => t.id === selected));
-  const current = missing ? undefined : visible[index];
+  const filters = JSON.stringify([project, person, day, status, kind, term]);
+  const [selection, setSelection] = useState(() => selectTask(initialId, filters));
+  function select(id: string) { setSelection(selectTask(id, filters)); }
+  const next = loading || readError ? selection : reconcileSelection(selection, filters, visible);
+  if (next !== selection) setSelection(next);
+  const { pinned, changed } = next;
+  const position = visible.findIndex(t => t.id === pinned);
+  const stale = changed && byId.get(pinned);
+  const missing = !!pinned && !byId.has(pinned);
+  const index = Math.max(0, position);
+  const current = changed ? undefined : visible[position];
   // Derive the page from the selected ID so a linked task stays visible after a refresh.
   const pageSize = 60;
   const pages = Math.ceil(visible.length / pageSize);
@@ -358,6 +364,8 @@ export function TaskCenter({ initialId = "", back }: { initialId?: string; back?
         </label>}
       </div>
       {!loading && missing && <p role="status">{text("原任务已不可用，已返回列表。","The task is no longer available. Showing the list.")}</p>}
+      {stale && <div role="status"><strong>{stale.code} · {stale.prompt}</strong> <Status task={stale} />
+        <p>{text("任务状态已变化，请重新选择任务。", "Task changed. Select a task to continue.")}</p></div>}
       {readError && <p role="alert" className="tc-error">{tr("读取任务失败，请刷新重试。")}{boardError(readError.message)}</p>}
       {error && <div role="alert" className="tc-line tc-error">{error.code} {tr("操作失败。")}{boardError(error.message)}<Button variant="link" onClick={() => setError(undefined)}>{tr("关闭提示")}</Button></div>}
       {visible.length ? (

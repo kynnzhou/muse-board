@@ -1846,7 +1846,7 @@ impl SessionManager {
     raw_content: &str,
     attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
   ) -> Result<ManagerSnapshot, String> {
-    self.send_direct_message_checked(app, raw_provider, raw_uuid, raw_content, attachments, None, false).await
+    self.send_direct_message_checked(app, raw_provider, raw_uuid, raw_content, attachments, None, false, None).await
   }
 
   // The board shares each account's current direct conversation. Recheck under the
@@ -1860,6 +1860,7 @@ impl SessionManager {
     attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
     board_context: Option<[String; 3]>,
     new_topic: bool,
+    expected_topic_id: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     if !provider_id.is_cue()
@@ -1911,6 +1912,13 @@ impl SessionManager {
     }
     let (remote_target_device_id, proxy_url, timezone, external_agent, brain_targets, bound_thread_url, last_remote_event_id, context_prompt, user_msg_id, assistant_msg_id, snap) = {
       let mut locked = self.inner.lock().await;
+      if let Some(expected) = expected_topic_id {
+        let current = locked.store.cue_direct_chats.iter().find(|c|
+          c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &provider_id && c.account_uuid == uuid);
+        if current.and_then(|c| c.active_topic_id.as_deref()).unwrap_or_default() != expected {
+          return Err("话题已变化，消息未发送，请重新核对".into());
+        }
+      }
       if let Some(expected) = board_context {
         if !provider_id.is_muse() {
           return Err("任务看板只支持 Muse 账号".to_string());
@@ -2125,6 +2133,8 @@ impl SessionManager {
         chat.active_topic_title = None;
         chat.active_topic_id = Some(format!("topic-{}", Uuid::new_v4().simple()));
       }
+      locked.store.cue_direct_chats[pos].active_topic_id
+        .get_or_insert_with(|| format!("topic-{}", Uuid::new_v4().simple()));
       let bound_thread = locked.store.cue_direct_chats[pos].thread_url.clone();
       let last_remote_event_id = locked.store.cue_direct_chats[pos].last_remote_event_id.clone();
       let mut ctx_prompt = if key.provider_id.is_muse() || key.provider_id.is_external() {
@@ -5602,33 +5612,78 @@ impl SessionManager {
     Ok(snap)
   }
 
+  pub(super) fn remove_confirmed_topic(
+    chat: &mut CueDirectChatRecord,
+    topic_id: &str,
+    current: bool,
+    expected_count: usize,
+    expected_last_id: &str,
+    history_start: usize,
+  ) -> Result<(), String> {
+    let changed = "话题已变化，请重新确认";
+    let active_id = chat.active_topic_id.clone().filter(|id| !id.is_empty())
+      .or_else(|| chat.messages.last().map(|m| format!("legacy:{}", m.id)));
+    if topic_id.is_empty() || topic_id == "__current__" || current != (active_id.as_deref() == Some(topic_id)) {
+      return Err(changed.into());
+    }
+    let archived = chat.archived_topics.iter().position(|t| t.id == topic_id);
+    let messages = match (current, archived) {
+      (true, None) => &chat.messages,
+      (false, Some(index)) => &chat.archived_topics[index].messages,
+      _ => return Err(changed.into()),
+    };
+    if messages.len() + history_start != expected_count
+      || messages.last().map(|m| m.id.as_str()).unwrap_or_default() != expected_last_id
+    {
+      return Err(changed.into());
+    }
+    if messages.iter().any(|m| matches!(m.status, GroupReplyStatus::Queued | GroupReplyStatus::Sending
+      | GroupReplyStatus::Streaming | GroupReplyStatus::WaitingApproval)
+      || m.pending_approval.is_some() || m.task.as_ref().is_some_and(|task| task.submission_unconfirmed))
+    {
+      return Err("话题中仍有活动或待审批任务，无法删除".into());
+    }
+    if let Some(index) = archived {
+      chat.archived_topics.remove(index);
+    } else {
+      chat.messages.clear();
+      chat.thread_url = None;
+      chat.last_remote_event_id = None;
+      chat.active_topic_id = Some(format!("topic-{}", Uuid::new_v4().simple()));
+      chat.active_topic_title = None;
+    }
+    Ok(())
+  }
+
   pub async fn delete_direct_chat_topic(
     &self,
     app: &AppHandle,
     raw_provider: &str,
     raw_uuid: &str,
     topic_id: &str,
+    current: bool,
+    expected_count: usize,
+    expected_last_id: &str,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let snap = {
       let mut locked = self.inner.lock().await;
-      if let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
+      let pos = locked.store.cue_direct_chats.iter().position(|c| {
         c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &provider_id
           && c.account_uuid == uuid
-      }) {
-        if topic_id == "__current__" {
-          chat.messages.clear();
-          chat.thread_url = None;
-          chat.last_remote_event_id = None;
-          chat.active_topic_id = None;
-          chat.active_topic_title = None;
-        } else {
-          chat.archived_topics.retain(|t| t.id != topic_id);
-        }
-        locked.persist_metadata()?;
-        self.mark_store_dirty();
+      }).ok_or_else(|| "未找到对应的直聊记录".to_string())?;
+      let before = locked.store.cue_direct_chats[pos].clone();
+      let owner_id = if current { before.active_topic_id.as_deref().unwrap_or_default() } else { topic_id };
+      let owner = format!("direct:{}:{uuid}:{owner_id}", provider_id.as_str());
+      let start = locked.storage.history_starts().get(&owner).copied().unwrap_or_default();
+      Self::remove_confirmed_topic(&mut locked.store.cue_direct_chats[pos], topic_id, current,
+        expected_count, expected_last_id, start)?;
+      if let Err(error) = locked.persist_metadata() {
+        locked.store.cue_direct_chats[pos] = before;
+        return Err(error);
       }
+      self.mark_store_dirty();
       Self::snapshot_from_locked(&locked)
     };
     self.emit_snapshot(app, &snap);

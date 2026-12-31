@@ -760,6 +760,7 @@ impl SessionManager {
         app,
         group_id.to_string(),
         content.to_string(),
+        None,
         target_members,
         None,
         Some(sender_label.to_string()),

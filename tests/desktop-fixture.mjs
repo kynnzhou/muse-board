@@ -169,6 +169,7 @@ export async function setupDesktop(page, session = false) {
             return args.uuid === "row-0" ? ["submitted", 2] : ["waiting", 0];
           }
           if (cmd === "set_muse_auto_approval") {
+            (window.approvalWrites ??= []).push(args);
             const a = accounts.find((a) => a.uuid === args.uuid);
             a.museAutoApproval ??= {
               browser: false,

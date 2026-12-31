@@ -1399,6 +1399,12 @@
   gap: 8px;
 }
 .mb-approval-head { margin-bottom: 8px; }
+.mb-approval-scope {
+  margin-bottom: 10px;
+  font-size: 14px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
 .mb-approval-head span,
 .mb-approval-settings > small {
   color: var(--mb-muted);

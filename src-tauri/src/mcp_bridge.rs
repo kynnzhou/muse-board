@@ -1695,6 +1695,7 @@ async fn execute_diehao_mcp_tool_with_exclude(
           None,
           None,
           None,
+          None,
           attachments,
           None,
           None,

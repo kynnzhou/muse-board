@@ -102,6 +102,7 @@ export class StudioQueue {
   private call: Call;
   private save: (batches: Batch[]) => void;
   private pending = new Set<string>();
+  private visible = true;
   constructor(batches: Batch[], call: Call, save: (batches: Batch[]) => void) {
     this.batches = batches;
     this.call = call;
@@ -113,6 +114,20 @@ export class StudioQueue {
     this.batches = next;
   }
   add(batch: Batch) { this.commit([batch, ...this.batches]); }
+  setVisible(visible: boolean) {
+    if (!visible) {
+      this.visible = false;
+      // An in-flight create may still be refused and return to the queue.
+      const next = this.batches.map(b => !b.paused && b.jobs.some(j => j.status === "queued" || j.status === "submitting")
+        ? { ...b, paused: true } : b);
+      if (next.some((b, i) => b !== this.batches[i])) {
+        this.batches = next;
+        this.save(next);
+      }
+    } else {
+      this.visible = true;
+    }
+  }
   private update(id: string, change: (b: Batch) => Batch) {
     this.commit(this.batches.map(b => b.id === id ? change(b) : b));
   }
@@ -223,7 +238,7 @@ export class StudioQueue {
       if (j.taskId) work.push(this.check(b, j));
     }
     for (const b of this.batches) {
-      if (b.paused || slots <= 0) continue;
+      if (!this.visible || b.paused || slots <= 0) continue;
       const i = b.jobs.findIndex(j => j.status === "queued");
       if (i < 0) continue;
       const j = b.jobs[i];

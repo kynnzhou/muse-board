@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Check, Download, FileUp, Film, ImagePlus, Images, Layers, ListOrdered,
@@ -428,6 +428,10 @@ export function Studio({ accounts, visible, reference, consumed }: { visible?: b
     } catch (e) { setError("无法恢复本地队列 · " + report(e)); }
     return () => { live = false; };
   }, []);
+  useLayoutEffect(() => {
+    try { queue?.setVisible(visible !== false); }
+    catch (e) { setError(report(e)); }
+  }, [queue, visible]);
   useEffect(() => {
     if (!queue) return;
     let live = true;

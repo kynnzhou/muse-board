@@ -256,6 +256,21 @@ export function Board({
     [review, setReview] = useState<string[]>([]),
     [batch, setBatch] = useState(false);
   const [savingApproval, setSavingApproval] = useState(false);
+  const [grant, setGrant] = useState<{ id: string; account: string; label: string;
+    kind: Parameters<NonNullable<BoardProps["approval"]>>[1] }>();
+  const approvalScope = tr("后台处理当前及后续待审请求，不限联系人或网站。仅在任务来源可信时开启。");
+  const scriptScope = tr("脚本模式自动点「使用浏览器」「允许一次」「允许」「接受」，包括上传和多文件接收。关闭后恢复分项设置。");
+  async function saveApproval(id: string, kind: NonNullable<typeof grant>["kind"], enabled: boolean) {
+    if (!approval || savingApproval) return;
+    setSavingApproval(true);
+    try {
+      await approval(id, kind, enabled);
+    } catch (error) {
+      window.alert(tr("自动审批设置异常：") + boardError(tBackend(String(error))));
+    } finally {
+      setSavingApproval(false);
+    }
+  }
   const [plans, setPlans] = useState<Record<string, Choice[] | null>>({});
   const retries = useRef(new Map<string, { context: string; selected: Set<string> }>());
   const [verifying, setVerifying] = useState(false);
@@ -463,6 +478,7 @@ export function Board({
   }, [queue, revision, drafts]);
   useEffect(() => {
     if (!open) {
+      setGrant(undefined);
       setReview([]);
       setBatch(false);
       showDrawer(false);
@@ -480,7 +496,7 @@ export function Board({
     return () => clearTimeout(timer);
   }, [notice]);
   useEffect(() => {
-    if (!open || modal) return;
+    if (!open || modal || grant) return;
     const key = (ev: KeyboardEvent) => {
       if (ev.isComposing || ev.defaultPrevented || document.querySelector('.team-dialog,dialog[open],[role="dialog"][data-state="open"]')) return;
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
@@ -499,7 +515,7 @@ export function Board({
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
-  }, [open, modal, drawer, query, demo, close, page]);
+  }, [open, modal, grant, drawer, query, demo, close, page]);
   if (!open && !lake) return null;
   const rows = queue.rows(),
     find = (id: string) => rows.find((r) => idOf(r) === id);
@@ -704,6 +720,11 @@ export function Board({
     const { account: a, phase, prompt, message: m, error } = r,
       id = a.uuid;
     const used = planUsage(a);
+    const switches = [
+      ["simple", tr("脚本模式 · 四种按钮")], ["browser", tr("使用浏览器")],
+      ["web", tr("访问网页")], ["receive", tr("接收单个文件")],
+    ] as const;
+    const running = switches.filter(([kind]) => kind !== "simple" && a.museAutoApproval?.[kind]);
     return (
       <aside className="mb-detail" aria-label={tr("详情")} key={id}>
         <div className="mb-detail-head">
@@ -792,12 +813,11 @@ export function Board({
                     <strong>{tr("自动审批")}</strong>
                     <span>{demo ? tr("本地模拟") : savingApproval ? tr("保存中…") : Object.values(a.museAutoApproval ?? {}).some(Boolean) ? tr("后台运行已开启") : tr("仅此账号")}</span>
                   </div>
-                  {([
-                    ["simple", tr("脚本模式 · 四种按钮")],
-                    ["browser", tr("使用浏览器")],
-                    ["web", tr("访问网页")],
-                    ["receive", tr("接收单个文件")],
-                  ] as const).filter(([kind]) => !a.museAutoApproval?.simple || kind === "simple").map(([kind, label]) => (
+                  <div className="mb-approval-scope"><strong>{name(r)}</strong> · {approvalScope} {scriptScope}</div>
+                  {!a.museAutoApproval?.simple && running.length > 0 && <strong role="status">
+                    {text("运行中的分项：", "Active rules: ")}{running.map(([, label]) => label).join(" / ")}
+                  </strong>}
+                  {switches.filter(([kind]) => !a.museAutoApproval?.simple || kind === "simple").map(([kind, label]) => (
                     <label className="mb-approval-toggle" key={kind}>
                       <span>{label}</span>
                       <input
@@ -805,16 +825,9 @@ export function Board({
                         role="switch"
                         disabled={savingApproval}
                         checked={Boolean(a.museAutoApproval?.[kind])}
-                        onChange={async (event) => {
-                          const enabled = event.currentTarget.checked;
-                          setSavingApproval(true);
-                          try {
-                            await approval(id, kind, enabled);
-                          } catch (error) {
-                            window.alert(tr("自动审批设置异常：") + boardError(tBackend(String(error))));
-                          } finally {
-                            setSavingApproval(false);
-                          }
+                        onChange={event => {
+                          if (event.currentTarget.checked) setGrant({ id, account: name(r), kind, label });
+                          else void saveApproval(id, kind, false);
                         }}
                       />
                     </label>
@@ -822,8 +835,6 @@ export function Board({
                   {readReview && Object.values(a.museAutoApproval ?? {}).some(Boolean) && (
                     <ReviewStatus key={id} id={id} read={readReview} />
                   )}
-                  <small>{tr("脚本模式自动点「使用浏览器」「允许一次」「允许」「接受」，包括上传和多文件接收。关闭后恢复分项设置。")}</small>
-                  <small>{tr("后台处理当前及后续待审请求，不限联系人或网站。仅在任务来源可信时开启。")}</small>
                 </div>
               )}
               {manage && (
@@ -1364,6 +1375,21 @@ export function Board({
           {inspector(current)}
         </>
       )}
+      {grant && <Dialog.Root open onOpenChange={() => setGrant(undefined)}>
+        <Dialog.Overlay className="mb-shade" />
+        <Dialog.Content className="mb-dialog team-dialog">
+          <Dialog.Title>{grant.account} · {grant.label}</Dialog.Title>
+          <Dialog.Description>{approvalScope} {grant.kind === "simple" && scriptScope}
+            {text("已提交的请求无法撤回。", "Submitted requests cannot be undone.")}</Dialog.Description>
+          <footer>
+            <Dialog.Close asChild><Button>{tr("取消")}</Button></Dialog.Close>
+            <Button variant="primary" onClick={() => {
+              setGrant(undefined);
+              void saveApproval(grant.id, grant.kind, true);
+            }}>{text("确认开启", "Confirm and enable")}</Button>
+          </footer>
+        </Dialog.Content>
+      </Dialog.Root>}
       {practice && lake && <Dialog.Root open onOpenChange={()=>setPractice(false)}>
         <Dialog.Overlay className="mb-shade"/><Dialog.Content className="mb-dialog team-dialog">
           <Dialog.Title>{text("离线体验", "Offline tour")}</Dialog.Title>

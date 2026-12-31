@@ -1795,12 +1795,34 @@ impl SessionManager {
     Ok(combined)
   }
 
+  // Resolve recipients before joining attachment text, including on replay of stored messages.
+  pub(super) fn route_group_text_locked(
+    locked: &mut InnerState,
+    group_id: &str,
+    routing: &str,
+    material: &str,
+    eligible: &[(AccountKey, String)],
+    targets: Option<Vec<AccountKey>>,
+    channels: Option<Vec<String>>,
+    now: u64,
+  ) -> Result<(Vec<(AccountKey, String, Option<ProviderId>)>, String), String> {
+    let separator = if routing.is_empty() || material.is_empty() { "" } else { "\n\n" };
+    if routing.chars().count() + separator.len() + material.chars().count() > 60000 {
+      return Err("单条群聊消息不能超过 60000 字".to_string());
+    }
+    let accounts = Self::resolve_group_dispatch_targets_locked(
+      locked, group_id, routing, eligible, targets, channels, now,
+    )?;
+    Ok((accounts, format!("{routing}{separator}{material}")))
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub async fn send_group_message(
     self: &Arc<Self>,
     app: &AppHandle,
     group_id: String,
     content: String,
+    text_attachment: Option<String>,
     target_members: Option<Vec<AccountKey>>,
     auto_channels: Option<Vec<String>>,
     attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
@@ -1809,7 +1831,7 @@ impl SessionManager {
   ) -> Result<ManagerSnapshot, String> {
     crate::observability::record_feature("chat.group.send");
     self
-      .send_group_message_inner(app, group_id, content, target_members, auto_channels, None, attachments, reply_to_id, template_id, None)
+      .send_group_message_inner(app, group_id, content, text_attachment, target_members, auto_channels, None, attachments, reply_to_id, template_id, None)
       .await
       .map(|(snap, _)| snap)
   }
@@ -1820,6 +1842,7 @@ impl SessionManager {
     app: &AppHandle,
     group_id: String,
     content: String,
+    text_attachment: Option<String>,
     target_members: Option<Vec<AccountKey>>,
     auto_channels: Option<Vec<String>>,
     sender_name_override: Option<String>,
@@ -1828,7 +1851,8 @@ impl SessionManager {
     template_id: Option<String>,
     linked_task_card_id: Option<String>,
   ) -> Result<(ManagerSnapshot, String), String> {
-      let trimmed = content.trim().to_string();
+      let routing = content.trim();
+      let material = text_attachment.as_deref().unwrap_or_default().trim();
       let atts = attachments.unwrap_or_default();
       if atts.len() > 6 {
         return Err("单次最多附加 6 个文件".to_string());
@@ -1841,17 +1865,9 @@ impl SessionManager {
           return Err(format!("文件「{}」体积超过 50MB 限制", att.name));
         }
       }
-      if trimmed.is_empty() && atts.is_empty() {
+      if routing.is_empty() && material.is_empty() && atts.is_empty() {
         return Err("发送内容不能为空".to_string());
       }
-      if trimmed.chars().count() > 60000 {
-        return Err("单条群聊消息不能超过 60000 字".to_string());
-      }
-      let effective_raw_content = if trimmed.is_empty() {
-        "请查看并处理我上传的附件。".to_string()
-      } else {
-        trimmed.clone()
-      };
       let user_sender_label = sender_name_override
         .as_deref()
         .map(str::trim)
@@ -1861,6 +1877,7 @@ impl SessionManager {
 
       let group_automation_allowed = crate::extensions::is_group_automation_available(app).await;
       crate::observability::record_feature("chat.group.send");
+      let effective_raw_content;
       let (snap, user_msg_id, workflow_mode, dispatch_jobs) = {
         let mut locked = self.inner.lock().await;
         if !locked.conflicts.is_empty() {
@@ -1898,7 +1915,7 @@ impl SessionManager {
         } else {
           None
         };
-        let (mention_all, mentioned) = Self::parse_at_mentions(&trimmed, &eligible_members);
+        let (mention_all, mentioned) = Self::parse_at_mentions(routing, &eligible_members);
         let has_explicit_targets = target_members.as_ref().is_some_and(|v| !v.is_empty())
           || auto_channels.as_ref().is_some_and(|v| !v.is_empty())
           || mention_all
@@ -1919,16 +1936,22 @@ impl SessionManager {
         } else {
           (effective_target_members, auto_channels)
         };
-        let target_accounts = Self::resolve_group_dispatch_targets_locked(
+        let (target_accounts, trimmed) = Self::route_group_text_locked(
           &mut locked,
           &group_id,
-          &trimmed,
+          routing,
+          material,
           &eligible_members,
           resolved_targets,
           resolved_auto_channels,
           ts,
         )?;
 
+        effective_raw_content = if trimmed.is_empty() {
+          "请查看并处理我上传的附件。".to_string()
+        } else {
+          trimmed.clone()
+        };
         let user_media = if atts.is_empty() {
           Vec::new()
         } else {
