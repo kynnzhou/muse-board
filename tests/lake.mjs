@@ -96,6 +96,19 @@ try {
       continue;
     }
     if (!classic && lang === 'zh-CN') {
+      for (const content of ['', '部分输出']) {
+        await page.evaluate(content => window.setBoardChats([{providerId:'muse', accountUuid:'row-0', messages:[
+          {id:'u',role:'user',status:'done',content:'已停止的任务'},
+          {id:'a',role:'assistant',status:'cancelled',content},
+        ]}]), content);
+        await page.locator('.mb-row[data-phase="cancelled"]').click();
+        const detail = page.locator('.mb-detail');
+        await detail.getByText('已取消').first().waitFor();
+        if (content) await detail.getByText(content).waitFor();
+        assert.doesNotMatch(await detail.innerText(), /正在等待回复/);
+        await detail.getByRole('button',{name:'收起详情'}).click();
+      }
+      await page.evaluate(() => window.setBoardChats([]));
       for (const records of [[], [{ id:'n1', prompt:'重试结果', status:'done' }]]) {
         await page.evaluate(() => { window.failTasks = true; });
         await top('通知');

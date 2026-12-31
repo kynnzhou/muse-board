@@ -45,7 +45,7 @@ try {
       .getByRole("button", { name, exact: true })
       .click();
   const board = () => page.waitForSelector(".mb-panel");
-  await page.goto("http://mock.local/");
+  await page.goto("https://mock.local/");
   await board();
   await page.waitForTimeout(400);
   if (process.env.TEST_REVIEW) await testReview(page, click);
@@ -74,6 +74,39 @@ async function testDesktop(page, click, board) {
     await page.screenshot({ path: shots + "/win.png" });
     await page.setViewportSize({ width: 1360, height: 860 });
   }
+  // Classic navigation must preserve the same queue owner across page changes.
+  await page.evaluate(() => {
+    const api = window.__TAURI_INTERNALS__, original = api.invoke;
+    window.studioRequests = [];
+    api.invoke = async (cmd, args) => {
+      if (cmd === "board_workspace" && args.action === "studio_create") {
+        window.studioRequests.push(args.args.requestId);
+        return { ...args.args, id: args.args.requestId, accountId: "row-0", status: "done", assetIds: ["example"] };
+      }
+      if (cmd === "board_workspace" && args.action === "asset_list") return [];
+      return original(cmd, args);
+    };
+  });
+  const nav = name => page.locator(".mb-nav").getByRole("button", {name, exact: true}).click();
+  await nav("创作台");
+  await page.locator(".st-prompt").fill("模拟后台派发");
+  await click("加入队列");
+  await page.getByText("切换页面后，本批次会继续派发。").waitFor();
+  await nav("素材库");
+  await page.waitForFunction(() => window.studioRequests.length === 1, undefined, {timeout: 6000});
+  await nav("创作台");
+  await click("创作");
+  await page.locator(".st-prompt").fill("模拟离开时暂停");
+  await click("加入队列");
+  await page.getByLabel("离开创作台时暂停").check();
+  await nav("素材库");
+  await nav("创作台");
+  await page.getByRole("button", {name:"继续排队"}).waitFor();
+  assert.equal(await page.evaluate(() => window.studioRequests.length), 1);
+  await click("继续排队");
+  await page.waitForFunction(() => window.studioRequests.length === 2, undefined, {timeout: 6000});
+  assert.equal(await page.evaluate(() => new Set(window.studioRequests).size), 2);
+  await nav("任务工作台");
   await click("深色模式");
   await click("浅色模式");
   const checkIcons = async () => {
