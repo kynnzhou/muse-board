@@ -257,42 +257,29 @@
   const panelTimeout = 20000, selectedTimeout = 30000;
   let selectedRetry = false;
   let triedReopen = false, idleReopened = false, cooling = false;
-  let idleSince = 0, idleCheck = 0, idleSnapshot, idleNudged = false;
+  let idleSince = 0, idleCheck = 0, idleMode, idleButton, idleNudged = false;
   const idleTimeout = 60000, idleGrace = 30000;
   function resetIdle() {
     idleSince = idleCheck = 0;
-    idleSnapshot = undefined;
+    idleMode = idleButton = undefined;
     idleNudged = false;
     idleReopened = false;
   }
-  // This comparison stays in the page. Never persist or transmit panel text.
-  function panelSnapshot(group) {
-    const root = panelRoot(group);
-    if (!root) return null;
-    // Relative ages in completed receipts change even on a frozen connection.
-    const text = root.innerText.replace(/((?:已允许(?:一次|本次会话|这项任务)?|已批准|已拒绝|已接受|已过期|已撤销|超时)\s*[·•]\s*)(?:刚刚|\d+\s*(?:秒|分钟|小时|天)前)/g, '$1');
-    return tabName(group.active) + '\n' + text;
-  }
   function checkIdle(group, now) {
-    // A mounted panel can stay idle indefinitely. Start the soft wake clock
-    // without reading and normalizing its entire history on every pulse.
-    if (!idleNeedsRecovery(group)) {
-      if (idleSnapshot !== undefined) resetIdle();
-      idleSince ||= now;
-      return;
-    }
-    const snapshot = panelSnapshot(group);
-    if (snapshot === null) {
+    // Receipts can remain mounted after the connection goes to sleep. Only
+    // live status or activity can end this lease. Avoid reading the history.
+    const mode = idleRecoveryMode(group);
+    if (!mode) {
       resetIdle();
-      state.status = 'notReady';
       return;
     }
-    if (idleSnapshot !== snapshot || !idleSince) {
+    if (idleMode !== mode || idleButton !== group.button || !idleSince) {
       const justReopened = idleReopened && !idleSince;
       resetIdle();
       idleReopened = justReopened;
       idleSince = now;
-      idleSnapshot = snapshot;
+      idleMode = mode;
+      idleButton = group.button;
       return;
     }
     if (now - idleSince < idleTimeout) return;
@@ -351,9 +338,13 @@
       el.childElementCount < 2 && el.textContent.length < 36 && empty.test(compact(el.textContent)) &&
       inReviewPanel(el, group) && visible(el));
   }
-  function idleNeedsRecovery(group) {
-    return Boolean(group && (idlePlaceholder(group) ||
-      (group.active === group.tabs[0] && openAttempts >= 3)));
+  function idleRecoveryMode(group) {
+    if (!group || !idle(avatarStatus(group))) return '';
+    if (group.active === group.button) {
+      if (idlePlaceholder(group)) return 'placeholder';
+      if (panelMounted(group, true)) return 'mounted';
+    }
+    return group.active === group.tabs[0] && openAttempts >= 3 ? 'activity' : '';
   }
   function resetLoading() {
     loadingSince = 0;
@@ -382,9 +373,18 @@
     document.dispatchEvent(new Event('visibilitychange'));
     schedule();
   }
-  // Notify document listeners without targeting a control or moving the cursor.
+  // Bubble through the app root as real pointer movement would. Dispatching
+  // at document skips delegated listeners mounted inside the React root.
+  // Movement does not focus, click a control, or move the system cursor.
   function nudge() {
-    document.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, buttons: 0 }));
+    const target = reviewTabs()?.box || document;
+    const rect = target.getBoundingClientRect?.();
+    const options = { bubbles: true, composed: true, buttons: 0,
+      clientX: rect ? rect.left + rect.width / 2 : 0,
+      clientY: rect ? rect.top + rect.height / 2 : 0 };
+    if (typeof PointerEvent === 'function') target.dispatchEvent(new PointerEvent('pointermove',
+      { ...options, pointerType: 'mouse', isPrimary: true }));
+    target.dispatchEvent(new MouseEvent('mousemove', options));
     schedule();
   }
   // Only report fixed reason codes to the host. Never return editor contents.
@@ -473,9 +473,9 @@
       const lost = disconnectedSince && Date.now() - disconnectedSince >= 30000 && disconnected(status);
       const missing = state.status === 'panelStalled' && stalled;
       const stale = state.status === 'idleStalled' && idleCheck && Date.now() - idleCheck >= idleGrace &&
-        idleNeedsRecovery(group) &&
+        idleMode === idleRecoveryMode(group) && idleButton === group.button &&
         idle(status) && (open ? panelMounted(group, true) : group.active === group.tabs[0] && openAttempts >= 3) &&
-        idleSnapshot === panelSnapshot(group);
+        Boolean(idleMode);
       if (!lost && !missing && !stale) return false;
     }
     state.status = 'refreshing';
@@ -639,8 +639,7 @@
     const group = reviewTabs();
     if (!group || group.active !== group.button || panelMounted(group, true) !== idlePanel ||
         disconnected(avatarStatus(group)) || refreshBlock(group, false, true)) return;
-    if (idlePanel && !idleNeedsRecovery(group)) return;
-    if (idlePanel && (!idle(avatarStatus(group)) || idleSnapshot !== panelSnapshot(group))) return;
+    if (idlePanel && (!idleMode || idleMode !== idleRecoveryMode(group) || idleButton !== group.button)) return;
     const activity = group.tabs[0];
     if ([activity, group.button].some(t => t.closest(':disabled,[disabled],[aria-disabled="true"],[aria-busy="true"]') ||
         getComputedStyle(t).pointerEvents === 'none')) return;
@@ -658,7 +657,7 @@
     const group = reviewTabs();
     if (!group || group.active !== group.button || !idle(avatarStatus(group)) ||
         !panelMounted(group, true) ||
-        (idleSnapshot !== undefined && idleSnapshot !== panelSnapshot(group)) || refreshBlock(group, false, true)) return;
+        idleMode !== idleRecoveryMode(group) || idleButton !== group.button || refreshBlock(group, false, true)) return;
     idleNudged = true;
     nudge();
   }
@@ -683,7 +682,8 @@
       if (allowIdlePanel) nudgeIdle(now);
       // Only switch a mounted panel on a fresh native background check, never
       // from a delayed mutation observer that may still see the previous slot.
-      if (allowIdlePanel && idleCheck && !cooling && ['idleCheck', 'holdDraft'].includes(state.status)) {
+      if (allowIdlePanel && idleCheck && !cooling &&
+          (state.status === 'idleCheck' || state.status === 'holdDraft' && idleMode === 'placeholder')) {
         retryPanel(now, true);
       } else if (state.status === 'loadingPanel' || state.status === 'holdProgress') retryPanel(now);
     } catch (_) { state.status = 'error'; }

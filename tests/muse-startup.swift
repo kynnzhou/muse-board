@@ -43,7 +43,7 @@ final class StartupDelegate: NSObject, WKNavigationDelegate {
       install({simple:true}, 1);
       const initial = document.querySelector('aside').innerHTML;
       let moves = 0;
-      document.addEventListener('mousemove', e => { if (!e.isTrusted && e.target === document) moves++; });
+      document.addEventListener('mousemove', e => { if (!e.isTrusted && e.target.closest?.('aside')) moves++; });
       let steps = 0;
       for (const tab of document.querySelectorAll('[aria-pressed]')) tab.onclick = () => {
         steps++;
@@ -63,11 +63,11 @@ final class StartupDelegate: NSObject, WKNavigationDelegate {
       if (moves !== 2 || steps !== 2) throw Error('mounted panel did not receive one nudge');
       now += 52000;
       window.__museBoardReview.pulse(true,false,true);
-      if (moves !== 2 || steps !== 2 || window.__museBoardReview.status !== 'waiting' ||
-          document.querySelector('textarea').value !== '草稿') throw Error('healthy panel should stay mounted');
+      if (moves !== 2 || steps !== 2 || window.__museBoardReview.status !== 'holdDraft' ||
+          document.querySelector('textarea').value !== '草稿') throw Error('idle recovery must preserve the draft');
       const parked = window.__museBoardReview;
       const pulse = dt => { now += dt; parked.pulse(true,false,false); return parked.status; };
-      if (pulse(32000) !== 'waiting' || parked.recover(1, now+2000)) throw Error('idle draft protection');
+      if (pulse(32000) !== 'holdDraft' || parked.recover(1, now+2000)) throw Error('idle draft protection');
       document.querySelector('header').innerText = '示例 已连接';
       pulse(4000);
       if (!parked.connected) throw Error('missing connection indicator');
@@ -76,8 +76,8 @@ final class StartupDelegate: NSObject, WKNavigationDelegate {
       pulse(4000);
       document.getElementById('age').innerText = '已允许这项任务 · 2分钟前';
       for (const delta of [60000,32000,600000]) {
-        if (pulse(delta) !== 'waiting' || steps !== 2 || parked.connected || parked.recover(1,now+2000) ||
-            document.querySelector('textarea').value !== '草稿') throw Error('mounted idle panel should remain listening');
+        if (pulse(delta) !== 'holdDraft' || steps !== 2 || parked.connected || parked.recover(1,now+2000) ||
+            document.querySelector('textarea').value !== '草稿') throw Error('mounted idle panel must report the draft hold');
       }
       document.querySelector('aside').innerHTML = initial;
       install({simple:true}, 2);

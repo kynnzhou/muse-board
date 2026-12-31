@@ -110,7 +110,7 @@ Windows 原生测试先编译库测试程序，再使用 tests/windows-lib.ps1 �
 
 - 普通聊天正文和样式变化不再重复触发审批扫描。批准区、请求卡片及其可见性变化仍能触发检查。
 - 原生后台检查正常时，网页定时器等待原生结果。原生检查停止后，网页定时扫描仍可继续。Muse 页面也不再启动专用于其他站点的通用审批定时器和监听器。
-- 完整批准面板即使长时间显示「空闲中」也保持监听，保留轻量唤醒。断连、加载占位过久和批准页切换无响应仍可触发恢复，现有草稿、上传和任务保护仍生效。
+- 0.12.7 曾将已显示的批准面板排除在持续空闲恢复外。真实使用反馈表明，旧批准记录仍可显示，但连接已经休眠。0.12.8-beta.1 改为持续空闲也进入分级恢复，已连接页面保持监听。8 秒轻量唤醒、60 秒尝试重开面板、再观察 30 秒后才允许错峰刷新，保留草稿、上传和任务保护，不读取整个批准历史。
 
 使用隔离 Chromium 页面、300 条虚构消息和每 80 毫秒一次的页面变化进行对照。表中是每个六秒窗口的审批扫描次数，原版本和修复版均模拟原生后台检查。
 
@@ -120,7 +120,7 @@ Windows 原生测试先编译库测试程序，再使用 tests/windows-lib.ps1 �
 | 普通样式变化 | 18 | 2 |
 | 聊天流式输出 | 18 | 1 |
 
-本地回归覆盖十个隔离账号页无需手动切换即可审批、真实故障恢复、原生检查中断后的兜底、保留未发送草稿，以及 32 分钟模拟空闲期间的轻量唤醒。另有三个原生 WKWebView 测试覆盖请求卡片、离屏唤醒和启动恢复。可使用 node tests/muse-approval-resources.mjs、node tests/muse-approval.mjs，以及 swift tests/muse-approval.swift、swift tests/muse-background.swift 和 swift tests/muse-startup.swift 复测。
+本地回归覆盖十个隔离账号页无需手动切换即可审批、真实故障恢复、原生检查中断后的兜底、保留未发送草稿，以及 32 分钟模拟已连接待命期间不重复导航和刷新。持续空闲恢复另由 tests/muse-idle-recovery.mjs 覆盖，四个后台页面在网页定时器完全停用时仍由原生脉冲驱动恢复。另有三个原生 WKWebView 测试覆盖请求卡片、离屏唤醒和启动恢复。可使用 node tests/muse-approval-resources.mjs、node tests/muse-approval.mjs，以及 swift tests/muse-approval.swift、swift tests/muse-background.swift 和 swift tests/muse-startup.swift 复测。
 
 上述数字衡量脚本扫描次数。真实登录时的 CPU、内存、GPU、功耗和服务端唤醒表现仍需在同一台 Mac 用相同账号数对照测量。
 

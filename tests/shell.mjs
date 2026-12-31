@@ -128,7 +128,7 @@ try {
   await layoutOK();
   await page.locator("#desktop-search-input").focus();
   for (const [status, label, hint] of [
-    ["idleWatching", "空闲监听中", "8 秒"],
+    ["idleWatching", "空闲待唤醒", "8 秒"],
     ["idleCheck", "空闲唤醒中", "30 秒"],
     ["idleStalled", "空闲等待刷新", "错峰刷新"],
     ["panelStalled", "批准页等待刷新", "未加载"],

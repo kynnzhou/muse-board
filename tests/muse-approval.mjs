@@ -285,7 +285,7 @@ try {
   assert.equal(await tick(remount,12000),'opening');
   await tick(remount,4000);
   assert.equal(await tick(remount,4000),'waiting');
-  assert.equal(await tick(remount,60000),'waiting');
+  assert.equal(await tick(remount,60000),'holdDraft');
   assert.equal(await requestStartup(remount),false);
   assert.equal(await remount.locator('textarea').inputValue(),'尚未发出');
   await check(remount,[[undefined,''],[undefined,'']]);
@@ -341,9 +341,10 @@ try {
     await clocks.locator('p').nth(n-1).evaluate((el,i)=>el.textContent=el.textContent.replace('刚刚',i+'分钟前'),n);
     await runtimePulse(clocks,12000);
   }
-  assert.equal(await clocks.evaluate(()=>window.__museBoardReview.status),'waiting');
-  assert.equal(await runtimePulse(clocks,32000),'waiting');
-  await clocks.locator('p').first().evaluate(el=>el.textContent='新请求 · 1分钟前');
+  assert.equal(await clocks.evaluate(()=>window.__museBoardReview.status),'idleCheck');
+  assert.equal(await runtimePulse(clocks,32000),'idleStalled');
+  await clocks.locator('#content').evaluate((el,html)=>el.insertAdjacentHTML('afterbegin',html),
+    '<h3>需要审核</h3>'+make('late-pending',web,'允许一次','拒绝'));
   assert.equal(await runtimeReload(clocks),false);
   await clocks.close();
   const wrapped = await start('<div><div><header>示例 空闲中</header>'+selectedShield+
@@ -351,8 +352,8 @@ try {
   await fakeTime(wrapped);
   await apply(wrapped,all,1);
   await runtimePulse(wrapped,0);
-  assert.equal(await runtimePulse(wrapped,60000),'waiting');
-  assert.equal(await runtimePulse(wrapped,32000),'waiting');
+  assert.equal(await runtimePulse(wrapped,60000),'idleCheck');
+  assert.equal(await runtimePulse(wrapped,32000),'idleStalled');
   await wrapped.locator('section').evaluate(el=>el.setAttribute('role','log'));
   assert.equal(await runtimeReload(wrapped),false);
   await wrapped.close();
@@ -362,7 +363,7 @@ try {
   await moved.evaluate(()=>{
     window.moves=0;
     document.addEventListener('mousemove',e=>{
-      if(e.target===document && !e.isTrusted && e.buttons===0) {
+      if(e.target.closest?.('nav') && !e.isTrusted && e.buttons===0) {
         window.moves++;
         document.querySelector('header').innerText='示例 已连接';
       }
@@ -384,7 +385,7 @@ try {
   await apply(parked,all,1);
   await parked.evaluate(()=>{
     window.moves=0;
-    document.addEventListener('mousemove',e=>{ if(e.target===document) window.moves++; });
+    document.addEventListener('mousemove',e=>{ if(e.target.closest?.('nav')) window.moves++; });
   });
   const stepIdle = (background,allow,cooldown,html='')=>parked.evaluate(([background,allow,cooldown,html])=>{
     document.querySelector('main').innerHTML=html;
@@ -445,7 +446,7 @@ try {
   assert.deepEqual(await sample('checkingConnection'),['checkingConnection',true]);
   await runtime.locator('header').evaluate(el=>el.textContent='示例 空闲中');
   assert.deepEqual(await sample(''),['idleWatching',false]);
-  assert.deepEqual(await sample('',60000,false),['idleWatching',false]);
+  assert.deepEqual(await sample('',60000,false),['idleCheck',false]);
   await check(runtime,[]);
   // A real panel failure still reports the specific reasons that block a reload.
   await runtime.locator('#content').evaluate(el=>el.replaceChildren());
@@ -457,8 +458,8 @@ try {
   assert.deepEqual(await sample('checkingConnection'),['holdTask',false]);
   assert.equal(await runtimeReload(runtime),false);
   await runtime.close();
-  // Completed history and an unsent message may coexist for hours without
-  // creating a reload or clicking either tab.
+  // An idle connection with a draft reports why recovery is held. Preserve
+  // the editor without reloading the page or remounting a completed panel.
   const draftPage = await start(readyPanel.replace('<span>示例</span><span>空闲中</span>', '示例 空闲中')
     .replace('</h3>', '</h3><p id="age">已允许 · 1分钟前</p>') + '<textarea>保留这段草稿</textarea>');
   await fakeTime(draftPage);
@@ -466,7 +467,7 @@ try {
   assert.equal(await runtimePulse(draftPage,0),'waiting');
   await draftPage.locator('#age').evaluate(el=>el.textContent='已允许 · 2分钟前');
   for (const ms of [60000,32000,4000,600000]) {
-    assert.equal(await runtimePulse(draftPage,ms),'waiting');
+    assert.equal(await runtimePulse(draftPage,ms),'holdDraft');
     assert.equal(await runtimeReload(draftPage),false);
   }
   await check(draftPage,[]);
@@ -575,7 +576,9 @@ try {
   const partial = await start(readyPanel);
   await fakeTime(partial);
   await apply(partial,all,1);
+  await partial.locator('header').evaluate(el=>el.textContent='示例 已连接');
   for (const ms of [0,120000]) assert.equal(await runtimePulse(partial,ms),'waiting');
+  await partial.locator('header').evaluate(el=>el.textContent='示例 空闲中');
   await partial.locator('#content').evaluate((el,html)=>el.insertAdjacentHTML('beforeend',html),skeleton);
   assert.equal(await runtimePulse(partial,4000),'waiting');
   assert.equal(await runtimePulse(partial,60000),'idleCheck');
