@@ -228,7 +228,7 @@ function TaskDetail({ task, tasks, byId, disabled, run, open, drafts }: {
             <span>{tr("后续任务的发送结果未知，请先核对。")}</span>
             <Button disabled={disabled} onClick={() => open(unresolved.id)}>{tr("查看待核对任务")}</Button>
           </div>
-        ) : <TaskActions key={task.status} task={task} disabled={disabled} run={run} drafts={drafts} />}
+        ) : <TaskActions key={JSON.stringify([task.status, task.approval?.approvalId])} task={task} disabled={disabled} run={run} drafts={drafts} />}
       </footer>
     </article>
   );
@@ -300,7 +300,10 @@ export function TaskCenter({ initialId = "", back }: { initialId?: string; back?
   ), [tasks, project, person, day, status, kind, term]);
   const filters = JSON.stringify([project, person, day, status, kind, term]);
   const [selection, setSelection] = useState(() => selectTask(initialId, filters));
-  function select(id: string) { setSelection(selectTask(id, filters)); }
+  function select(id: string) {
+    const row = byId.get(id);
+    setSelection({ ...selectTask(id, filters), approvalId: row?.status === "waiting_approval" ? row.approval?.approvalId : undefined });
+  }
   const next = loading || readError ? selection : reconcileSelection(selection, filters, visible);
   if (next !== selection) setSelection(next);
   const { pinned, changed } = next;
@@ -322,7 +325,8 @@ export function TaskCenter({ initialId = "", back }: { initialId?: string; back?
     setError(undefined);
     try {
       if (action === "task_isolated_approve") {
-        await workspace(action, { id, approvalId: current.approval?.approvalId, decision: value });
+        if (!next.approvalId || next.approvalId !== current.approval?.approvalId) return;
+        await workspace(action, { id, approvalId: next.approvalId, decision: value });
       } else if (action === "record") {
         await workspace("task_resolve", { id, status: "done", content: value });
         const draft = drafts.get(id);

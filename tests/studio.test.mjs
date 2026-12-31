@@ -16,13 +16,34 @@ function fixture(batch, handler) {
   return { queue, calls, saves, jobs: () => queue.batches[0].jobs };
 }
 
-test("leaving Studio keeps polling but requires explicit resume for new creates", async t => {
+test("confirmed batches continue offscreen without replaying manual or restart pauses", async () => {
+  const b = makeBatch([input(1), input(2)], "", ["a"]);
+  const f = fixture(b, (action, args, n) => done(args, "t" + n));
+  const tick = () => f.queue.tick(["a"]);
+  f.queue.setVisible(false);
+  await tick();
+  assert.equal(f.jobs()[0].status, "done");
+  assert.equal(restoreQueue(f.saves.at(-1))[0].paused, true);
+  f.queue.pause(b.id, true);
+  f.queue.setVisible(true);
+  f.queue.setVisible(false);
+  await tick();
+  assert.equal(f.calls.length, 1);
+  f.queue.pause(b.id, false);
+  await tick();
+  f.queue.setVisible(true);
+  await tick();
+  assert.deepEqual(f.calls.map(c => c.args.requestId), b.jobs.map(j => j.requestId));
+});
+
+test("optional pause on leave keeps polling but requires explicit resume for new creates", async t => {
   t.mock.timers.enable({ apis: ["setInterval"] });
   const b = makeBatch([input(1), input(2)], "", ["a", "b"]);
   const f = fixture(b, (action, args) => action === "studio_create"
     ? { ...args, status: "submitted", id: "first" } : done(f.calls[0].args, "first"));
   const tick = () => f.queue.tick(["a", "b"]);
   await tick();
+  f.queue.setPauseOnLeave(b.id, true);
   const timer = setInterval(tick, 1800);
   f.queue.setVisible(false);
   t.mock.timers.tick(5400);
@@ -41,6 +62,7 @@ test("leaving Studio keeps polling but requires explicit resume for new creates"
 test("a late pre-dispatch refusal stays paused after returning", async () => {
   const pending = Promise.withResolvers();
   const f = fixture(makeBatch([input()], "", ["a"]), () => pending.promise);
+  f.queue.setPauseOnLeave(f.queue.batches[0].id, true);
   const first = f.queue.tick(["a"]);
   f.queue.setVisible(false);
   f.queue.setVisible(true);

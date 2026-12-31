@@ -81,6 +81,7 @@ const Employees = deferredPage(() => import("./Employees").then(module => module
 
 const phases = {
   idle: ["空闲", Circle],
+  cancelled: ["已取消", X],
   running: ["生成中", LoaderCircle],
   sending: ["派发中", LoaderCircle],
   review: ["待审批", Hourglass],
@@ -250,7 +251,7 @@ export function Board({
   const [target, setTarget] = useState("");
   const [studioReady, startStudio] = useState(false);
   const [incoming, setIncoming] = useState("");
-  const inStudio = !!lake && page === "创作台" && open;
+  const inStudio = page === "创作台" && open;
   useEffect(() => { if (inStudio) startStudio(true); }, [inStudio]);
   const consumed = useRef(entry && !open ? entry : undefined);
   const [drafts, setDrafts] = useState<Record<string, string>>(() => demo ? {} : readDrafts()),
@@ -522,7 +523,7 @@ export function Board({
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   }, [open, modal, grant, drawer, query, demo, close, page]);
-  if (!open && !lake) return null;
+  if (!open && !lake && !studioReady) return null;
   const rows = queue.rows(),
     find = (id: string) => rows.find((r) => idOf(r) === id);
   const visible = rows.filter(
@@ -897,6 +898,7 @@ export function Board({
               <p>
                 {(error && boardError(tBackend(error))) ||
                   m?.content ||
+                  (m?.status === "cancelled" && tr("已取消")) ||
                   (m?.stageLabel && tr(tBackend(m.stageLabel))) ||
                   (phase === "queued"
                     ? tr("等待空闲并发位")
@@ -1047,18 +1049,15 @@ export function Board({
         }
       }}/>}
     {/* Keep the single queue owner alive while the user checks chat or picks assets. */}
-    {lake && (inStudio || studioReady) && <div className={inStudio ? "mb-panel" : ""} hidden={!inStudio}>
-      <Studio visible={inStudio} reference={incoming} consumed={() => setIncoming("")} accounts={rows.map(r => r.account)}/>
-    </div>}
-    {open && !inStudio && <div
-      className={
+    {(open || studioReady) && <div hidden={!open}
+      className={!open ? "" :
         "mb-panel" +
         (collapsed ? " folded" : "") +
         (activeDetail ? " showing" : "") +
         (demo ? " demo" : "")
       }
     >
-      {!lake && <><nav className="mb-nav" aria-label={tr("主导航")}>
+      {open && !lake && <><nav className="mb-nav" aria-label={tr("主导航")}>
         <div className="mb-brand" onMouseDown={drag}>
           <img src={logo} alt="" />
           <b>Muse Board</b>
@@ -1269,10 +1268,13 @@ export function Board({
           </div>
         )}
       </header></>}
+      {(inStudio || studioReady) && <Studio visible={inStudio} lake={!!lake} reference={incoming}
+        consumed={() => setIncoming("")} accounts={rows.map(r => r.account)}/>}
+      {open && !inStudio && <>
       {page === "员工" ? <Employees openTeam={lake ? id => { select(id); findLibrary(""); setPage(""); setTeam(true); } : undefined} key={target} initialId={target} accounts={rows.map(r => r.account)} dispatch={async (employeeId, prompt, revision, autonomous) => {
         const requestId = crypto.getRandomValues(new Uint32Array(4)).join("-");
         await invoke("board_workspace", {action: "task_create", args: {employeeId, prompt, revision, requestId, autonomous}});
-      }}/> : page === "任务记录" ? <TaskCenter key={target} initialId={target} back={historyButton}/> : page === "外部接入" ? <AgentAccess configure={lake ? () => lake.configure("mcp") : undefined}/> : page === "创作台" ? <Studio accounts={rows.map(r => r.account)}/> : page === "素材库" ? <Assets create={lake ? id => { setIncoming(id); setPage("创作台"); } : undefined} key={target} initialId={target}/> : team ? <Team queue={queue} rows={rows} selected={selected} select={select} query={lake ? teamQuery : query} search={lake ? findLibrary : undefined} clear={lake ? () => findLibrary("") : reset} notify={notify} add={add} /> :
+      }}/> : page === "任务记录" ? <TaskCenter key={target} initialId={target} back={historyButton}/> : page === "外部接入" ? <AgentAccess configure={lake ? () => lake.configure("mcp") : undefined}/> : page === "素材库" ? <Assets create={lake ? id => { setIncoming(id); setPage("创作台"); } : undefined} key={target} initialId={target}/> : team ? <Team queue={queue} rows={rows} selected={selected} select={select} query={lake ? teamQuery : query} search={lake ? findLibrary : undefined} clear={lake ? () => findLibrary("") : reset} notify={notify} add={add} /> :
       <main className="mb-main">
         <div className="mb-heading">
           <h1>{accounts ? tr("账号管理") : tr("任务工作台")}</h1>
@@ -1418,6 +1420,8 @@ export function Board({
           <Practice/>
           <Dialog.Close asChild><Button>{text("退出体验","Exit tour")}</Button></Dialog.Close>
         </Dialog.Content></Dialog.Root>}
+      </>}
+      {open && (!lake || !inStudio) && <>
       {!lake && queueControls}
       {(queue.warning || notice) && (
         <div className="mb-toast" role="status">
@@ -1535,6 +1539,7 @@ export function Board({
           </div>
         </Dialog.Content>
       </Dialog.Root>
+    </>}
     </div>}
     </>
   );

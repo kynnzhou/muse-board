@@ -13,6 +13,7 @@ export type BoardState = Pick<
   Partial<Pick<ManagerSnapshot, "warmAccounts">>;
 export type Phase =
   | "idle"
+  | "cancelled"
   | "disconnected"
   | "queued"
   | "sending"
@@ -66,6 +67,7 @@ function jobFor(account: AccountRecord, chat?: CueDirectChatRecord): Job {
   else if (account.authState !== "authenticated") phase = "disconnected";
   else if (message?.status === "error" || message?.status === "needs_auth")
     phase = "error";
+  else if (message?.status === "cancelled") phase = "cancelled";
   else if (message?.status === "done") phase = "done";
   return {
     account,

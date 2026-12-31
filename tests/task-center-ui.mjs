@@ -286,3 +286,37 @@ test("large task lists keep selection and search across pages", async t => {
     await page.close();
   }
 });
+
+test("a press started on one approval cannot release on its replacement", async t => {
+  const browser = await chromium.launch({
+    channel: process.env.CHROME_PATH ? undefined : "msedge",
+    executablePath: process.env.CHROME_PATH, headless: true,
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ locale: "zh-CN" });
+  page.setDefaultTimeout(5000);
+  await page.setContent('<div class="mb-panel"></div>');
+  await page.evaluate(mockBridge);
+  await page.evaluate(() => {
+    window.tasks = [{ id: "A", prompt: "审批任务", code: "A", kind: "isolated", isolated: true,
+      createdAt: 100, status: "waiting_approval", approval: { approvalId: "first", summary: "操作甲",
+        options: [{ decision: "once", label: "允许一次" }] } }];
+  });
+  await page.addScriptTag({ content: outputFiles.find(f => f.path.endsWith(".js")).text });
+  const button = page.getByText("允许一次");
+  await button.hover();
+  await page.mouse.down();
+  await page.evaluate(() => {
+    Object.assign(window.tasks[0].approval, { approvalId: "second", summary: "操作乙" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.getByText(/任务状态已变化/).waitFor();
+  await page.mouse.up();
+  const writes = () => page.evaluate(() => window.calls.filter(c => c.action !== "task_list"));
+  assert.deepEqual(await writes(), []);
+  assert.equal(await button.count(), 0);
+  await page.locator(".tc-list button").click();
+  await page.getByText("操作乙").waitFor();
+  await button.click();
+  assert.deepEqual(await writes(), [{ action: "task_isolated_approve", args: { id: "A", approvalId: "second", decision: "once" } }]);
+});
