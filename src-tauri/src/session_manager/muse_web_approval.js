@@ -274,6 +274,13 @@
     return tabName(group.active) + '\n' + text;
   }
   function checkIdle(group, now) {
+    // A mounted panel can stay idle indefinitely. Start the soft wake clock
+    // without reading and normalizing its entire history on every pulse.
+    if (!idleNeedsRecovery(group)) {
+      if (idleSnapshot !== undefined) resetIdle();
+      idleSince ||= now;
+      return;
+    }
     const snapshot = panelSnapshot(group);
     if (snapshot === null) {
       resetIdle();
@@ -343,6 +350,10 @@
     return [panel, ...panel.querySelectorAll('[role="status"],p,span,div,[data-testid*="empty" i]')].some(el =>
       el.childElementCount < 2 && el.textContent.length < 36 && empty.test(compact(el.textContent)) &&
       inReviewPanel(el, group) && visible(el));
+  }
+  function idleNeedsRecovery(group) {
+    return Boolean(group && (idlePlaceholder(group) ||
+      (group.active === group.tabs[0] && openAttempts >= 3)));
   }
   function resetLoading() {
     loadingSince = 0;
@@ -462,6 +473,7 @@
       const lost = disconnectedSince && Date.now() - disconnectedSince >= 30000 && disconnected(status);
       const missing = state.status === 'panelStalled' && stalled;
       const stale = state.status === 'idleStalled' && idleCheck && Date.now() - idleCheck >= idleGrace &&
+        idleNeedsRecovery(group) &&
         idle(status) && (open ? panelMounted(group, true) : group.active === group.tabs[0] && openAttempts >= 3) &&
         idleSnapshot === panelSnapshot(group);
       if (!lost && !missing && !stale) return false;
@@ -627,6 +639,7 @@
     const group = reviewTabs();
     if (!group || group.active !== group.button || panelMounted(group, true) !== idlePanel ||
         disconnected(avatarStatus(group)) || refreshBlock(group, false, true)) return;
+    if (idlePanel && !idleNeedsRecovery(group)) return;
     if (idlePanel && (!idle(avatarStatus(group)) || idleSnapshot !== panelSnapshot(group))) return;
     const activity = group.tabs[0];
     if ([activity, group.button].some(t => t.closest(':disabled,[disabled],[aria-disabled="true"],[aria-busy="true"]') ||
@@ -644,7 +657,8 @@
         manualTab || paused() || !['waiting', 'idleCheck', 'holdDraft'].includes(state.status)) return;
     const group = reviewTabs();
     if (!group || group.active !== group.button || !idle(avatarStatus(group)) ||
-        !panelMounted(group, true) || idleSnapshot !== panelSnapshot(group) || refreshBlock(group, false, true)) return;
+        !panelMounted(group, true) ||
+        (idleSnapshot !== undefined && idleSnapshot !== panelSnapshot(group)) || refreshBlock(group, false, true)) return;
     idleNudged = true;
     nudge();
   }
@@ -677,11 +691,36 @@
   };
   for (const type of ['click','pointerdown','keydown','input']) document.addEventListener(type, interaction, true);
   for (const type of ['online','pageshow']) window.addEventListener(type, onRestore);
-  observer = new MutationObserver(schedule);
+  // Chat output and its decorative classes cannot approve anything by
+  // themselves. Keep discovery of inserted approval panels/cards, including
+  // replacements inside a chat tree, and all changes within those regions.
+  const passiveContent = '[role="log"],[role="feed"],article,[role="article"],pre,code,blockquote,' +
+    '[data-testid*="message" i],[data-testid*="history" i]';
+  const approvalRegion = boundary + ',' + side + ',[data-hatch-status-panel-card],' +
+    '[aria-label="需要审核"],[aria-label="批准记录"],[aria-label="审批记录"]';
+  function passiveMutation(record) {
+    const el = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+    if (!el?.closest(passiveContent) || el.closest(approvalRegion)) return false;
+    if (record.type === 'attributes' && (['data-approval-id', 'data-request-id'].includes(record.attributeName) ||
+        el.querySelector(approvalRegion))) return false;
+    if (record.type === 'childList') {
+      for (const node of [...record.addedNodes, ...record.removedNodes]) {
+        if (node.nodeType === 1 && (node.matches(approvalRegion) || node.querySelector(approvalRegion))) return false;
+      }
+    }
+    return true;
+  }
+  observer = new MutationObserver(records => {
+    if (records.some(record => !passiveMutation(record))) schedule();
+  });
   observer.observe(document.documentElement, {
     subtree: true, childList: true, characterData: true, attributes: true,
-    attributeFilter: ['aria-hidden', 'aria-selected', 'title', 'aria-expanded', 'aria-pressed', 'aria-label', 'aria-busy', 'aria-disabled', 'disabled', 'class', 'hidden', 'inert', 'data-approval-id', 'data-request-id'],
+    attributeFilter: ['aria-hidden', 'aria-selected', 'title', 'aria-expanded', 'aria-pressed', 'aria-label', 'aria-busy', 'aria-disabled', 'disabled', 'class', 'hidden', 'inert', 'role', 'data-testid', 'data-approval-id', 'data-request-id'],
   });
-  interval = setInterval(schedule, 4000);
+  // The native host already checks each page every four seconds. Retain this
+  // independent watchdog for a missing host pulse without duplicating scans.
+  interval = setInterval(() => {
+    if (!lastPulse || Date.now() - lastPulse >= 10000) schedule();
+  }, 4000);
   schedule();
 }
