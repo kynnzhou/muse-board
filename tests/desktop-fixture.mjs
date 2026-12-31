@@ -57,7 +57,7 @@ export async function setupDesktop(page, session = false) {
         notice: null,
         modalActive: false,
         settings: {
-          uiZoomPercent,
+          uiZoomPercent: Number(sessionStorage.getItem("mock.savedZoom")) || uiZoomPercent,
           globalShortcut: "",
           autoApprove: false,
           isolateSameProxyKeepAlive: true,
@@ -71,10 +71,16 @@ export async function setupDesktop(page, session = false) {
         stateVersion: 1,
       };
       window.calls = [];
+      window.settingsWrites = [];
       window.observed = [];
       window.actions = [];
       const callbacks = [];
       window.listeners = {};
+      window.setBoardChats = chats => {
+        state.cueDirectChats = chats;
+        state.stateVersion++;
+        window.listeners["manager-state-changed"]({ payload: structuredClone(state) });
+      };
       window.setGroupMessages = (messages) => {
         const group = state.groupChats.find((g) => g.id === state.activeGroupId);
         group.messages = messages;
@@ -109,6 +115,28 @@ export async function setupDesktop(page, session = false) {
       window.__TAURI_INTERNALS__ = {
         transformCallback: (fn) => callbacks.push(fn) - 1,
         invoke: async (cmd, args) => {
+          if (cmd === "pick_download_directory") return "/mock/downloads";
+          if (cmd === "get_im_channel_statuses") return [];
+          if (cmd === "set_ui_zoom") {
+            (window.zoomCalls ??= []).push(args);
+            if (args.persist) {
+              state.settings.uiZoomPercent = args.zoomPercent;
+              sessionStorage.setItem("mock.savedZoom", String(args.zoomPercent));
+            }
+            return structuredClone(state);
+          }
+          if (cmd === "update_app_settings" || cmd === "update_browser_bridge_config") {
+            window.settingsWrites.push(cmd);
+            if (cmd === "update_browser_bridge_config") {
+              if (window.failBridge) throw Error("模拟伴侣失败");
+              state.settings.browserBridge = args;
+              return { snapshot: structuredClone(state), status: {} };
+            }
+            Object.assign(state.settings, args);
+            sessionStorage.setItem("mock.savedZoom", String(args.uiZoomPercent));
+            state.stateVersion++;
+            return structuredClone(state);
+          }
           if (["retry_group_message", "send_group_message", "approve_group_message"].includes(cmd)) {
             window.actions.push({ cmd, args });
             return structuredClone(state);

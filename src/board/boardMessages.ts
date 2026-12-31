@@ -251,6 +251,7 @@ const english: Readonly<Record<string, string>> = {
   "已完成": "Completed",
   "失败": "Failed",
   "已取消": "Cancelled",
+  "需重新授权": "Sign in again",
   "单聊": "Direct chat",
   "群聊": "Group chat",
   "员工任务": "Employee task",

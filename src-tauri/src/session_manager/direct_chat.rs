@@ -33,6 +33,33 @@ fn local_brain_display_name() -> &'static str {
   }
 }
 
+fn stop_active_reply(msg: &mut crate::storage::GroupChatMessage) -> bool {
+  if !matches!(msg.status, GroupReplyStatus::Queued | GroupReplyStatus::Sending
+    | GroupReplyStatus::Streaming | GroupReplyStatus::WaitingApproval) {
+    return false;
+  }
+  msg.status = GroupReplyStatus::Cancelled;
+  msg.stage_label = None;
+  msg.pending_approval = None;
+  msg.error = None;
+  true
+}
+
+#[test]
+fn stop_preserves_output_and_does_not_replace_natural_completion() {
+  for (initial, text, expected) in [
+    ("sending", "", "cancelled"), ("streaming", "partial", "cancelled"), ("done", "complete", "done"),
+  ] {
+    let mut msg = serde_json::from_value(serde_json::json!({
+      "id":"assistant", "role":"assistant", "status":initial, "content":text
+    })).unwrap();
+    assert_eq!(stop_active_reply(&mut msg), initial != "done");
+    assert!(!stop_active_reply(&mut msg));
+    assert_eq!(msg.content, text);
+    assert_eq!(serde_json::to_value(&msg).unwrap()["status"], expected);
+  }
+}
+
 impl SessionManager {
   fn is_local_usable_external_agent(store: &AccountsStoreFile, ext: &ExternalAgentRecord) -> bool {
     if cfg!(not(desktop)) && ext.kind == ExternalAgentKind::LocalCli {
@@ -1677,6 +1704,9 @@ impl SessionManager {
           };
           (m, topic_thread_url)
         };
+      if msg.status == GroupReplyStatus::Cancelled {
+        return;
+      }
       let text_only = !persist && msg.status == GroupReplyStatus::Streaming && status == msg.status
         && !msg.content.trim().is_empty() && content.as_ref().is_some_and(|text| !text.trim().is_empty())
         && error.is_none() && media.is_none() && pending_approval.is_none()
@@ -3943,22 +3973,7 @@ impl SessionManager {
           && c.account_uuid == key.uuid
       }) {
         if let Some(msg) = chat.messages.iter_mut().find(|m| m.id == msg_id) {
-          if matches!(
-            msg.status,
-            GroupReplyStatus::Queued
-              | GroupReplyStatus::Sending
-              | GroupReplyStatus::Streaming
-              | GroupReplyStatus::WaitingApproval
-          ) {
-            msg.stage_label = None;
-            msg.pending_approval = None;
-            if msg.content.trim().is_empty() {
-              msg.status = GroupReplyStatus::Error;
-              msg.error = Some("已手动停止生成".to_string());
-            } else {
-              msg.status = GroupReplyStatus::Done;
-              msg.error = None;
-            }
+          if stop_active_reply(msg) {
             sync_cancel_msg = Some((
               Self::sanitize_sync_message_for_event(msg),
               chat.thread_url.clone(),

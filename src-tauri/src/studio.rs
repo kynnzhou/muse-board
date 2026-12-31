@@ -908,7 +908,7 @@ async fn cancel(
   root: &Path,
   id: &str,
 ) -> Out {
-  let mut task = workspace::get(root, id)?;
+  let task = workspace::get(root, id)?;
   if !owned(&task, caller) {
     return Err("未找到当前调用方的 Studio 任务".into());
   }
@@ -940,21 +940,10 @@ async fn cancel(
     return Err("任务已结束或状态待核对，无法取消".into());
   }
   let after = mgr.cancel_direct_message(app, "muse", uid, message).await?;
-  let reply = after
-    .cue_direct_chats
-    .iter()
-    .find(|c| c.account_uuid == uid && c.provider_id.as_ref().is_some_and(|p| p.is_muse()))
-    .and_then(|c| c.messages.iter().find(|m| m.id == message))
-    .ok_or("取消结果待核对")?;
   // The reply can finish between the initial snapshot and the manager's cancellation lock.
-  if busy(reply)
-    || reply.media.iter().any(|a| task["kind"] == a.kind)
-    || workspace::get(root, id)?["status"] == "done"
-  {
+  if workspace::refresh(root, &after, task)?["status"] != "cancelled" {
     return Err("任务状态已改变，请刷新核对".into());
   }
-  task["status"] = json!("cancelled");
-  workspace::save(root, &task)?;
   Ok(json!(true))
 }
 

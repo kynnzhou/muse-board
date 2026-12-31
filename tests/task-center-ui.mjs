@@ -27,7 +27,11 @@ function mockBridge() {
     { ...sample, id: "two", code: "T-02", prompt: "撰写文案", status: "needs_review", createdAt: 2, result: { error: "连接中断" } },
     { ...sample, id: "three", code: "T-03", prompt: "生成视频", status: "running", createdAt: 3, result: {} },
     { id: "four", code: "G-04", kind: "group", status: "waiting_approval", groupId: "g1", createdAt: 4,
-      prompt: "集体评议", result: { replies: [{ sender_name: "策划", content: "标题待调整" }, { sender_name: "导演", content: "画面合格" }] } },
+      prompt: "集体评议", result: { replies: [
+        { sender_name: "美术", status: "done", media: [{ kind: "image", name: "海报.png", local_path: "/mock/海报.png" }] },
+        { sender_name: "策划", status: "error", error: "连接中断" },
+        { sender_name: "导演", status: "done", content: "画面合格" },
+      ] } },
     sample,
   ];
   window.calls = [];
@@ -93,9 +97,14 @@ test("TaskCenter with a simulated workspace", async t => {
       .filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className)), [], String(width));
   }
   await page.setViewportSize({ width: 1100, height: 780 });
+  await page.getByLabel("追问内容").fill("草稿 A");
+  await pick("T-02");
+  await page.getByLabel("补录任务结果").fill("草稿 B");
+  await pick("T-01");
+  assert.equal(await page.getByLabel("追问内容").inputValue(), "草稿 A");
   await query.fill("g-04");
   assert.equal(await list.getByRole("button").count(), 1);
-  assert.match(await detail.innerText(), /策划[\s\S]*标题待调整[\s\S]*导演[\s\S]*画面合格/);
+  assert.match(await detail.innerText(), /美术.*已完成.*海报.png.*mock.*策划.*失败.*连接中断.*导演.*已完成.*画面合格/s);
   assert.equal(await button("发送追问").count(), 0);
   await page.getByLabel("任务类型").selectOption("employee");
   await click("清除筛选");
@@ -105,6 +114,12 @@ test("TaskCenter with a simulated workspace", async t => {
   assert.equal(await button("发送追问").count(), 0);
   assert.equal(await button("移除记录").count(), 0);
   assert.deepEqual(await writes(), []);
+  assert.equal(await page.getByLabel("补录任务结果").inputValue(), "草稿 B");
+  await page.evaluate(() => { window.fail = "task_resolve"; });
+  await click("补录并完成");
+  await page.getByRole("alert").waitFor();
+  assert.equal(await page.getByLabel("补录任务结果").inputValue(), "草稿 B");
+  await page.getByLabel("补录任务结果").fill("");
   await page.evaluate(() => { window.fail = "task_resolve"; });
   await click("标记为失败");
   await page.getByRole("alert").waitFor();
@@ -146,6 +161,7 @@ test("TaskCenter with a simulated workspace", async t => {
   assert.equal(replies[0].args.id, "one");
   assert.equal(replies[0].args.message, "深色");
   await detail.getByRole("button", { name: /T-01/ }).click();
+  assert.equal(await page.getByLabel("追问内容").inputValue(), "");
   await detail.getByRole("button", { name: /C-5/ }).click();
   await page.evaluate(() => { window.fail = "task_list"; });
   await click("刷新");

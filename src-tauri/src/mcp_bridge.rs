@@ -1199,6 +1199,7 @@ fn status_to_str(status: GroupReplyStatus) -> &'static str {
     GroupReplyStatus::Streaming => "streaming",
     GroupReplyStatus::WaitingApproval => "waiting_approval",
     GroupReplyStatus::Done => "done",
+    GroupReplyStatus::Cancelled => "cancelled",
     GroupReplyStatus::NeedsAuth => "needs_auth",
     GroupReplyStatus::Error => "error",
   }

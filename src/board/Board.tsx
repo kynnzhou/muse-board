@@ -39,6 +39,7 @@ import {
   CircleCheck,
   CircleDashed,
   Clock3,
+  Contact,
   Copy,
   FileText,
   Hourglass,
@@ -242,6 +243,7 @@ export function Board({
     [drawer, showDrawer] = useState(false);
   const [page, setPage] = useState("");
   const [practice, setPractice] = useState(false);
+  const [firstUse] = useState(() => !queue.rows().length);
   const [sharedText, fill] = useState("");
   const [teamQuery, findLibrary] = useState("");
   const scrollTop = useRef(0);
@@ -449,6 +451,10 @@ export function Board({
     document.documentElement.dataset.platform ||
     (navigator.platform.startsWith("Win") ? "windows" : "macos");
   const compact = window.matchMedia("(max-width: 1050px)").matches;
+  const detailTrigger = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    if (!compact) showDrawer(false);
+  }, [compact]);
   const dark = document.documentElement.dataset.theme === "dark";
   const confirming = review.length > 0,
     modal = batch || confirming;
@@ -558,7 +564,16 @@ export function Board({
     setAccounts(value);
     showDrawer(false);
   }
-  function inspect(r: Job) {
+  function closeDetail() {
+    showDrawer(false);
+    if (!compact) showDetail(false);
+  }
+  function toggleDetail(event: MouseEvent<HTMLButtonElement>) {
+    if (activeDetail) return closeDetail();
+    if (current) inspect(current, event.currentTarget);
+  }
+  function inspect(r: Job, trigger?: HTMLElement) {
+    if (compact && !drawer) detailTrigger.current = trigger ?? null;
     select(idOf(r));
     showDetail(true);
     showDrawer(compact);
@@ -662,7 +677,7 @@ export function Board({
     const { account: a, phase, prompt } = r;
     const draft = drafts[a.uuid]?.trim();
     if (lake && list && !accounts) return (
-      <button key={a.uuid} className="mb-row lake-task" data-phase={phase} aria-pressed={!!activeDetail && r === current} onClick={() => inspect(r)}>
+      <button key={a.uuid} className="mb-row lake-task" data-phase={phase} aria-pressed={!!activeDetail && r === current} onClick={e => inspect(r, e.currentTarget)}>
         <span className={art(r)} />
         <span className="lake-task-name"><strong>{draft || prompt || name(r)}</strong>
           <small>{draft || prompt ? name(r) + " · " : ""}{draft ? tr("草稿") : r.hold ? tr(r.hold) : !prompt ? quota(r) : r.message?.content || quota(r)}</small></span>
@@ -675,7 +690,7 @@ export function Board({
         className="mb-row"
         data-phase={phase}
         aria-pressed={!!activeDetail && r === current}
-        onClick={() => inspect(r)}
+        onClick={e => inspect(r, e.currentTarget)}
       >
         <span className="mb-cover">
           <span className={art(r)} />
@@ -728,11 +743,12 @@ export function Board({
     return (
       <aside className="mb-detail" aria-label={tr("详情")} key={id}>
         <div className="mb-detail-head">
-          <strong>{accounts ? tr("账号详情") : tr("任务详情")}</strong>
+          {compact ? <Dialog.Title asChild><strong>{accounts ? tr("账号详情") : tr("任务详情")}</strong></Dialog.Title>
+            : <strong>{accounts ? tr("账号详情") : tr("任务详情")}</strong>}
           <Button
             variant="icon"
             aria-label={tr("收起详情")}
-            onClick={() => (compact ? showDrawer(false) : showDetail(false))}
+            onClick={closeDetail}
           >
             <X />
           </Button>
@@ -970,7 +986,7 @@ export function Board({
             aria-label={approvals.length + " " + tr("待审批")}
             onClick={() => {
               navigate(false);
-              setFilter("待处理");
+              setFilter(lake ? "待审批" : "待处理");
               inspect(approvals[0]);
             }}>
             <span>{approvals.length} {tr("待审批")}</span>
@@ -1007,7 +1023,7 @@ export function Board({
   return (
     <>
     {lake && <LakeShell host={lake} page={lake.mode === "settings" ? "应用设置" : !open ? "会话中心" : page || (team ? "团队中心" : accounts ? "账号管理" : "任务工作台")}
-      platform={platform} windowAction={windowAction} rows={rows} version={updateLabel} locked={modal || practice}
+      platform={platform} windowAction={windowAction} rows={rows} phaseLabel={phase => tr(phases[phase][0])} version={updateLabel} locked={modal || practice}
       controls={queueControls} queueLabel={queue.stopped ? tr("已暂停") : running + " " + tr("运行中")}
       dark={dark} toggleTheme={() => theme?.(!dark)} go={(to, id) => {
         if (to === "会话中心") {
@@ -1071,7 +1087,7 @@ export function Board({
             <BookOpen /><span>{tr("团队中心")}</span>
           </Button>}
           {!demo && ([
-            ["员工", UsersRound], ["任务记录", ListChecks], ["创作台", Clapperboard], ["素材库", Archive], ["外部接入", KeyRound],
+            ["员工", Contact], ["任务记录", ListChecks], ["创作台", Clapperboard], ["素材库", Archive], ["外部接入", KeyRound],
           ] as const).map(([name, Icon]) => (
             <Button key={name} variant="link" aria-label={tr(name)} aria-pressed={page === name}
               onClick={() => { setPage(name); setTeam(false); showDrawer(false); }}>
@@ -1223,7 +1239,7 @@ export function Board({
           aria-label={tr("切换详情")}
           aria-pressed={!!activeDetail}
           disabled={!current || team || !!page}
-          onClick={() => (compact ? showDrawer(!drawer) : showDetail(!detail))}
+          onClick={toggleDetail}
         >
           <PanelRight />
         </Button>
@@ -1266,7 +1282,7 @@ export function Board({
             <Button variant="icon" aria-label={tr("刷新状态")} disabled={refreshing} onClick={async () => {
               refresh(true); try { await queue.refresh(); } finally { refresh(false); }
             }}><RefreshCw className={refreshing ? "mb-spin" : ""}/></Button>
-            <Button variant="icon" aria-label={tr("切换详情")} disabled={!current} aria-pressed={!!activeDetail} onClick={() => compact ? showDrawer(!drawer) : showDetail(!detail)}><PanelRight/></Button>
+            <Button variant="icon" aria-label={tr("切换详情")} disabled={!current} aria-pressed={!!activeDetail} onClick={toggleDetail}><PanelRight/></Button>
           </div>}
           {!!rows.length &&
             (accounts ? (
@@ -1328,7 +1344,10 @@ export function Board({
           </div>
         )}
         <div className="mb-scroll" ref={scroll} onScroll={e => {scrollTop.current = e.currentTarget.scrollTop;}}>
-          {!demo && !accounts && <GettingStarted empty={!rows.length} visit={to=>{setTarget(""); setPage(to);}} />}
+          {!demo && !accounts && <GettingStarted firstUse={firstUse} empty={!rows.length} add={add}
+            signedIn={rows.some(r => r.account.authState === "authenticated")}
+            login={() => go(rows[0])} create={() => { reset(); setBatch(true); }}
+            visit={to=>{setTarget(""); setPage(to);}} />}
           {visible.length ? (
             <div className={list ? "mb-list" : "mb-grid"}>
               {visible.map(card)}
@@ -1363,18 +1382,20 @@ export function Board({
           )}
         </div>
       </main>}
-      {activeDetail && (
-        <>
-          {compact && (
-            <button
-              className="mb-scrim"
-              aria-label={tr("关闭侧面板")}
-              onClick={() => showDrawer(false)}
-            />
-          )}
-          {inspector(current)}
-        </>
-      )}
+      {activeDetail && (compact ? (
+        <Dialog.Root open onOpenChange={value => { if (!value) closeDetail(); }}>
+          <Dialog.Overlay className="mb-scrim" />
+          <Dialog.Content asChild aria-describedby={undefined} onCloseAutoFocus={event => {
+            event.preventDefault();
+            const trigger = detailTrigger.current;
+            detailTrigger.current = null;
+            if (trigger?.isConnected) trigger.focus();
+            else scroll.current?.querySelector<HTMLElement>('.mb-row[aria-pressed="true"], .mb-row')?.focus();
+          }}>
+            {inspector(current)}
+          </Dialog.Content>
+        </Dialog.Root>
+      ) : inspector(current))}
       {grant && <Dialog.Root open onOpenChange={() => setGrant(undefined)}>
         <Dialog.Overlay className="mb-shade" />
         <Dialog.Content className="mb-dialog team-dialog">

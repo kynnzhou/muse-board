@@ -62,8 +62,8 @@ html[data-lake] :is(.lake-shell,.mb-panel,.wx-desktop) :is(button,input,textarea
 .lake-shell .mb-art { width:23px; height:23px; border-radius:7px; flex:none; }
 .lake-shell :is(nav,.lake-links) button:has(.mb-art) { min-height:34px; font-size:13px; }
 .lake-dot { margin-left:auto; border-radius:50%; width:7px; height:7px; background:var(--mb-green); }
-.lake-dot:is(.is-running,.is-sending) { background:var(--mb-blue); }
-.lake-dot:is(.is-review,.is-queued) { background:var(--mb-gold); }
+.lake-dot:is(.is-running,.is-sending,.is-queued) { background:var(--mb-blue); }
+.lake-dot.is-review { background:var(--mb-gold); border-radius:1px; transform:rotate(45deg); }
 .lake-dot.is-disconnected { background:var(--mb-muted); }
 .lake-dot.is-error { background:var(--mb-red); }
 .lake-shell :is(nav,.lake-links) .lake-pin { color:var(--mb-muted); font-size:12px; min-height:32px; }

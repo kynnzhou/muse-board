@@ -1,6 +1,6 @@
 use crate::{
   session_manager::{ManagerSnapshot, SessionManager},
-  storage::{now_ms, GroupChatMessage},
+  storage::{now_ms, GroupChatMessage, GroupReplyStatus},
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
@@ -315,6 +315,20 @@ async fn follow(app: AppHandle, mgr: Arc<SessionManager>, id: String) -> Result<
   }
 }
 
+fn direct_task_status(t: &Value, m: &GroupChatMessage) -> &'static str {
+  match m.status {
+    GroupReplyStatus::Cancelled => "cancelled",
+    _ if m.task.as_ref().is_some_and(|v| v.submission_unconfirmed) => "needs_review",
+    GroupReplyStatus::Done => "done",
+    GroupReplyStatus::WaitingApproval => "waiting_approval",
+    GroupReplyStatus::Error if t["sendPath"] == "protocol"
+      && !matches!(field(t, "kind"), "image" | "video")
+      && m.error.as_deref() != Some("已手动停止生成") => "needs_review",
+    GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth => "failed",
+    _ => "running",
+  }
+}
+
 pub fn refresh(root: &Path, snap: &ManagerSnapshot, mut t: Value) -> Out {
   if t["studioProtocol"] == true {
     return crate::studio::refresh(root, t);
@@ -361,18 +375,7 @@ pub fn refresh(root: &Path, snap: &ManagerSnapshot, mut t: Value) -> Out {
   } else if let Some(m) = find_reply(snap, &t) {
     t["result"] = reply(root, m);
     t["choices"] = choices(&m.content);
-    if m.task.as_ref().is_some_and(|v| v.submission_unconfirmed) {
-      "needs_review"
-    } else {
-      match field(&t["result"], "status") {
-        "done" => "done",
-        "waiting_approval" => "waiting_approval",
-        "error" if t["sendPath"] == "protocol" && !matches!(field(&t, "kind"), "image" | "video")
-          && m.error.as_deref() != Some("已手动停止生成") => "needs_review",
-        "error" | "needs_auth" => "failed",
-        _ => "running",
-      }
-    }
+    direct_task_status(&t, m)
   } else {
     "needs_review"
   };
@@ -631,7 +634,7 @@ pub async fn task_action(
     if caller != "board" && old["caller"] != caller {
       return Err("找不到任务".into());
     }
-    let mut t = refresh(&root, &snap, old)?;
+    let t = refresh(&root, &snap, old)?;
     match action {
       "task_resolve" => {
         let _dispatch = scheduler::GATE.lock().await;
@@ -659,15 +662,9 @@ pub async fn task_action(
         let after = mgr
           .cancel_direct_message(app, "muse", uid, field(&t, "messageId"))
           .await?;
-        let m = find_reply(&after, &t).ok_or("取消结果待核对")?;
-        if m.error.as_deref() != Some("已手动停止生成")
-          && !matches!(m.status, crate::storage::GroupReplyStatus::Done)
-        {
+        if refresh(&root, &after, t)?["status"] != "cancelled" {
           return Err("取消结果待核对".into());
         }
-        t["status"] = json!("cancelled");
-        t["result"] = reply(&root, m);
-        save(&root, &t)?;
         return Ok(json!(true));
       }
       "task_reply" | "task_rerun"
@@ -802,6 +799,18 @@ pub async fn run(app: &AppHandle, mgr: &Arc<SessionManager>, action: &str, args:
 #[cfg(test)]
 mod tests {
   use super::*;
+  #[test]
+  fn stopped_replies_keep_partial_content_and_natural_completion_wins() {
+    let task = json!({"kind":"direct", "sendPath":"protocol"});
+    for (status, content) in [("cancelled", ""), ("cancelled", "partial"), ("done", "complete")] {
+      let message = serde_json::from_value(json!({
+        "role":"assistant", "id":"reply", "status":status, "content":content
+      })).unwrap();
+      assert_eq!(direct_task_status(&task, &message), status);
+      assert_eq!(reply(Path::new("."), &message)["content"], content);
+    }
+  }
+
   #[test]
   fn local_and_caller_lists_preserve_order_and_exclude_removed_tasks() {
     let dir = tempfile::tempdir().unwrap();

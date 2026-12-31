@@ -76,6 +76,18 @@ async function testDesktop(page, click, board) {
   }
   await click("深色模式");
   await click("浅色模式");
+  const checkIcons = async () => {
+    for (const [label, icon] of [["账号管理", "users-round"], ["员工", "contact"]]) {
+      await page.locator(`.mb-links [aria-label="${label}"] .lucide-${icon}`).waitFor();
+    }
+  };
+  await checkIcons();
+  await click("切换侧栏");
+  await checkIcons();
+  await click("切换侧栏");
+  await page.setViewportSize({ width: 760, height: 800 });
+  await checkIcons();
+  await page.setViewportSize({ width: 1360, height: 860 });
   await click("账号管理");
   const toggle = page.getByRole("switch", { name: "使用浏览器" });
   await page.locator(".mb-row").first().click();
@@ -175,8 +187,34 @@ async function testDesktop(page, click, board) {
   await page.waitForSelector(".settings-modal-card");
   await page.waitForTimeout(400);
   await page.screenshot({ path: shots + "/settings.png" });
-  await page.keyboard.press("Escape");
+  const tab = id => page.locator(`[data-settings-tab="${id}"]`);
+  await tab("general").focus();
+  for (const [key, id] of [["ArrowDown", "appearance"], ["End", "network"], ["Home", "general"]]) {
+    await page.keyboard.press(key);
+    assert.equal(await page.locator('.settings-nav-item[tabindex="0"]:focus').getAttribute("data-settings-tab"), id);
+    assert.equal(await page.locator("#settings-panel").getAttribute("aria-labelledby"), `settings-tab-${id}`);
+  }
+  await page.keyboard.press("Tab");
+  assert.equal(await page.locator("#settings-panel :focus").count(), 1);
+  await page.evaluate(() => { window.confirms = 0; window.confirm = () => { window.confirms++; return false; }; });
+  await page.click("#modal-pick-download-directory");
+  await page.click("#settings-close-x-btn");
+  assert.equal(await page.evaluate(() => window.confirms), 1);
+  await tab("integrations").click();
+  await page.fill("#modal-bridge-port-input", "80");
+  await tab("general").click();
+  await page.click("#modal-confirm-btn");
+  assert.equal(await page.locator("#modal-bridge-port-input:focus").count(), 1);
+  assert.deepEqual(await page.evaluate(() => window.settingsWrites), []);
+  await page.fill("#modal-bridge-port-input", "19700");
+  await page.evaluate(() => { window.failBridge = true; });
+  await page.click("#modal-confirm-btn");
+  await page.locator("#modal-error-box").filter({ hasText: /已保存.*下载目录.*未保存.*浏览器伴侣/ }).waitFor();
+  await page.evaluate(() => { window.failBridge = false; });
+  await page.click("#modal-confirm-btn");
   await board();
+  assert.deepEqual(await page.evaluate(() => window.settingsWrites), ["update_app_settings", "update_browser_bridge_config", "update_browser_bridge_config"]);
+  assert.equal(await page.evaluate(() => window.confirms), 1);
   await click("账号管理");
   await page.locator(".mb-row").first().click();
   await click("打开 Muse 网页");

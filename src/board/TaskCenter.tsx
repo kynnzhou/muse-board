@@ -7,6 +7,15 @@ import { ArrowUpRight, Paperclip, RefreshCw, RotateCcw, Search, Send, Trash2 } f
 import { Button } from "./Button";
 import "./task-center.css";
 
+type Reply = {
+  sender_name?: string;
+  content?: string;
+  status?: string;
+  error?: string;
+  media?: { name?: string; kind: string; local_path?: string }[];
+};
+type Drafts = Map<string, { record?: string; task_reply?: string }>;
+
 type Task = {
   id: string;
   code: string;
@@ -32,12 +41,9 @@ type Task = {
   approval?: {approvalId: string; summary: string; options: { label: string; decision: string }[]};
   choices?: string[];
   turns?: {messageId: string; text: string; followup: string}[];
-  result?: {
-    content?: string;
-    error?: string;
+  result?: Reply & {
     archiveWarning?: string;
-    media?: { name?: string; kind: string; local_path?: string }[];
-    replies?: { sender_name: string; content: string }[];
+    replies?: Reply[];
   };
 };
 
@@ -67,8 +73,29 @@ function Status({ task }: { task: Task }) {
   return <span className="tc-status" data-status={task.status}>{tr(statuses[task.status] ?? task.status)}</span>;
 }
 
-function TaskActions({ task, disabled, run }: { task: Task; disabled: boolean; run: Run }) {
-  const [message, setMessage] = useState("");
+const replyStates: Record<string, string> = { error: "failed", sending: "running", streaming: "running" };
+function ReplyResult({ reply }: { reply: Reply }) {
+  const state = reply.status && (replyStates[reply.status] ?? reply.status);
+  return <li>
+    <div className="tc-line"><b>{reply.sender_name || tr("任务结果")}</b>
+      {state && <span className="tc-status" data-status={state}>{tr(state === "needs_auth" ? "需重新授权" : statuses[state] ?? state)}</span>}
+    </div>
+    {reply.content && <p>{reply.content}</p>}
+    {!!reply.media?.length && <b>{tr("附件 ·")} {reply.media.length}</b>}
+    {reply.media?.map((file, i) => <div className="tc-file" key={i}>
+      <Paperclip /><div>{file.name || file.kind}{file.local_path && <p>{file.local_path}</p>}</div>
+    </div>)}
+    {reply.error && <div className="tc-error"><b>{tr("错误信息")}</b><p>{boardError(reply.error)}</p></div>}
+  </li>;
+}
+
+function TaskActions({ task, disabled, run, drafts }: { task: Task; disabled: boolean; run: Run; drafts: Drafts }) {
+  const purpose = task.status === "needs_review" ? "record" : "task_reply";
+  const [message, updateMessage] = useState(() => drafts.get(task.id)?.[purpose] ?? "");
+  function setMessage(value: string) {
+    drafts.set(task.id, { ...drafts.get(task.id), [purpose]: value });
+    updateMessage(value);
+  }
   const [removing, setRemoving] = useState(false);
   const [resending, setResending] = useState(false);
   const direct = task.kind === "direct" || task.kind === "employee";
@@ -144,7 +171,8 @@ function TaskActions({ task, disabled, run }: { task: Task; disabled: boolean; r
   );
 }
 
-function TaskDetail({ task, tasks, byId, disabled, run, open }: {
+function TaskDetail({ task, tasks, byId, disabled, run, open, drafts }: {
+  drafts: Drafts;
   task: Task; tasks: Task[]; byId: Map<string, Task>; disabled: boolean; run: Run; open: (id: string) => void;
 }) {
   const result = task.result;
@@ -190,14 +218,8 @@ function TaskDetail({ task, tasks, byId, disabled, run, open }: {
           <p>{task.prompt}</p></li>
         {task.turns?.map(turn => <li key={turn.messageId}><p>{turn.text}</p><small>{tr("自动跟进 ·")} {turn.followup}</small></li>)}
         {result?.archiveWarning && <li className="tc-error">{boardError(result.archiveWarning)}</li>}
-        {result?.content && <li><b>{tr("任务结果")}</b><p>{result.content}</p></li>}
-        {result?.replies?.map((reply, i) => <li key={i}><b>{reply.sender_name}</b><p>{reply.content}</p></li>)}
-        {!!result?.media?.length && <li><b>{tr("附件 ·")} {result.media.length}</b>
-          {result.media.map((file, i) => <div className="tc-file" key={i}>
-            <Paperclip /><div>{file.name || file.kind}{file.local_path && <p>{file.local_path}</p>}</div>
-          </div>)}
-        </li>}
-        {result?.error && <li className="tc-error"><b>{tr("错误信息")}</b><p>{boardError(result.error)}</p></li>}
+        {result && (result.content || result.error || result.media?.length || result.status) ? <ReplyResult reply={result} /> : null}
+        {result?.replies?.map((reply, i) => <ReplyResult key={i} reply={reply} />)}
         {children.map(related)}
       </ol>
       <footer>
@@ -206,7 +228,7 @@ function TaskDetail({ task, tasks, byId, disabled, run, open }: {
             <span>{tr("后续任务的发送结果未知，请先核对。")}</span>
             <Button disabled={disabled} onClick={() => open(unresolved.id)}>{tr("查看待核对任务")}</Button>
           </div>
-        ) : <TaskActions key={task.status} task={task} disabled={disabled} run={run} />}
+        ) : <TaskActions key={task.status} task={task} disabled={disabled} run={run} drafts={drafts} />}
       </footer>
     </article>
   );
@@ -225,6 +247,7 @@ export function TaskCenter({ initialId = "", back }: { initialId?: string; back?
   const [error, setError] = useState<{ code: string; message: string }>();
   const [readError, setReadError] = useState<{ message: string }>();
   const pending = useRef(false);
+  const [drafts] = useState<Drafts>(() => new Map());
   const retry = useRef<{ key: string; requestId: string } | null>(null);
 
   function open(id: string) {
@@ -241,6 +264,8 @@ export function TaskCenter({ initialId = "", back }: { initialId?: string; back?
     setLoading(true);
     try {
       const next = (await workspace<Task[]>("task_list", {})).sort(newest);
+      const ids = new Set(next.map(t => t.id));
+      for (const id of drafts.keys()) if (!ids.has(id)) drafts.delete(id);
       setTasks(next);
       setReadError(undefined);
     } catch (e) {
@@ -300,6 +325,8 @@ export function TaskCenter({ initialId = "", back }: { initialId?: string; back?
         await workspace(action, { id, approvalId: current.approval?.approvalId, decision: value });
       } else if (action === "record") {
         await workspace("task_resolve", { id, status: "done", content: value });
+        const draft = drafts.get(id);
+        if (draft) delete draft.record;
         open(id);
       } else if (action === "task_reply" || action === "task_rerun" || action === "resend") {
         if (action === "resend") {
@@ -315,11 +342,16 @@ export function TaskCenter({ initialId = "", back }: { initialId?: string; back?
           ...(action === "task_reply" ? { message: value } : {}),
         });
         retry.current = null;
+        const draft = drafts.get(id);
+        if (action === "task_reply" && draft) delete draft.task_reply;
         setTasks(prev => [child, ...prev.filter(t => t.id !== child.id)]);
         open(child.id);
       } else {
         await workspace(action, action === "task_resolve" ? { id, status: value } : { id });
-        if (action === "task_remove") setTasks(prev => prev.filter(t => t.id !== id));
+        if (action === "task_remove") {
+          drafts.delete(id);
+          setTasks(prev => prev.filter(t => t.id !== id));
+        }
       }
     } catch (e) {
       setError({ code: current.code, message: String(e) });
@@ -379,7 +411,7 @@ export function TaskCenter({ initialId = "", back }: { initialId?: string; back?
               </button>
             ))}
           </nav>
-          {current && <TaskDetail key={"task-" + current.id} task={current} tasks={tasks} byId={byId} disabled={disabled} run={run} open={open} />}
+          {current && <TaskDetail key={"task-" + current.id} task={current} tasks={tasks} byId={byId} disabled={disabled} run={run} open={open} drafts={drafts} />}
         </div>
       ) : !readError && (
         <div className="tc-empty" role="status">

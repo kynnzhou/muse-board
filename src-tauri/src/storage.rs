@@ -1130,6 +1130,7 @@ pub enum GroupReplyStatus {
   WaitingApproval,
   #[default]
   Done,
+  Cancelled,
   NeedsAuth,
   Error,
 }
