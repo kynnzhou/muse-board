@@ -120,7 +120,7 @@ Windows 原生测试先编译库测试程序，再使用 tests/windows-lib.ps1 �
 | 普通样式变化 | 18 | 2 |
 | 聊天流式输出 | 18 | 1 |
 
-本地回归覆盖十个隔离账号页无需手动切换即可审批、真实故障恢复、原生检查中断后的兜底、保留未发送草稿，以及 32 分钟模拟已连接待命期间不重复导航和刷新。持续空闲恢复另由 tests/muse-idle-recovery.mjs 覆盖，四个后台页面在网页定时器完全停用时仍由原生脉冲驱动恢复。另有三个原生 WKWebView 测试覆盖请求卡片、离屏唤醒和启动恢复。可使用 node tests/muse-approval-resources.mjs、node tests/muse-approval.mjs，以及 swift tests/muse-approval.swift、swift tests/muse-background.swift 和 swift tests/muse-startup.swift 复测。
+本地回归覆盖十个隔离账号页无需手动切换即可审批、模拟故障恢复、原生检查中断后的兜底、保留未发送草稿，以及 32 分钟模拟已连接待命期间不重复导航和刷新。持续空闲恢复另由 tests/muse-idle-recovery.mjs 覆盖，四个后台页面在网页定时器完全停用时仍由原生脉冲驱动恢复。另有四个原生 WKWebView 测试覆盖请求卡片、离屏唤醒、启动恢复和持续空闲恢复。可使用 node tests/muse-approval-resources.mjs、node tests/muse-approval.mjs、node tests/muse-idle-recovery.mjs，以及 swift tests/muse-approval.swift、swift tests/muse-background.swift、swift tests/muse-startup.swift 和 swift tests/muse-idle-recovery.swift 复测。这些测试使用本地模拟页面，真实账号的验证结果另行记录。
 
 上述数字衡量脚本扫描次数。真实登录时的 CPU、内存、GPU、功耗和服务端唤醒表现仍需在同一台 Mac 用相同账号数对照测量。
 
