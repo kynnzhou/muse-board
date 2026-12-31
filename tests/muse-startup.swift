@@ -25,7 +25,7 @@ final class StartupDelegate: NSObject, WKNavigationDelegate {
   var requested = false
   var checked = false
   func verify() {
-    if requested && checked { print("PASS WKWebView idle shield: remounted loading and idle panels, retained draft, requested one local reload after clearing it"); exit(0) }
+    if requested && checked { print("PASS WKWebView idle shield: remounted a loading panel, preserved healthy idle and draft, and requested one guarded local reload"); exit(0) }
   }
   func webView(_ page: WKWebView, decidePolicyFor action: WKNavigationAction,
                decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -63,17 +63,11 @@ final class StartupDelegate: NSObject, WKNavigationDelegate {
       if (moves !== 2 || steps !== 2) throw Error('mounted panel did not receive one nudge');
       now += 52000;
       window.__museBoardReview.pulse(true,false,true);
-      if (moves !== 2 || steps !== 2 || window.__museBoardReview.status !== 'holdDraft' ||
-          document.querySelector('textarea').value !== '草稿') throw Error('remount failed');
+      if (moves !== 2 || steps !== 2 || window.__museBoardReview.status !== 'waiting' ||
+          document.querySelector('textarea').value !== '草稿') throw Error('healthy panel should stay mounted');
       const parked = window.__museBoardReview;
-      const pulse = (dt, cooling = false) => { now += dt; parked.pulse(true,false,false,cooling); return parked.status; };
-      if (pulse(32000) !== 'holdDraft' || parked.recover(1, now+2000)) throw Error('draft lost');
-      document.querySelector('textarea').value = '';
-      if (pulse(4000,true) !== 'cooldown' || parked.recover(1,now+2000)) throw Error('cooldown missed');
-      if (pulse(4000) !== 'idleStalled') throw Error('idle recovery missing');
-      document.querySelector('header').innerText = '努力工作中';
-      if (parked.recover(1,now+2000)) throw Error('task started during recovery');
-      document.querySelector('textarea').value = '草稿';
+      const pulse = dt => { now += dt; parked.pulse(true,false,false); return parked.status; };
+      if (pulse(32000) !== 'waiting' || parked.recover(1, now+2000)) throw Error('idle draft protection');
       document.querySelector('header').innerText = '示例 已连接';
       pulse(4000);
       if (!parked.connected) throw Error('missing connection indicator');
@@ -81,10 +75,10 @@ final class StartupDelegate: NSObject, WKNavigationDelegate {
       document.querySelector('aside').insertAdjacentHTML('beforeend','<p id="age">已允许这项任务 · 1分钟前</p>');
       pulse(4000);
       document.getElementById('age').innerText = '已允许这项任务 · 2分钟前';
-      if (pulse(60000) !== 'holdDraft' || steps !== 3 || parked.connected) throw Error('idle shield remount');
-      pulse(4000);
-      if (pulse(32000) !== 'holdDraft' || steps !== 4 || parked.recover(1,now+2000) ||
-          document.querySelector('textarea').value !== '草稿') throw Error('idle draft protection');
+      for (const delta of [60000,32000,600000]) {
+        if (pulse(delta) !== 'waiting' || steps !== 2 || parked.connected || parked.recover(1,now+2000) ||
+            document.querySelector('textarea').value !== '草稿') throw Error('mounted idle panel should remain listening');
+      }
       document.querySelector('aside').innerHTML = initial;
       install({simple:true}, 2);
       const s = window.__museBoardReview;

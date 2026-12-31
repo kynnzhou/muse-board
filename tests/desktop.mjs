@@ -11,8 +11,8 @@ const browser = await chromium.launch({
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
   headless: true,
 });
-const page = await browser.newPage({ viewport: { width: 1360, height: 860 } });
-page.setDefaultTimeout(3000);
+const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1360, height: 860 } });
+page.setDefaultTimeout(process.env.CI ? 10000 : 3000);
 try {
   page.on("pageerror", (e) => console.error(e.message));
   await page.route("**/*", (route) => {
@@ -45,7 +45,7 @@ try {
       .getByRole("button", { name, exact: true })
       .click();
   const board = () => page.waitForSelector(".mb-panel");
-  await page.goto("http://mock.local/");
+  await page.goto("https://mock.local/");
   await board();
   await page.waitForTimeout(400);
   if (process.env.TEST_REVIEW) await testReview(page, click);
@@ -74,25 +74,88 @@ async function testDesktop(page, click, board) {
     await page.screenshot({ path: shots + "/win.png" });
     await page.setViewportSize({ width: 1360, height: 860 });
   }
+  // Classic navigation must preserve the same queue owner across page changes.
+  await page.evaluate(() => {
+    const api = window.__TAURI_INTERNALS__, original = api.invoke;
+    window.studioRequests = [];
+    api.invoke = async (cmd, args) => {
+      if (cmd === "board_workspace" && args.action === "studio_create") {
+        window.studioRequests.push(args.args.requestId);
+        return { ...args.args, id: args.args.requestId, accountId: "row-0", status: "done", assetIds: ["example"] };
+      }
+      if (cmd === "board_workspace" && args.action === "asset_list") return [];
+      return original(cmd, args);
+    };
+  });
+  const nav = name => page.locator(".mb-nav").getByRole("button", {name, exact: true}).click();
+  await nav("创作台");
+  await page.locator(".st-prompt").fill("模拟后台派发");
+  await click("加入队列");
+  await page.getByText("切换页面后，本批次会继续派发。").waitFor();
+  await nav("素材库");
+  await page.waitForFunction(() => window.studioRequests.length === 1, undefined, {timeout: 6000});
+  await nav("创作台");
+  await click("创作");
+  await page.locator(".st-prompt").fill("模拟离开时暂停");
+  await click("加入队列");
+  await page.getByLabel("离开创作台时暂停").check();
+  await nav("素材库");
+  await nav("创作台");
+  await page.getByRole("button", {name:"继续排队"}).waitFor();
+  assert.equal(await page.evaluate(() => window.studioRequests.length), 1);
+  await click("继续排队");
+  await page.waitForFunction(() => window.studioRequests.length === 2, undefined, {timeout: 6000});
+  assert.equal(await page.evaluate(() => new Set(window.studioRequests).size), 2);
+  await nav("任务工作台");
   await click("深色模式");
   await click("浅色模式");
+  const checkIcons = async () => {
+    for (const [label, icon] of [["账号管理", "users-round"], ["员工", "contact"]]) {
+      await page.locator(`.mb-links [aria-label="${label}"] .lucide-${icon}`).waitFor();
+    }
+  };
+  await checkIcons();
+  await click("切换侧栏");
+  await checkIcons();
+  await click("切换侧栏");
+  await page.setViewportSize({ width: 760, height: 800 });
+  await checkIcons();
+  await page.setViewportSize({ width: 1360, height: 860 });
   await click("账号管理");
   const toggle = page.getByRole("switch", { name: "使用浏览器" });
   await page.locator(".mb-row").first().click();
   assert.equal(await toggle.isChecked(), false);
   await toggle.click();
+  await click("取消");
+  assert.equal(await page.evaluate(() => window.approvalWrites?.length ?? 0), 0);
+  assert.equal(await toggle.isChecked(), false);
+  await toggle.click();
+  await click("确认开启");
   await page.waitForSelector(".mb-approval-toggle input:checked");
   assert.equal(await toggle.isChecked(), true);
   await page.getByText("本页已点击 2 次").waitFor();
   const simple = page.getByRole("switch", { name: "脚本模式 · 四种按钮" });
   await simple.click();
+  const grant = page.getByRole("dialog");
+  await grant.getByRole("button", { name: "取消" }).waitFor();
+  assert.match(await grant.innerText(), /Muse 1[\s\S]*当前及后续[\s\S]*上传/);
+  assert.equal(await grant.locator(":focus").innerText(), "取消");
+  await page.keyboard.press("Enter");
+  await grant.waitFor({ state: "hidden" });
+  assert.equal(await simple.isChecked(), false);
+  assert.equal(await page.evaluate(() => window.approvalWrites.length), 1);
+  await simple.click();
+  await click("确认开启");
   await toggle.waitFor({ state: "detached" });
+  assert.deepEqual(await page.evaluate(() => window.approvalWrites.map(w => [w.uuid, w.kind])),
+    [["row-0", "browser"], ["row-0", "simple"]]);
   assert.equal(await simple.isChecked(), true);
   await page.locator(".mb-row").nth(1).click();
   assert.equal(await simple.isChecked(), false);
   await page.locator(".mb-row").first().click();
   await simple.click();
   await toggle.waitFor();
+  await page.getByText("运行中的分项：使用浏览器").waitFor();
   assert.equal(await toggle.isChecked(), true);
   await page.locator(".mb-row").nth(1).click();
   assert.equal(await page.locator(".mb-review-status").count(), 0);
@@ -157,8 +220,34 @@ async function testDesktop(page, click, board) {
   await page.waitForSelector(".settings-modal-card");
   await page.waitForTimeout(400);
   await page.screenshot({ path: shots + "/settings.png" });
-  await page.keyboard.press("Escape");
+  const tab = id => page.locator(`[data-settings-tab="${id}"]`);
+  await tab("general").focus();
+  for (const [key, id] of [["ArrowDown", "appearance"], ["End", "network"], ["Home", "general"]]) {
+    await page.keyboard.press(key);
+    assert.equal(await page.locator('.settings-nav-item[tabindex="0"]:focus').getAttribute("data-settings-tab"), id);
+    assert.equal(await page.locator("#settings-panel").getAttribute("aria-labelledby"), `settings-tab-${id}`);
+  }
+  await page.keyboard.press("Tab");
+  assert.equal(await page.locator("#settings-panel :focus").count(), 1);
+  await page.evaluate(() => { window.confirms = 0; window.confirm = () => { window.confirms++; return false; }; });
+  await page.click("#modal-pick-download-directory");
+  await page.click("#settings-close-x-btn");
+  assert.equal(await page.evaluate(() => window.confirms), 1);
+  await tab("integrations").click();
+  await page.fill("#modal-bridge-port-input", "80");
+  await tab("general").click();
+  await page.click("#modal-confirm-btn");
+  assert.equal(await page.locator("#modal-bridge-port-input:focus").count(), 1);
+  assert.deepEqual(await page.evaluate(() => window.settingsWrites), []);
+  await page.fill("#modal-bridge-port-input", "19700");
+  await page.evaluate(() => { window.failBridge = true; });
+  await page.click("#modal-confirm-btn");
+  await page.locator("#modal-error-box").filter({ hasText: /已保存.*下载目录.*未保存.*浏览器伴侣/ }).waitFor();
+  await page.evaluate(() => { window.failBridge = false; });
+  await page.click("#modal-confirm-btn");
   await board();
+  assert.deepEqual(await page.evaluate(() => window.settingsWrites), ["update_app_settings", "update_browser_bridge_config", "update_browser_bridge_config"]);
+  assert.equal(await page.evaluate(() => window.confirms), 1);
   await click("账号管理");
   await page.locator(".mb-row").first().click();
   await click("打开 Muse 网页");
@@ -253,6 +342,22 @@ async function testReview(page, click) {
   });
   await page.locator(".composer-attach-file-name").filter({ hasText: "sticky.txt" }).waitFor();
   await blockedByDraft();
+  await input.fill("当前草稿");
+  const switchTopic = async id => {
+    await page.locator("#direct-topics-toggle-btn").click();
+    await page.locator(`[data-switch-topic-id="${id}"]`).click();
+    await page.waitForFunction(id => window.actions.at(-1)?.args.topicId === id, id);
+    await page.locator("#cue-direct-new-topic-btn:enabled").waitFor();
+  };
+  await switchTopic("earlier");
+  assert.equal(await input.inputValue(), "");
+  assert.equal(await page.locator(".composer-attach-tray").count(), 0);
+  await input.fill("另一条草稿");
+  await switchTopic("current");
+  assert.equal(await input.inputValue(), "当前草稿");
+  await page.locator(".composer-attach-file-name").filter({ hasText: "sticky.txt" }).waitFor();
+  await input.fill("");
+  await page.evaluate(() => { window.actions = []; });
   await page.locator('[data-remove-attach-idx="0"]').click();
   await page.locator(".composer-attach-tray").waitFor({ state: "detached" });
   await notify("muse-direct-review", "row-1", "earlier-review", "approval-b");

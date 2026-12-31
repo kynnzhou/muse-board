@@ -36,6 +36,28 @@ try {
   }
   const click = async (name) =>
     page.getByRole("button", { name, exact: true }).click();
+  const row = page.locator(".mb-row").first();
+  const drawer = page.locator('.mb-detail[role="dialog"]');
+  await row.press("Enter");
+  await drawer.locator(".mb-detail-head button:focus").waitFor();
+  for (const key of ["Shift+Tab", "Tab", "Tab"]) {
+    await page.keyboard.press(key);
+    assert.equal(await drawer.locator(":focus").count(), 1);
+  }
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(".mb-row:focus");
+  assert.ok(await row.evaluate(el => el === document.activeElement));
+  for (const close of ["收起详情", "切换详情"]) {
+    await row.press("Enter");
+    await drawer.waitFor();
+    await page.setViewportSize({ width: 1200, height: 800 });
+    await drawer.waitFor({ state: "detached" });
+    await click(close);
+    await page.setViewportSize({ width: 1050, height: 800 });
+    await row.focus();
+    assert.equal(await page.locator(".mb-detail,.mb-scrim").count(), 0);
+  }
+  await page.setViewportSize({ width: 320, height: 800 });
   await page.locator(".mb-row").last().click();
   await page.getByLabel("文档编辑 的任务").fill("窄屏任务");
   await page.keyboard.press("Escape");
@@ -84,6 +106,7 @@ try {
   await click("账号管理");
   await page.locator(".mb-row").filter({ hasText: "视频制作" }).click();
   await page.getByRole("switch", {name:"脚本模式 · 四种按钮"}).click();
+  await page.getByRole("button", { name: "确认开启" }).click();
   await page.waitForSelector('.mb-approval-toggle input:checked');
   await page.getByText(/已模拟点击/).first().waitFor();
   await page.mouse.move(700, 100);

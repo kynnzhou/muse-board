@@ -491,6 +491,7 @@ export type GroupReplyStatus =
   | "waiting_approval"
   | "done"
   | "needs_auth"
+  | "cancelled"
   | "error";
 
 export interface GroupSharedSkill {

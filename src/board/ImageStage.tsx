@@ -3,12 +3,18 @@ import { Maximize2, Minus, Plus, X, ChevronLeft, ChevronRight } from "lucide-rea
 import { AssetImage } from "./AssetImage";
 import { arrive, motionMode } from "./lakeMotion";
 import { text } from "./productionLanguage";
+import { panFraction, panLimits } from "./imagePan";
 
 type Picture = { id: string; name: string };
 type Props = { items: Picture[]; current: Picture; select(id:string): void; close?(): void };
 const fit = { x:0, y:0, scale:1 };
 export function ImageStage({ items, current, select, close }: Props) {
   const [view, setView] = useState(fit);
+  const viewport = useRef<HTMLDivElement>(null);
+  const [size, resize] = useState({ width: 0, height: 0 });
+  const [ratio, setRatio] = useState(0);
+  const limits = panLimits(size.width, size.height, ratio, view.scale);
+  const x = view.x * limits.x, y = view.y * limits.y;
   const [expanded, expand] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   const origin = useRef("");
@@ -23,7 +29,15 @@ export function ImageStage({ items, current, select, close }: Props) {
     arrive(node, origin.current, 210);
     return () => node.close();
   }, []);
-  useLayoutEffect(() => { setView(fit); drag.current = undefined; }, [current.id]);
+  useLayoutEffect(() => { setView(fit); setRatio(0); drag.current = undefined; }, [current.id]);
+  useLayoutEffect(() => {
+    const observer = new ResizeObserver(([entry]) => {
+      drag.current = undefined;
+      resize({ width: entry.contentRect.width, height: entry.contentRect.height });
+    });
+    observer.observe(viewport.current!);
+    return () => observer.disconnect();
+  }, []);
   function dismiss() {
     const node = dialog.current;
     if (!node || !close || closing.current) return;
@@ -40,7 +54,7 @@ export function ImageStage({ items, current, select, close }: Props) {
   function zoom(delta:number) {
     setView(v => {
       const scale = Math.max(1, Math.min(4, v.scale + delta));
-      return scale === 1 ? fit : { x:v.x * (scale-1)/(v.scale-1 || 1), y:v.y * (scale-1)/(v.scale-1 || 1), scale };
+      return scale === 1 ? fit : { ...v, scale };
     });
   }
   const stage = <div className="lake-viewer" onKeyDown={e => {
@@ -48,19 +62,21 @@ export function ImageStage({ items, current, select, close }: Props) {
     if (e.key === "+" || e.key === "-") zoom(e.key === "+" ? .25 : -.25);
     if (e.key === "0") setView(fit);
   }}>
-    <div className="lake-viewport" tabIndex={0} aria-label={current.name} data-zoomed={view.scale>1}
+    <div ref={viewport} className="lake-viewport" tabIndex={0} aria-label={current.name} data-zoomed={view.scale>1}
+      onLoadCapture={e => {
+        if (e.target instanceof HTMLImageElement) setRatio(e.target.naturalWidth / e.target.naturalHeight);
+      }}
       onDoubleClick={() => close ? setView(view.scale === 1 ? {...fit,scale:2} : fit) : expand(true)}
       onPointerDown={e => {
         if (view.scale <= 1 || e.button !== 0) return;
-        drag.current = {x:e.clientX-view.x,y:e.clientY-view.y};
+        drag.current = {x:e.clientX-x,y:e.clientY-y};
         e.currentTarget.setPointerCapture(e.pointerId);
       }} onLostPointerCapture={()=>{drag.current=undefined;}}
       onPointerMove={e => {
         if (!drag.current || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
-        const clamp = (n:number, size:number) => Math.sign(n) * Math.min(Math.abs(n),size*(view.scale-1)/2);
-        setView({...view,x:clamp(e.clientX-drag.current.x,e.currentTarget.clientWidth),y:clamp(e.clientY-drag.current.y,e.currentTarget.clientHeight)});
+        setView({ ...view, x: panFraction(e.clientX-drag.current.x, limits.x), y: panFraction(e.clientY-drag.current.y, limits.y) });
       }} onDragStart={e=>e.preventDefault()}>
-      <div style={{transform:'translate('+view.x+'px,'+view.y+'px) scale('+view.scale+')'}}>
+      <div style={{transform:'translate('+x+'px,'+y+'px) scale('+view.scale+')'}}>
         <AssetImage key={current.id} id={current.id} name={current.name} full/>
       </div>
     </div>

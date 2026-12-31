@@ -27,7 +27,11 @@ function mockBridge() {
     { ...sample, id: "two", code: "T-02", prompt: "撰写文案", status: "needs_review", createdAt: 2, result: { error: "连接中断" } },
     { ...sample, id: "three", code: "T-03", prompt: "生成视频", status: "running", createdAt: 3, result: {} },
     { id: "four", code: "G-04", kind: "group", status: "waiting_approval", groupId: "g1", createdAt: 4,
-      prompt: "集体评议", result: { replies: [{ sender_name: "策划", content: "标题待调整" }, { sender_name: "导演", content: "画面合格" }] } },
+      prompt: "集体评议", result: { replies: [
+        { sender_name: "美术", status: "done", media: [{ kind: "image", name: "海报.png", local_path: "/mock/海报.png" }] },
+        { sender_name: "策划", status: "error", error: "连接中断" },
+        { sender_name: "导演", status: "done", content: "画面合格" },
+      ] } },
     sample,
   ];
   window.calls = [];
@@ -42,6 +46,7 @@ function mockBridge() {
       if (action === "task_list") return structuredClone(window.tasks);
       const task = window.tasks.find(t => t.id === args.id);
       switch (action) {
+        case "task_isolated_approve": task.status = "running"; return true;
         case "task_cancel": task.status = "cancelled"; return true;
         case "task_resolve": task.status = args.status; return true;
         case "task_remove": window.tasks = window.tasks.filter(t => t !== task); return true;
@@ -65,7 +70,7 @@ test("TaskCenter with a simulated workspace", async t => {
     executablePath: process.env.CHROME_PATH, headless: true,
   });
   t.after(() => browser.close());
-  const page = await browser.newPage();
+  const page = await browser.newPage({ locale: "zh-CN" });
   page.setDefaultTimeout(4000);
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
@@ -92,9 +97,14 @@ test("TaskCenter with a simulated workspace", async t => {
       .filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className)), [], String(width));
   }
   await page.setViewportSize({ width: 1100, height: 780 });
+  await page.getByLabel("追问内容").fill("草稿 A");
+  await pick("T-02");
+  await page.getByLabel("补录任务结果").fill("草稿 B");
+  await pick("T-01");
+  assert.equal(await page.getByLabel("追问内容").inputValue(), "草稿 A");
   await query.fill("g-04");
   assert.equal(await list.getByRole("button").count(), 1);
-  assert.match(await detail.innerText(), /策划[\s\S]*标题待调整[\s\S]*导演[\s\S]*画面合格/);
+  assert.match(await detail.innerText(), /美术.*已完成.*海报.png.*mock.*策划.*失败.*连接中断.*导演.*已完成.*画面合格/s);
   assert.equal(await button("发送追问").count(), 0);
   await page.getByLabel("任务类型").selectOption("employee");
   await click("清除筛选");
@@ -104,6 +114,12 @@ test("TaskCenter with a simulated workspace", async t => {
   assert.equal(await button("发送追问").count(), 0);
   assert.equal(await button("移除记录").count(), 0);
   assert.deepEqual(await writes(), []);
+  assert.equal(await page.getByLabel("补录任务结果").inputValue(), "草稿 B");
+  await page.evaluate(() => { window.fail = "task_resolve"; });
+  await click("补录并完成");
+  await page.getByRole("alert").waitFor();
+  assert.equal(await page.getByLabel("补录任务结果").inputValue(), "草稿 B");
+  await page.getByLabel("补录任务结果").fill("");
   await page.evaluate(() => { window.fail = "task_resolve"; });
   await click("标记为失败");
   await page.getByRole("alert").waitFor();
@@ -145,6 +161,7 @@ test("TaskCenter with a simulated workspace", async t => {
   assert.equal(replies[0].args.id, "one");
   assert.equal(replies[0].args.message, "深色");
   await detail.getByRole("button", { name: /T-01/ }).click();
+  assert.equal(await page.getByLabel("追问内容").inputValue(), "");
   await detail.getByRole("button", { name: /C-5/ }).click();
   await page.evaluate(() => { window.fail = "task_list"; });
   await click("刷新");
@@ -177,6 +194,39 @@ test("TaskCenter with a simulated workspace", async t => {
   assert.deepEqual(errors, []);
 });
 
+test("polling cannot retarget a filtered isolated approval", async t => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH,
+    channel: process.env.CHROME_PATH ? undefined : "msedge" });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ locale: "zh-CN" });
+  await page.setContent('<div class="mb-panel"></div>');
+  await page.evaluate(mockBridge);
+  await page.evaluate(() => {
+    window.tasks = ["A", "B"].map((id, i) => ({ id, prompt: `审批${id}`, code: id,
+      kind: "isolated", isolated: true, createdAt: 100 - i, status: "waiting_approval",
+      approval: { approvalId: id, summary: id, options: [{ decision: "once", label: "允许一次" }] },
+    }));
+  });
+  await page.addScriptTag({ content: outputFiles.find(f => f.path.endsWith(".js")).text });
+  await page.locator(".tc-detail").waitFor();
+  await page.getByLabel("任务状态").selectOption("waiting_approval");
+  await page.locator(".tc-detail").getByText("审批A").first().waitFor();
+  await page.evaluate(() => {
+    window.tasks.find(t => t.id === "A").status = "done";
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.getByText(/任务状态已变化/).waitFor();
+  assert.match(await page.getByRole("status").innerText(), /审批A/);
+  assert.equal(await page.locator('.tc-list [aria-current=true],.tc-options button').count(), 0);
+  await page.getByLabel("搜索任务").fill("no-match");
+  await page.getByRole("button", { name: "清除筛选" }).click();
+  assert.equal(await page.locator('.tc-list [aria-current=true],.tc-options button').count(), 0);
+  await page.locator(".tc-list").getByText("审批B").click();
+  await page.getByText("允许一次").click();
+  assert.deepEqual(await page.evaluate(() => window.calls.filter(c => c.action === "task_isolated_approve").map(c => c.args)),
+    [{ id: "B", approvalId: "B", decision: "once" }]);
+});
+
 test("large task lists keep selection and search across pages", async t => {
   const browser = await chromium.launch({
     channel: process.env.CHROME_PATH ? undefined : "msedge",
@@ -184,7 +234,7 @@ test("large task lists keep selection and search across pages", async t => {
   });
   t.after(() => browser.close());
   for (const size of [1000, 10000]) {
-    const page = await browser.newPage();
+    const page = await browser.newPage({ locale: "zh-CN" });
     await page.setContent('<div class="mb-panel"></div>');
     await page.evaluate(mockBridge);
     await page.evaluate(n => {
@@ -235,4 +285,38 @@ test("large task lists keep selection and search across pages", async t => {
     }
     await page.close();
   }
+});
+
+test("a press started on one approval cannot release on its replacement", async t => {
+  const browser = await chromium.launch({
+    channel: process.env.CHROME_PATH ? undefined : "msedge",
+    executablePath: process.env.CHROME_PATH, headless: true,
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ locale: "zh-CN" });
+  page.setDefaultTimeout(5000);
+  await page.setContent('<div class="mb-panel"></div>');
+  await page.evaluate(mockBridge);
+  await page.evaluate(() => {
+    window.tasks = [{ id: "A", prompt: "审批任务", code: "A", kind: "isolated", isolated: true,
+      createdAt: 100, status: "waiting_approval", approval: { approvalId: "first", summary: "操作甲",
+        options: [{ decision: "once", label: "允许一次" }] } }];
+  });
+  await page.addScriptTag({ content: outputFiles.find(f => f.path.endsWith(".js")).text });
+  const button = page.getByText("允许一次");
+  await button.hover();
+  await page.mouse.down();
+  await page.evaluate(() => {
+    Object.assign(window.tasks[0].approval, { approvalId: "second", summary: "操作乙" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.getByText(/任务状态已变化/).waitFor();
+  await page.mouse.up();
+  const writes = () => page.evaluate(() => window.calls.filter(c => c.action !== "task_list"));
+  assert.deepEqual(await writes(), []);
+  assert.equal(await button.count(), 0);
+  await page.locator(".tc-list button").click();
+  await page.getByText("操作乙").waitFor();
+  await button.click();
+  assert.deepEqual(await writes(), [{ action: "task_isolated_approve", args: { id: "A", approvalId: "second", decision: "once" } }]);
 });

@@ -4005,11 +4005,11 @@ impl SessionManager {
               let media_merged = Self::merge_message_media_sync_blobs(existing_msg, &message);
               let existing_terminal = matches!(
                 existing_msg.status,
-                GroupReplyStatus::Done | GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+                GroupReplyStatus::Done | GroupReplyStatus::Cancelled | GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
               );
               let incoming_terminal = matches!(
                 message.status,
-                GroupReplyStatus::Done | GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+                GroupReplyStatus::Done | GroupReplyStatus::Cancelled | GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
               );
               let should_update = if existing_terminal && !incoming_terminal {
                 false

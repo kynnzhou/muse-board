@@ -29,6 +29,34 @@ async function start(html, url='https://muse.ai/') {
 const apply = (page,config,n) => page.evaluate('('+watcher+')('+JSON.stringify(config)+','+n+')');
 const check = async (page,want) => assert.deepEqual(await page.evaluate(()=>window.clicks),want);
 try {
+  // The generic watcher has always been disabled for consent on Muse. It
+  // must also stay free of observers and timers when the global flag is on.
+  for (const [url, expected] of [['https://muse.ai/',0],['https://www.museai.com/',0],['https://other.invalid/',1]]) {
+    const scheduler = await start('',url);
+    const result = await scheduler.evaluate(script=>{
+      window.__maamAutoApprove = false;
+      window.__maamSyncAutoApproveWatcher();
+      window.__maamAutoApproveWatcher = false;
+      window.__maamAutoApprove = true;
+      let observers=0, intervals=0;
+      const Observer = window.MutationObserver, interval = window.setInterval;
+      window.MutationObserver = class extends Observer { constructor(fn) { super(fn); observers++; } };
+      window.setInterval = (...args) => { intervals++; return interval(...args); };
+      try {
+        window.eval(script);
+        window.__maamSyncAutoApproveWatcher();
+        return [observers, intervals, window.__maamIsDangerText('确认支付')];
+      } finally {
+        window.__maamAutoApprove = false;
+        window.__maamSyncAutoApproveWatcher();
+        window.MutationObserver = Observer;
+        window.setInterval = interval;
+      }
+    },generic);
+    assert.deepEqual(result,[expected,expected,true],url);
+    await scheduler.close();
+  }
+  console.log('PASS no generic approval observer or timer on Muse; generic path and danger helper retained');
   // Model the disclosure controls in Muse's pending sidebar, including bidi-isolated names.
   const heading = '为\u2068示例\u2069使用你已登录的浏览器？';
   const summary = 'Demo wants to start a signed-in browser task. 此任务来自 Muse 后台工作。';
@@ -257,7 +285,7 @@ try {
   assert.equal(await tick(remount,12000),'opening');
   await tick(remount,4000);
   assert.equal(await tick(remount,4000),'waiting');
-  assert.equal(await tick(remount,60000),'holdDraft');
+  assert.equal(await tick(remount,60000),'waiting');
   assert.equal(await requestStartup(remount),false);
   assert.equal(await remount.locator('textarea').inputValue(),'尚未发出');
   await check(remount,[[undefined,''],[undefined,'']]);
@@ -313,8 +341,8 @@ try {
     await clocks.locator('p').nth(n-1).evaluate((el,i)=>el.textContent=el.textContent.replace('刚刚',i+'分钟前'),n);
     await runtimePulse(clocks,12000);
   }
-  assert.equal(await clocks.evaluate(()=>window.__museBoardReview.status),'idleCheck');
-  assert.equal(await runtimePulse(clocks,32000),'idleStalled');
+  assert.equal(await clocks.evaluate(()=>window.__museBoardReview.status),'waiting');
+  assert.equal(await runtimePulse(clocks,32000),'waiting');
   await clocks.locator('p').first().evaluate(el=>el.textContent='新请求 · 1分钟前');
   assert.equal(await runtimeReload(clocks),false);
   await clocks.close();
@@ -323,8 +351,8 @@ try {
   await fakeTime(wrapped);
   await apply(wrapped,all,1);
   await runtimePulse(wrapped,0);
-  assert.equal(await runtimePulse(wrapped,60000),'idleCheck');
-  assert.equal(await runtimePulse(wrapped,32000),'idleStalled');
+  assert.equal(await runtimePulse(wrapped,60000),'waiting');
+  assert.equal(await runtimePulse(wrapped,32000),'waiting');
   await wrapped.locator('section').evaluate(el=>el.setAttribute('role','log'));
   assert.equal(await runtimeReload(wrapped),false);
   await wrapped.close();
@@ -417,80 +445,33 @@ try {
   assert.deepEqual(await sample('checkingConnection'),['checkingConnection',true]);
   await runtime.locator('header').evaluate(el=>el.textContent='示例 空闲中');
   assert.deepEqual(await sample(''),['idleWatching',false]);
-  assert.deepEqual(await sample('',60000,false),['idleCheck',false]);
+  assert.deepEqual(await sample('',60000,false),['idleWatching',false]);
   await check(runtime,[]);
+  // A real panel failure still reports the specific reasons that block a reload.
+  await runtime.locator('#content').evaluate(el=>el.replaceChildren());
+  assert.deepEqual(await sample(''),['loadingPanel',false]);
   await runtime.locator('main').evaluate(el=>el.innerHTML='<textarea>草稿</textarea><progress></progress>');
-  assert.deepEqual(await sample(''),['holdDraft',false]);
-  await check(runtime,[]);
+  assert.deepEqual(await sample('',32000),['holdDraft',false]);
+  assert.equal(await runtimeReload(runtime),false);
   await runtime.locator('main').evaluate(el=>el.innerHTML='<button>停止生成</button>');
   assert.deepEqual(await sample('checkingConnection'),['holdTask',false]);
-  await check(runtime,[]);
-  await runtime.locator('main').evaluate(el=>el.replaceChildren());
-  assert.deepEqual(await sample(''),['idleCheck',false]);
-  await check(runtime,[[undefined,'']]);
+  assert.equal(await runtimeReload(runtime),false);
   await runtime.close();
-  const idle = await start(readyPanel);
-  await fakeTime(idle);
-  await apply(idle,all,1);
-  assert.equal(await runtimePulse(idle,0,false),'waiting');
-  assert.equal(await runtimePulse(idle,120000,false),'waiting');
-  assert.equal(await runtimePulse(idle,4000),'waiting');
-  assert.equal(await runtimePulse(idle,60000),'idleCheck');
-  assert.equal(await runtimeReload(idle),false);
-  await idle.locator('#content').evaluate(el=>el.insertAdjacentHTML('beforeend','<p>有新记录</p>'));
-  assert.equal(await runtimePulse(idle,32000),'waiting');
-  assert.equal(await runtimePulse(idle,60000),'idleCheck');
-  assert.equal(await runtimePulse(idle,32000,true,true),'cooldown');
-  assert.equal(await runtimeReload(idle),false);
-  assert.equal(await runtimePulse(idle,4000),'idleStalled');
-  assert.equal(await runtimeReload(idle,true),false);
-  for (const html of ['<textarea>未发送</textarea>','<div data-uploading="true"></div>',
-    '<button>停止生成</button>', '<dialog open></dialog>', '<div data-request-id="now" data-status="pending">待处理</div>',
-    '<button>允许一次</button>', '<progress></progress>']) {
-    await idle.locator('main').evaluate((el,html)=>el.innerHTML=html,html);
-    assert.equal(await runtimeReload(idle),false,html);
-  }
-  await idle.locator('main').evaluate(el=>el.replaceChildren());
-  await idle.locator('header span').last().evaluate(el=>el.textContent='努力工作中');
-  assert.equal(await runtimeReload(idle),false);
-  assert.equal(await runtimePulse(idle,4000),'waiting');
-  await idle.locator('header span').last().evaluate(el=>el.textContent='空闲中');
-  assert.equal(await runtimePulse(idle,4000),'waiting');
-  assert.equal(await runtimePulse(idle,60000),'idleCheck');
-  assert.equal(await runtimePulse(idle,32000),'idleStalled');
-  assert.equal(await runtimePulse(idle,0,false),'waiting');
-  assert.equal(await runtimeReload(idle),false);
-  await runtimePulse(idle,4000);
-  await runtimePulse(idle,60000);
-  assert.equal(await runtimePulse(idle,32000),'idleStalled');
-  const idleLoaded=idle.waitForEvent('load');
-  await runtimeReload(idle);
-  await idleLoaded;
-  await idle.close();
-  // An idle account can have a healthy shield, a stale history timestamp and
-  // a real unsent message. Only the side panel may be remounted in that case.
+  // Completed history and an unsent message may coexist for hours without
+  // creating a reload or clicking either tab.
   const draftPage = await start(readyPanel.replace('<span>示例</span><span>空闲中</span>', '示例 空闲中')
     .replace('</h3>', '</h3><p id="age">已允许 · 1分钟前</p>') + '<textarea>保留这段草稿</textarea>');
   await fakeTime(draftPage);
-  await draftPage.evaluate(()=>{
-    for (const btn of document.querySelectorAll('nav button')) btn.onclick=()=>{
-      for(const b of document.querySelectorAll('nav button')) b.setAttribute('aria-pressed',String(b===btn));
-    };
-  });
   await apply(draftPage,all,1);
   assert.equal(await runtimePulse(draftPage,0),'waiting');
   await draftPage.locator('#age').evaluate(el=>el.textContent='已允许 · 2分钟前');
-  assert.equal(await runtimePulse(draftPage,60000),'holdDraft');
-  assert.equal(await runtimeReload(draftPage),false);
-  await runtimePulse(draftPage,32000);
-  await runtimePulse(draftPage,4000);
-  await runtimePulse(draftPage,4000);
-  await check(draftPage,[[undefined,''],[undefined,'']]);
+  for (const ms of [60000,32000,4000,600000]) {
+    assert.equal(await runtimePulse(draftPage,ms),'waiting');
+    assert.equal(await runtimeReload(draftPage),false);
+  }
+  await check(draftPage,[]);
   assert.equal(await draftPage.locator('button[aria-label="批准"]').getAttribute('aria-pressed'),'true');
   assert.equal(await draftPage.locator('textarea').inputValue(),'保留这段草稿');
-  assert.equal(await runtimeReload(draftPage),false);
-  for(const ms of [60000,32000,4000]) await runtimePulse(draftPage,ms);
-  await check(draftPage,[[undefined,''],[undefined,'']]);
   await draftPage.close();
   const busySidebar = await start(emptyPanel + '<div aria-label="正在加载旁聊" aria-busy="true"><div role="progressbar"></div></div>' +
     '<div aria-label="正在加载状态详情" aria-busy="true"></div><main></main>');
@@ -514,7 +495,7 @@ try {
   await requestStartup(busySidebar);
   await sidebarLoaded;
   await busySidebar.close();
-  console.log('PASS combined idle label, relative time, draft-safe panel retry, passive sidebar and real busy guards');
+  console.log('PASS combined idle label, preserved draft, passive sidebar and real busy guards');
   // Both the selected and the parked account can show a stalled status skeleton
   // and a historical file preview. Neither is an upload or an active reply.
   const skeleton = '<div aria-label="正在加载状态详情" aria-busy="true"></div>';
@@ -589,12 +570,51 @@ try {
   await visibleLoaded;
   await stuck.close();
   console.log('PASS idle shield with history previews, selected account fallback, guards and late content');
-  const frozen = await start('<aside><header>空闲中</header>'+tabs+'<div>动态</div></aside>');
+  // A heading may arrive before the rest of the panel. A visible loader
+  // alongside it is evidence of a fault even after long healthy standby.
+  const partial = await start(readyPanel);
+  await fakeTime(partial);
+  await apply(partial,all,1);
+  for (const ms of [0,120000]) assert.equal(await runtimePulse(partial,ms),'waiting');
+  await partial.locator('#content').evaluate((el,html)=>el.insertAdjacentHTML('beforeend',html),skeleton);
+  assert.equal(await runtimePulse(partial,4000),'waiting');
+  assert.equal(await runtimePulse(partial,60000),'idleCheck');
+  assert.equal(await runtimeReload(partial),false);
+  assert.equal(await runtimePulse(partial,32000),'idleStalled');
+  // Removing the loader between a native status report and the callback
+  // must veto a pending reload even when visible text has not changed.
+  await partial.locator('[aria-label="正在加载状态详情"]').evaluate(el=>el.remove());
+  assert.equal(await runtimeReload(partial),false);
+  assert.equal(await runtimePulse(partial,4000),'waiting');
+  await partial.locator('#content').evaluate((el,html)=>el.insertAdjacentHTML('beforeend',html),skeleton);
+  assert.equal(await runtimePulse(partial,4000),'waiting');
+  assert.equal(await runtimePulse(partial,60000),'idleCheck');
+  assert.equal(await runtimePulse(partial,32000),'idleStalled');
+  const partialLoaded = partial.waitForEvent('load');
+  await runtimeReload(partial);
+  await partialLoaded;
+  await partial.close();
+  console.log('PASS partial panel after healthy standby, late loader removal and guarded reload');
+  const frozen = await start('<aside><header>空闲中</header>'+tabs+'<div>动态</div></aside><main></main>');
   await fakeTime(frozen);
   await apply(frozen,all,1);
   for (const ms of [0,12000,12000,4000,60000,32000]) await runtimePulse(frozen,ms);
   assert.equal(await runtimePulse(frozen,4000),'idleStalled');
   assert.equal(await frozen.evaluate(()=>clicks.length),3);
+  assert.equal(await runtimeReload(frozen,true),false);
+  assert.equal(await runtimePulse(frozen,4000,true,true),'cooldown');
+  assert.equal(await runtimeReload(frozen),false);
+  assert.equal(await runtimePulse(frozen,4000),'idleStalled');
+  for (const html of ['<textarea>未发送</textarea>','<div data-uploading="true"></div>',
+    '<button>停止生成</button>', '<dialog open></dialog>', '<div data-request-id="now" data-status="pending">待处理</div>',
+    '<button>允许一次</button>', '<progress></progress>']) {
+    await frozen.locator('main').evaluate((el,html)=>el.innerHTML=html,html);
+    assert.equal(await runtimeReload(frozen),false,html);
+  }
+  await frozen.locator('main').evaluate(el=>el.replaceChildren());
+  await frozen.locator('header').evaluate(el=>el.textContent='努力工作中');
+  assert.equal(await runtimeReload(frozen),false);
+  await frozen.locator('header').evaluate(el=>el.textContent='空闲中');
   const unfreeze = frozen.waitForEvent('load');
   await runtimeReload(frozen);
   await unfreeze;
@@ -623,7 +643,7 @@ try {
   assert.equal(await runtimeReload(again),false);
   assert.equal(await runtimePulse(again,4000),'holdTask');
   await again.close();
-  console.log('PASS runtime panel loss, stale idle history, active/foreground guards, late data, cooldown, reinjection');
+  console.log('PASS runtime panel loss, unresponsive Activity switcher, active/foreground guards, late data, cooldown, reinjection');
   const roleTabs = await start('<aside>'+tabs.replaceAll('aria-pressed','role="tab" aria-selected').replaceAll('aria-label','title')+'</aside>');
   await roleTabs.evaluate(()=>{window.time=Date.now();Date.now=()=>window.time;});
   await apply(roleTabs,all,1);

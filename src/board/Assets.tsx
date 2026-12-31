@@ -93,7 +93,9 @@ export function Assets({ initialId = "", create }: { initialId?: string; create?
   const [view, setView] = useState<"all" | "favorites" | "trash">("all");
   const [filters, setFilters] = useState({ ...empty, query: initialId });
   const [revision, refresh] = useState(0);
+  const [attempt, retry] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [preview, setPreview] = useState<{ id: string; url: string }>();
   const [expanded, expand] = useState("");
@@ -107,11 +109,11 @@ export function Assets({ initialId = "", create }: { initialId?: string; create?
     setError("");
     setPreview(undefined);
     call<Asset[]>(revision ? "asset_rescan" : "asset_list", { trashed: trash, details: true })
-      .then((rows) => { if (active) setItems(rows); })
-      .catch(() => { if (active) { setItems([]); setError("读取归档列表失败，请刷新重试。"); } })
+      .then((rows) => { if (active) { setItems(rows); setLoadFailed(false); } })
+      .catch(() => { if (active) { setItems([]); setLoadFailed(true); } })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [revision, trash]);
+  }, [revision, trash, attempt]);
 
   async function run(action: string, asset?: Asset) {
     if (disabled) return;
@@ -265,8 +267,10 @@ export function Assets({ initialId = "", create }: { initialId?: string; create?
         <input type="date" aria-label={text("归档日期", "Archive date")} value={day} onChange={(e) => setFilters({ ...filters, day: e.target.value })} />
         <Button variant="link" onClick={() => setFilters(empty)}>{text("清空筛选", "Clear filters")}</Button>
       </div>
+      {loadFailed && !loading ? <p role="alert">{productionMessage("读取归档列表失败")}
+        <Button disabled={disabled} onClick={() => retry(n => n + 1)}>{text("重试", "Retry")}</Button></p> :
       <p className={loading && create ? "lake-loading" : undefined} role="status">{loading ? t("加载中…") : productionMessage(notice) || text(visible.length + " 件素材", visible.length === 1 ? "1 asset" : visible.length + " assets") + " · " +
-        (trash ? text("回收期间不能作为参考图使用。", "Restore before using as a reference.") : t("原件保存在本机，清理会话缓存后仍可打开。"))}</p>
+        (trash ? text("回收期间不能作为参考图使用。", "Restore before using as a reference.") : t("原件保存在本机，清理会话缓存后仍可打开。"))}</p>}
       {create && !!removed.length && <div className="mb-asset-filters"><Button disabled={disabled} onClick={undo}><RotateCcw/>{text("撤销移入回收站", "Undo move to trash")} · {removed.length}</Button></div>}
       {!!selection.length && <div className="mb-asset-filters lake-selection"><b>{text("已选", "Selected")} · {selection.length}</b>
         {!trash && <Button disabled={disabled || selection.some(a=>a.missing)} onClick={()=>bulk("asset_export")}>{text("批量导出", "Export selected")}</Button>}
@@ -281,7 +285,7 @@ export function Assets({ initialId = "", create }: { initialId?: string; create?
         <Button disabled={disabled || page+1>=pages} onClick={()=>setPage(page+1)}>{text("下一页","Next")}</Button>
       </div>}
       {error && <p role="alert">{productionMessage(error)}</p>}
-      {!loading && (visible.length ? (
+      {!loading && !loadFailed && (visible.length ? (
         <ul key={page} className={grid ? "lake-gallery" : ""} aria-label={t("附件归档")}>
           {[...groups].slice(page*pageSize, (page+1)*pageSize).map(([key, clips]) => (expanded === key ? clips : clips.slice(0, 1)).map((asset, index) => {
             const { id, missing, favorite } = asset;
