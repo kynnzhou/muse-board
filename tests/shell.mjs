@@ -86,7 +86,7 @@ try {
     /叠号|ldjx7|赞助|福利|抽奖|点击打开会话|号同IP/i,
   );
   for (const status of [
-    "后台监听中",
+    "审批监听中",
     "本页已点击 2 次",
     "手动审批",
     "需人工核对",
@@ -128,6 +128,14 @@ try {
   await layoutOK();
   await page.locator("#desktop-search-input").focus();
   for (const [status, label, hint] of [
+    ["standby", "待命休眠", "3 分钟"],
+    ["standbyLoaded", "待命待回收", "停止自动唤醒"],
+    ["discoveryUnknown", "待办状态未知", "失败后退避"],
+    ["demandApproval", "待审批激活中", "已有授权"],
+    ["completionUnknown", "等待确认结束", "保留页面"],
+    ["taskSettling", "任务收尾中", "安静 3 分钟"],
+    ["recoveryExhausted", "恢复已暂停", "3 次"],
+    ["foregroundIdle", "前台空闲", "不主动唤醒"],
     ["idleWatching", "空闲待唤醒", "8 秒"],
     ["idleCheck", "空闲唤醒中", "30 秒"],
     ["idleStalled", "空闲等待刷新", "错峰刷新"],

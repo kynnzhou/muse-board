@@ -1,6 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export const reviewMessages: Record<string, string> = {
+  taskRunning: "检测到任务仍在执行，保留网页，不会因长时间没有新回复而休眠",
+  recoveryExhausted: "本轮已尝试 3 次刷新仍未确认恢复，停止自动唤醒和刷新。请检查网络或重新登录，审批监听仍保留",
+  standby: "待命休眠，网页已释放。每约 3 分钟只读检查待审批，有任务时按需激活。不保证发现所有官方互联任务",
+  standbyLoaded: "无已知任务，停止自动唤醒和刷新。安全检查通过并连续安静 3 分钟后释放后台网页",
+  discoveryUnknown: "待办检查尚未成功或连接不可用。当前状态未知，失败后退避重试，不把失败当作没有任务",
+  demandApproval: "发现待审批请求，正在按需连接账号。仅按已有授权规则处理",
+  completionUnknown: "已激活，但任务结束尚未确认。继续保留页面，避免中断长任务或子任务",
+  taskSettling: "任务正在执行或收尾。确认无运行任务、审批、草稿和上传并连续安静 3 分钟后休眠",
+  pageConnected: "当前页面显示已连接，无已知任务，不主动唤醒或刷新",
+  foregroundIdle: "当前页面显示空闲，无法据此确认服务端连接。无已知任务时不主动唤醒或刷新，当前输入受到保护",
   starting: "正在检查审核卡…",
   absent: "正在连接后台网页…",
   login: "请先登录此账号",
@@ -49,7 +59,17 @@ export const reviewMessages: Record<string, string> = {
 };
 
 const labels: Record<string, [string, string]> = {
-  waiting: ["后台监听中", "ok"],
+  taskRunning: ["任务执行中", ""],
+  recoveryExhausted: ["恢复已暂停", "warn"],
+  standby: ["待命休眠", ""],
+  standbyLoaded: ["待命待回收", ""],
+  discoveryUnknown: ["待办状态未知", "warn"],
+  demandApproval: ["待审批激活中", ""],
+  completionUnknown: ["等待确认结束", "warn"],
+  taskSettling: ["任务收尾中", ""],
+  pageConnected: ["页面已连接", "ok"],
+  foregroundIdle: ["前台空闲", ""],
+  waiting: ["审批监听中", ""],
   submitted: ["已点击", "ok"],
   manual: ["需人工核对", "warn"],
   manualPayment: ["含支付词，需核对", "warn"],

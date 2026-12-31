@@ -9689,6 +9689,78 @@ pub async fn resolve_approval_and_resume(
   .await
 }
 
+// Discovery never submits approval decisions or sends a chat message. Failed
+// or unrecognized responses remain unknown, including HTTP-200 error objects.
+pub(crate) async fn discover_pending_approvals(
+  proxy_url: Option<&url::Url>, cookie_header: &str,
+) -> Result<bool, String> {
+  if cookie_header.trim().is_empty() { return Err("muse_discovery_needs_auth".into()); }
+  let client = build_protocol_http_client(proxy_url, 15)?;
+  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(c) => c,
+    _ => return Err("muse_discovery_unavailable".into()),
+  };
+  let (status, value) = conn.unary_json(
+    SERVICE_SENTINEL, "GET", "/approvals", &[], Duration::from_secs(8),
+  ).await.map_err(|_| "muse_discovery_unavailable".to_string())?;
+  if !(200..300).contains(&status) { return Err("muse_discovery_http_error".into()); }
+  discovery_has_pending(&value)
+}
+
+fn discovery_has_pending(value: &Value) -> Result<bool, String> {
+  fn containers<'a>(value: &'a Value, out: &mut Vec<&'a Value>, depth: usize) {
+    if depth > 3 { return; }
+    out.push(value);
+    for key in ["data", "result"] {
+      if let Some(inner) = value.get(key) { containers(inner, out, depth + 1); }
+    }
+  }
+  let mut nodes = Vec::new();
+  containers(value, &mut nodes, 0);
+  let mut recognized = false;
+  let mut pending = false;
+  for node in nodes {
+    if node.get("error").is_some_and(|e| !e.is_null()) || node.get("success") == Some(&Value::Bool(false)) {
+      return Err("muse_discovery_invalid_response".into());
+    }
+    let mut lists = Vec::new();
+    if let Some(list) = node.as_array() { lists.push(list); }
+    for key in ["pending_approvals", "pending", "approvals", "pending_reviews", "reviews", "task_approvals", "tasks", "items"] {
+      if let Some(list) = node.get(key).and_then(Value::as_array) { lists.push(list); }
+    }
+    for list in lists {
+      recognized = true;
+      // Missing identifiers must not hide an unresolved request from discovery.
+      pending |= list.iter().any(|raw| {
+        let item = raw.get("approval").filter(|v| v.is_object()).unwrap_or(raw);
+        let status = item.get("status").or_else(|| raw.get("status")).and_then(Value::as_str).unwrap_or("");
+        !is_muse_terminal_approval_status(&status.trim().to_ascii_lowercase())
+      });
+    }
+  }
+  if recognized { Ok(pending) } else { Err("muse_discovery_unknown_schema".into()) }
+}
+
+#[cfg(test)]
+mod demand_discovery_tests {
+  use super::*;
+  #[test]
+  fn only_recognized_empty_or_terminal_lists_are_clear() {
+    for value in [serde_json::json!([]), serde_json::json!({"data":{"approvals":[]}}),
+      serde_json::json!({"result":{"data":{"items":[{"status":"approved"}]}}})] {
+      assert_eq!(discovery_has_pending(&value), Ok(false));
+    }
+    for value in [serde_json::json!({}), serde_json::json!(null),
+      serde_json::json!({"error":"offline"}), serde_json::json!({"success":false,"approvals":[]})] {
+      assert!(discovery_has_pending(&value).is_err());
+    }
+    for value in [serde_json::json!([{}]), serde_json::json!({"approvals":[{"id":"one","status":"pending"}]}),
+      serde_json::json!({"data":{"items":[{"approval":{"status":"unknown"}}]}})] {
+      assert_eq!(discovery_has_pending(&value), Ok(true));
+    }
+  }
+}
+
 pub async fn poll_and_decide_pending_approvals<F>(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,

@@ -102,6 +102,10 @@ mod project_review;
 mod media_cache;
 mod notes_desktop_tools;
 mod webview_lifecycle;
+#[cfg(desktop)]
+mod muse_demand;
+#[cfg(desktop)]
+use muse_demand::MuseDemand;
 
 #[cfg(test)]
 mod tests;
@@ -512,6 +516,8 @@ pub(crate) struct InnerState {
   #[cfg(desktop)]
   in_flight_group_members: HashMap<AccountKey, usize>,
   recent_muse_activity_ms: HashMap<AccountKey, u64>,
+  #[cfg(desktop)]
+  muse_demand: HashMap<AccountKey, MuseDemand>,
   group_context_synced: HashMap<(String, AccountKey), (u64, u64)>,
   group_member_context_ids: HashMap<(String, AccountKey), HashSet<String>>,
   group_member_locks: HashMap<AccountKey, Arc<tokio::sync::Mutex<()>>>,
@@ -1114,7 +1120,7 @@ impl ReviewRecovery {
       }
       _ => return None,
     };
-    (now >= self.reload_after).then_some(startup)
+    (self.attempts < 3 && now >= self.reload_after).then_some(startup)
   }
 
   // Even a true callback only means reload() was called. It can be cancelled,
@@ -1158,7 +1164,7 @@ impl ReviewRecovery {
 
   fn phase(&self, now: u64) -> &'static str {
     if self.attempts == 0 { return ""; }
-    if self.attempts >= 3 && now < self.reload_after { return "cooldown"; }
+    if self.attempts >= 3 { return "recoveryExhausted"; }
     if self.requested_document.is_some() && now < self.reload_after { return "verifyingReload"; }
     "checkingConnection"
   }
@@ -1238,6 +1244,8 @@ pub struct SessionManager {
   ui_zoom_percent: AtomicU16,
   protocol_capture: AtomicBool,
   main_window_focused: AtomicBool,
+  #[cfg(desktop)]
+  muse_demand_notify: tokio::sync::Notify,
   ui_english: AtomicBool,
   notification_seq: std::sync::atomic::AtomicI32,
   notification_targets: std::sync::Mutex<HashMap<i32, NotificationClickTarget>>,
@@ -1420,6 +1428,8 @@ impl SessionManager {
       auto_approve: AtomicBool::new(initial_auto_approve),
       ui_zoom_percent: AtomicU16::new(initial_ui_zoom),
       protocol_capture: AtomicBool::new(false),
+      #[cfg(desktop)]
+      muse_demand_notify: tokio::sync::Notify::new(),
       main_window_focused: AtomicBool::new(true),
       ui_english: AtomicBool::new(false),
       notification_seq: std::sync::atomic::AtomicI32::new(100),
@@ -1484,6 +1494,8 @@ impl SessionManager {
         #[cfg(desktop)]
         in_flight_group_members: HashMap::new(),
         recent_muse_activity_ms: HashMap::new(),
+        #[cfg(desktop)]
+        muse_demand: HashMap::new(),
         group_context_synced: HashMap::new(),
         group_member_context_ids: HashMap::new(),
         group_member_locks: HashMap::new(),
@@ -1588,7 +1600,13 @@ impl SessionManager {
     let _in_flight_guard = MuseInFlightGuard::enter(&self.in_flight_protocol_muse, base_key.clone());
     {
       let mut locked = self.inner.lock().await;
-      locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
+      let stamp = now_ms();
+      locked.recent_muse_activity_ms.insert(base_key.clone(), stamp);
+      #[cfg(desktop)]
+      {
+        Self::mark_muse_demand_locked(&mut locked, &base_key, stamp);
+        self.muse_demand_notify.notify_one();
+      }
     }
     let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
       enabled: &self.auto_approve,
@@ -1631,7 +1649,13 @@ impl SessionManager {
     let _in_flight_guard = MuseInFlightGuard::enter(&self.in_flight_protocol_muse, base_key.clone());
     {
       let mut locked = self.inner.lock().await;
-      locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
+      let stamp = now_ms();
+      locked.recent_muse_activity_ms.insert(base_key.clone(), stamp);
+      #[cfg(desktop)]
+      {
+        Self::mark_muse_demand_locked(&mut locked, &base_key, stamp);
+        self.muse_demand_notify.notify_one();
+      }
     }
     let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
       enabled: &self.auto_approve,
@@ -1680,7 +1704,13 @@ impl SessionManager {
     let _in_flight_guard = MuseInFlightGuard::enter(&self.in_flight_protocol_muse, base_key.clone());
     {
       let mut locked = self.inner.lock().await;
-      locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
+      let stamp = now_ms();
+      locked.recent_muse_activity_ms.insert(base_key.clone(), stamp);
+      #[cfg(desktop)]
+      {
+        Self::mark_muse_demand_locked(&mut locked, &base_key, stamp);
+        self.muse_demand_notify.notify_one();
+      }
     }
     let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
       enabled: &self.auto_approve,
@@ -1728,7 +1758,13 @@ impl SessionManager {
     let _in_flight_guard = MuseInFlightGuard::enter(&self.in_flight_protocol_muse, base_key.clone());
     {
       let mut locked = self.inner.lock().await;
-      locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
+      let stamp = now_ms();
+      locked.recent_muse_activity_ms.insert(base_key.clone(), stamp);
+      #[cfg(desktop)]
+      {
+        Self::mark_muse_demand_locked(&mut locked, &base_key, stamp);
+        self.muse_demand_notify.notify_one();
+      }
     }
     let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
       enabled: &self.auto_approve,
@@ -1832,7 +1868,9 @@ impl SessionManager {
                 && a.uuid == base.uuid
                 && a.auth_state == AuthState::Authenticated
             }) {
-              if require_webview && acc.lightweight_chat {
+              #[cfg(desktop)]
+            if !Self::muse_has_demand(&locked, &base) { return; }
+            if require_webview && acc.lightweight_chat {
                 return;
               }
               if let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, acc) {
@@ -1959,7 +1997,7 @@ impl SessionManager {
           let cold_due = last_cold_muse_sweep
             .map(|ts| ts.elapsed() >= cold_interval)
             .unwrap_or(true);
-          if cold_due {
+          if cold_due && !cfg!(desktop) {
             last_cold_muse_sweep = Some(std::time::Instant::now());
             let now_inst = std::time::Instant::now();
             let mut eligible_cold: Vec<(AccountKey, Option<Url>)> = Vec::new();
@@ -3347,6 +3385,9 @@ impl SessionManager {
     if !platform::macos_supports_per_webview_proxy()
       && Self::resolve_account_effective_proxy(&locked.store, account).ok().flatten().is_some()
     { return "unsupported"; }
+    if !Self::muse_has_demand(locked, key) {
+      return locked.muse_demand.get(key).map_or("discoveryUnknown", |d| d.status(false));
+    }
     if locked.store.settings.isolate_same_proxy_keep_alive && Self::has_warm_proxy_conflict(locked, key) {
       return "isolated";
     }
@@ -3365,7 +3406,8 @@ impl SessionManager {
     locked.store.accounts.iter().find(|a| {
       if !a.provider_id.is_muse() || !a.muse_auto_approval.enabled() { return false; }
       let key = AccountKey { provider_id: a.provider_id.clone(), uuid: a.uuid.clone() };
-      !locked.warm_pool.contains_key(&key) && Self::review_cold_status(locked, &key) == "starting"
+      Self::muse_has_demand(locked, &key) && !locked.warm_pool.contains_key(&key)
+        && Self::review_cold_status(locked, &key) == "starting"
     }).cloned()
   }
 
@@ -3381,6 +3423,7 @@ impl SessionManager {
     let selected = locked.active_slot.as_ref().is_some_and(|slot| slot.committed
       && &slot.account_key == key && slot.view_instance_id == view);
     (background || (startup && selected && !locked.desktop_extra_webviews.iter().any(|(k, ..)| k == key)))
+      && locked.muse_demand.get(key).is_some_and(|d| d.recovery_needed())
       && !locked.modal_active
       && locked.warm_pool.get(key).is_some_and(|e| e.view_instance_id == view && e.paint_ready
         && e.popup_label.is_none() && now.saturating_sub(e.last_used_ms) >= if startup { 20_000 } else { 60_000 })
@@ -3405,6 +3448,7 @@ impl SessionManager {
       let next_reload = Arc::new(AtomicU64::new(0));
       let mut probes = HashMap::<u64, Arc<Mutex<Probe>>>::new();
       loop {
+        manager.update_muse_demand(&app).await;
         let (cold, ready) = {
           let mut locked = manager.inner.lock().await;
           let now = now_ms();
@@ -3412,9 +3456,11 @@ impl SessionManager {
           for (key, entry) in &locked.warm_pool {
             if entry.paint_ready && Self::has_muse_web_approval(&locked, key) {
               Self::resume_warm_entry_if_needed(&app, entry, locked.store.settings.auto_approve);
+              let demand = Self::muse_has_demand(&locked, key);
+              let recovery = locked.muse_demand.get(key).is_some_and(|d| d.recovery_needed());
               let background = Self::review_in_background(&locked, key);
               let allow_idle_panel = background && manager.review_can_reload(&locked, key, entry.view_instance_id, now, false);
-              ready.push((key.clone(), entry.webview_label.clone(), entry.view_instance_id, background, allow_idle_panel));
+              ready.push((key.clone(), entry.webview_label.clone(), entry.view_instance_id, background, allow_idle_panel, demand, recovery));
             }
           }
           let failed = locked.prewarm_failed.iter()
@@ -3430,7 +3476,7 @@ impl SessionManager {
         };
         // Run independent checks so a stalled WebView cannot delay another account.
         probes.retain(|id, _| ready.iter().any(|(_, _, view, ..)| view == id));
-        for (key, label, view, background, allow_idle_panel) in ready {
+        for (key, label, view, background, allow_idle_panel, demand, recovery) in ready {
           let Some(wv) = app.get_webview(&label) else { continue };
           // A WebView callback can take longer than one loop iteration.
           let Ok(mut probe) = probes.entry(view).or_default().clone().try_lock_owned() else { continue };
@@ -3444,9 +3490,10 @@ impl SessionManager {
             let now = now_ms();
             let cooling = now < probe.recovery.reload_after;
             let phase = probe.recovery.phase(now);
+            let allow_recovery = recovery && probe.recovery.attempts < 3;
             let js = format!(r#"(() => {{
               const s = window.__museBoardReview;
-              if (!s?.pulse?.({background}, {missed}, {allow_startup}, {cooling}, '{phase}', {allow_idle_panel}, {allow_selected})) return JSON.stringify(false);
+              if (!s?.pulse?.({background}, {missed}, {allow_startup}, {cooling}, '{phase}', {allow_idle_panel}, {allow_selected}, {demand}, {allow_recovery})) return JSON.stringify(false);
               return JSON.stringify([s.status, s.revision, s.documentStart, s.connected === true]);
             }})()"#);
             let response = Self::eval_json_callback(&wv, &js).await;
@@ -3500,7 +3547,10 @@ impl SessionManager {
             manager.inner.lock().await.prewarm_failed.insert(key);
           }
         }
-        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        tokio::select! {
+          _ = tokio::time::sleep(std::time::Duration::from_secs(4)) => {},
+          _ = manager.muse_demand_notify.notified() => {},
+        }
       }
     });
   }
@@ -3510,13 +3560,15 @@ impl SessionManager {
   #[cfg(desktop)]
   pub(crate) async fn muse_review_status(&self, app: &AppHandle, uuid: String) -> (String, u64) {
     let key = AccountKey { provider_id: ProviderId::muse(), uuid };
-    let label = {
+    let (label, lifecycle) = {
       let locked = self.inner.lock().await;
       let Some(entry) = locked.warm_pool.get(&key) else {
         return (Self::review_cold_status(&locked, &key).into(), 0);
       };
       if !entry.paint_ready { return ("starting".into(), 0); }
-      entry.webview_label.clone()
+      let lifecycle = Self::review_in_background(&locked, &key).then(||
+        locked.muse_demand.get(&key).map(|d| d.status(true))).flatten();
+      (entry.webview_label.clone(), lifecycle)
     };
     let Some(wv) = app.get_webview(&label) else { return ("absent".into(), 0) };
     let js = r#"(() => {
@@ -3534,9 +3586,13 @@ impl SessionManager {
         "idleWatching" | "idleCheck" | "idleStalled" | "panelStalled" | "cooldown" | "verifyingReload" | "checkingConnection" |
         "holdForeground" | "holdRecent" | "holdDialog" | "holdTask" | "holdUpload" |
         "holdDraft" | "holdRequest" | "holdProgress" |
-        "choices" | "manual" | "manualPayment" | "submitted" | "missing" | "error")) => s,
+        "choices" | "manual" | "manualPayment" | "submitted" | "missing" | "error" |
+        "standbyLoaded" | "pageConnected" | "foregroundIdle" | "recoveryExhausted")) => s,
       _ => "missing",
     };
+    let status = if matches!(status, "waiting" | "submitted" | "standbyLoaded") {
+      lifecycle.unwrap_or(status)
+    } else { status };
     (status.into(), result[1].as_u64().unwrap_or(0))
   }
 
@@ -3557,6 +3613,8 @@ impl SessionManager {
       if policy.enabled() {
         Self::resume_warm_entry_if_needed(app, entry, locked.store.settings.auto_approve);
       }
+      let mut policy = serde_json::json!(policy);
+      policy["demandActive"] = serde_json::json!(Self::muse_has_demand(&locked, &key));
       (entry.webview_label.clone(), policy, REVISION.fetch_add(1, Ordering::Relaxed))
     };
     if let Some(wv) = app.get_webview(&label) {
@@ -3969,7 +4027,10 @@ impl SessionManager {
     }
 
     #[cfg(desktop)]
-    self.start_muse_review_loop(app.clone());
+    {
+      self.start_muse_demand_discovery(app.clone());
+      self.start_muse_review_loop(app.clone());
+    }
     let mgr_prewarm = Arc::clone(self);
     let app_prewarm = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -4780,7 +4841,8 @@ impl SessionManager {
       let keep_visible = Some(&entry.webview_label) == active_committed_label.as_ref()
         || (stage_loading_behind && Some(&entry.webview_label) == active_loading_label.as_ref())
         || extra_rects.contains_key(&entry.account_key);
-      let keep_review_offscreen = !keep_visible && Self::has_muse_web_approval(locked, &entry.account_key);
+      let keep_review_offscreen = !keep_visible && Self::has_muse_web_approval(locked, &entry.account_key)
+        && Self::muse_has_demand(locked, &entry.account_key);
       let keep_group_behind = !keep_review_offscreen
         && group_work_behind && locked.in_flight_group_members.contains_key(&entry.account_key);
       let keep_group_offscreen_win = !keep_visible

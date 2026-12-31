@@ -5,6 +5,8 @@
   if (previous && previous.revision >= revision) return;
   previous?.stop();
   let timer, interval, observer;
+  let demandActive = policy.demandActive !== false, demandRecovery = true;
+  let lastContentChange = Date.now();
   const handled = previous?.handled || new WeakMap();
   const handledCards = previous?.handledCards || new WeakMap();
   const ids = previous?.ids || new Set();
@@ -13,7 +15,9 @@
     // Keep the document marker when a policy change reinstalls this watcher.
     documentStart: previous?.documentStart ?? Math.trunc(performance.timeOrigin || Date.now()),
     get displayStatus() {
-      if (!inBackground) return state.status;
+      if (!demandActive) return state.status;
+      if (state.phase === 'recoveryExhausted' && ['waiting','idleCheck','idleStalled','disconnected','loadingPanel','panelStalled','cooldown'].includes(state.status)) return state.phase;
+      if (!inBackground) return state.status === 'waiting' && !state.connected ? 'foregroundIdle' : state.status;
       if (!state.phase) return state.status === 'waiting' && idleSince ? 'idleWatching' : state.status;
       if (state.status === 'waiting' && state.connected) return 'checkingConnection';
       if (state.status === 'disconnected' && !cooling) return state.status;
@@ -27,7 +31,7 @@
       observer?.disconnect();
       for (const type of ['click','pointerdown','keydown','input']) document.removeEventListener(type, interaction, true);
       for (const type of ['online','pageshow']) window.removeEventListener(type, onRestore);
-      state.pulse = state.recover = undefined;
+      state.pulse = state.recover = state.sleepSample = undefined;
     },
   };
   const simple = policy.simple === true;
@@ -285,7 +289,7 @@
     if (now - idleSince < idleTimeout) return;
     if (!idleCheck) {
       idleCheck = now;
-      if (now - lastWake >= 10000) wake();
+      if (demandRecovery && now - lastWake >= 10000) wake();
     }
     state.status = refreshBlock(group, false) || (now - idleCheck < idleGrace ? 'idleCheck' :
       cooling ? 'cooldown' : 'idleStalled');
@@ -452,9 +456,21 @@
     }
     return '';
   }
+  // Pure observation used before native resource release. No clicks, wake,
+  // focus transfer, text extraction or approval decisions are performed here.
+  state.sleepSample = () => {
+    if (state !== window.__museBoardReview || paused()) return { safe: false, running: false };
+    const group = reviewTabs();
+    if (!group) return { safe: false, running: false };
+    const status = avatarStatus(group);
+    const block = refreshBlock(group, false);
+    const running = block === 'holdTask';
+    const known = /^(已连接|Connected|空闲中|空闲|Idle)$/i.test(status);
+    return { running, safe: known && !block, quietMs: Math.max(0, Date.now() - Math.max(lastContentChange, lastInteraction, lastAction)) };
+  };
   // A reload requires a fresh native check of account identity and foreground use.
   state.recover = (expected, deadline, startup = false, foreground = false) => {
-    if (state !== window.__museBoardReview || revision !== expected || !(Date.now() <= deadline) || paused()) return false;
+    if (!demandActive || !demandRecovery || state !== window.__museBoardReview || revision !== expected || !(Date.now() <= deadline) || paused()) return false;
     const group = reviewTabs();
     if (!group || cooling || manualTab || refreshBlock(group, foreground)) return false;
     const status = avatarStatus(group);
@@ -490,6 +506,13 @@
     if (state !== window.__museBoardReview) return;
     state.connected = false;
     state.status = 'paused';
+    if (!demandActive) {
+      resetLoading(); resetIdle(); disconnectedSince = 0;
+      if (paused()) return;
+      const group = reviewTabs();
+      state.status = inBackground ? 'standbyLoaded' : /^(已连接|Connected)$/i.test(avatarStatus(group)) ? 'pageConnected' : 'foregroundIdle';
+      return;
+    }
     if (paused()) {
       resetLoading();
       resetIdle();
@@ -503,7 +526,7 @@
       resetLoading();
       disconnectedSince ||= lastScan;
       state.status = lastScan - disconnectedSince < 30000 ? 'waking' : 'disconnected';
-      if (lastScan - lastWake >= 15000) wake();
+      if (demandRecovery && lastScan - lastWake >= 15000) wake();
       return;
     }
     disconnectedSince = 0;
@@ -604,7 +627,7 @@
       // Wait for actual approval content, even when the avatar says 空闲中.
       loadingSince ||= lastScan;
       const elapsed = lastScan - loadingSince;
-      if (!nudged && elapsed >= 8000) {
+      if (demandRecovery && !nudged && elapsed >= 8000) {
         nudged = true;
         if (lastScan - lastWake >= 8000) wake();
         // Some views listen for movement, not focus. Notify the document once,
@@ -626,6 +649,7 @@
     }
   }
   function schedule() {
+    if (!demandActive) return;
     if (timer === undefined) timer = setTimeout(() => {
       try { scan(); } catch (_) { state.status = 'error'; }
     }, 300);
@@ -662,10 +686,14 @@
     nudge();
   }
   // The desktop host can drive a scan even if a hidden page throttles timers.
-  state.pulse = (background = false, missed = false, allowStartupRetry = true, cooldown = false, phase = '', allowIdlePanel = true, allowSelected = true) => {
+  state.pulse = (background = false, missed = false, allowStartupRetry = true, cooldown = false, phase = '', allowIdlePanel = true, allowSelected = true, activeDemand = true, allowRecovery = true) => {
+    const demandChanged = demandActive !== activeDemand;
+    demandActive = activeDemand;
+    demandRecovery = allowRecovery;
+    if (demandChanged) { clearTimeout(timer); timer = undefined; resetIdle(); }
     state.phase = phase;
     const canRetry = !background && allowSelected;
-    const changed = background !== inBackground || cooling !== cooldown || selectedRetry !== canRetry;
+    const changed = demandChanged || background !== inBackground || cooling !== cooldown || selectedRetry !== canRetry;
     selectedRetry = canRetry;
     cooling = cooldown;
     inBackground = background;
@@ -676,16 +704,16 @@
     const release = background && manualTab && now - lastInteraction >= 2500;
     if (release) manualTab = false;
     try {
-      if (!paused() && now - lastWake >= 10000 && (resumed || wakeRequested ||
+      if (demandActive && demandRecovery && !paused() && now - lastWake >= 10000 && (resumed || wakeRequested ||
           (background && now - lastWake >= 60000 && now - lastInteraction >= 10000))) wake();
       if (changed || release || resumed || now - lastScan >= 1500) scan();
-      if (allowIdlePanel) nudgeIdle(now);
+      if (demandActive && demandRecovery && allowIdlePanel) nudgeIdle(now);
       // Only switch a mounted panel on a fresh native background check, never
       // from a delayed mutation observer that may still see the previous slot.
-      if (allowIdlePanel && idleCheck && !cooling &&
+      if (demandActive && demandRecovery && allowIdlePanel && idleCheck && !cooling &&
           (state.status === 'idleCheck' || state.status === 'holdDraft' && idleMode === 'placeholder')) {
         retryPanel(now, true);
-      } else if (state.status === 'loadingPanel' || state.status === 'holdProgress') retryPanel(now);
+      } else if (demandRecovery && (state.status === 'loadingPanel' || state.status === 'holdProgress')) retryPanel(now);
     } catch (_) { state.status = 'error'; }
     return true;
   };
@@ -711,6 +739,10 @@
     return true;
   }
   observer = new MutationObserver(records => {
+    if (records.some(record => record.type !== 'attributes' &&
+        (record.target.nodeType === 1 ? record.target : record.target.parentElement)?.closest(chatHistory))) {
+      lastContentChange = Date.now();
+    }
     if (records.some(record => !passiveMutation(record))) schedule();
   });
   observer.observe(document.documentElement, {
