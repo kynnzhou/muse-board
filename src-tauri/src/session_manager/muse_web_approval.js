@@ -44,7 +44,9 @@
   const excludedContent = '[role="listbox"],[role="menuitem"],[role="option"],summary,form,dialog,[role="dialog"],[role="menu"],[role="log"],[role="feed"],pre,code,blockquote,a[href],[contenteditable="true"],[data-testid*="history" i],[data-testid*="message" i]';
   const excluded = 'nav,' + excludedContent;
   const history = /批准记录|审批记录|历史记录|已处理|已完成的请求/;
-  const forbidden = /永久|始终|总是允许|一直允许|批量|全部允许|全部接受|接受全部|不再询问|记住此选择|always|forever|permanent|allowall|acceptall|已过期|已拒绝|已批准|已允许|已接受|审批失败|请求失败|已撤销|超时|支付|付款|转账|删除账号|退出登录|注销账号|修改密码/i;
+  // “永久链接” is a permalink in the task description, not permanent consent.
+  // Keep every other permanent-action phrase and dangerous control blocked.
+  const forbidden = /永久(?!链接)|始终|总是允许|一直允许|批量|全部允许|全部接受|接受全部|不再询问|记住此选择|always|forever|permanent|allowall|acceptall|已过期|已拒绝|已批准|已允许|已接受|审批失败|请求失败|已撤销|超时|支付|付款|转账|删除账号|退出登录|注销账号|修改密码/i;
   const compact = s => (s || '').normalize('NFKC').replace(/[\s\u200b\ufeff\u2066-\u2069\u200e\u200f\ufe00-\ufe0f]/g, '');
   const visible = el => el.isConnected && !el.closest('[hidden],[inert],[aria-hidden="true"]') &&
     el.getClientRects().length && getComputedStyle(el).visibility === 'visible' &&

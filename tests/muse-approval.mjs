@@ -63,6 +63,33 @@ try {
   const details = '<button aria-expanded="true">'+summary+'<span>隐藏详情</span></button>' +
     '<dl><dt>联系信息</dt><dd>示例</dd></dl><div>任务</div><div>核对页面标题</div>';
   const closed = '<button aria-expanded="false">'+heading+' Demo wants to open a signed-in browser task in your logged-in browser. 显示批准详情</button>';
+  // Regression from the article worker's WeChat read-only browser request.
+  // A permalink describes an output, while permanent consent stays blocked.
+  const permalinkTask = '只读核公众号嗳哩吥哩跨年「辞暮尔尔烟火年年，2027岁岁安澜」发表记录：是否已发表/审核中，永久链接，首评，阅读/分享/在看，警告原文，防重复不重发。若需扫码登录停手报页面原文。Starting URL: https://mp.weixin.qq.com';
+  for (const config of [{browser:true}, {simple:true}]) {
+    const content = details + '<div>'+permalinkTask+'</div>';
+    const expanded = make('permalink-open',use,'使用浏览器','不使用',content);
+    const collapsed = '<section data-request-id="permalink-closed"><button aria-expanded="false">'+use+' '+summary+' '+permalinkTask+'</button></section>';
+    const page = await start('<aside><h3>需要审核</h3>'+expanded+collapsed+'<h3>批准记录</h3>'+make('permalink-history',use,'使用浏览器','不使用',content)+'</aside>');
+    await page.locator('[data-request-id="permalink-closed"] button').evaluate((el, html) => {
+      el.onclick = () => el.closest('section').outerHTML = html;
+    }, make('permalink-closed',use,'使用浏览器','不使用',content));
+    await apply(page,config,1);
+    await page.waitForFunction(()=>window.__museBoardReview.clicks === 2);
+    assert.deepEqual(await page.evaluate(()=>clicks.map(([id,text])=>[id,text==='使用浏览器' ? text : '展开'])),
+      [['permalink-open','使用浏览器'],['permalink-closed','展开'],['permalink-closed','使用浏览器']]);
+    await page.waitForTimeout(450);
+    assert.equal(await page.evaluate(()=>window.__museBoardReview.clicks),2);
+    await page.close();
+    for (const extra of ['永久允许','永久授权','<button title="永久允许">详情</button>','确认支付','确认付款','转账','删除账号']) {
+      const blocked = await start('<aside><h3>需要审核</h3>'+make('permalink-blocked',use,'使用浏览器','不使用',content+extra)+'</aside>');
+      await apply(blocked,config,1);
+      await blocked.waitForFunction(()=>['manual','choices'].includes(window.__museBoardReview.status));
+      await check(blocked,[]);
+      await blocked.close();
+    }
+  }
+  console.log('PASS WeChat permalink browser requests, collapsed and expanded, deduplication, history and dangerous consent guards');
   // The command page stays untouched. Each worker receives its own alert
   // after setup, with the approval sidebar initially unmounted.
   const banner = '<div>2 项任务需要你的批准 2 项任务需要审核<button>审核</button></div>';
