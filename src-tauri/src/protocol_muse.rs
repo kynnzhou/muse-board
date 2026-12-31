@@ -9691,9 +9691,16 @@ pub async fn resolve_approval_and_resume(
 
 // Discovery never submits approval decisions or sends a chat message. Failed
 // or unrecognized responses remain unknown, including HTTP-200 error objects.
+#[derive(Debug, Default)]
+pub(crate) struct MuseApprovalDiscovery {
+  pub pending: bool,
+  pub ids: std::collections::HashSet<String>,
+  pub unidentified: bool,
+}
+
 pub(crate) async fn discover_pending_approvals(
   proxy_url: Option<&url::Url>, cookie_header: &str,
-) -> Result<bool, String> {
+) -> Result<MuseApprovalDiscovery, String> {
   if cookie_header.trim().is_empty() { return Err("muse_discovery_needs_auth".into()); }
   let client = build_protocol_http_client(proxy_url, 15)?;
   let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
@@ -9704,10 +9711,10 @@ pub(crate) async fn discover_pending_approvals(
     SERVICE_SENTINEL, "GET", "/approvals", &[], Duration::from_secs(8),
   ).await.map_err(|_| "muse_discovery_unavailable".to_string())?;
   if !(200..300).contains(&status) { return Err("muse_discovery_http_error".into()); }
-  discovery_has_pending(&value)
+  discovery_report(&value)
 }
 
-fn discovery_has_pending(value: &Value) -> Result<bool, String> {
+fn discovery_report(value: &Value) -> Result<MuseApprovalDiscovery, String> {
   fn containers<'a>(value: &'a Value, out: &mut Vec<&'a Value>, depth: usize) {
     if depth > 3 { return; }
     out.push(value);
@@ -9718,7 +9725,7 @@ fn discovery_has_pending(value: &Value) -> Result<bool, String> {
   let mut nodes = Vec::new();
   containers(value, &mut nodes, 0);
   let mut recognized = false;
-  let mut pending = false;
+  let mut report = MuseApprovalDiscovery::default();
   for node in nodes {
     if node.get("error").is_some_and(|e| !e.is_null()) || node.get("success") == Some(&Value::Bool(false)) {
       return Err("muse_discovery_invalid_response".into());
@@ -9731,19 +9738,34 @@ fn discovery_has_pending(value: &Value) -> Result<bool, String> {
     for list in lists {
       recognized = true;
       // Missing identifiers must not hide an unresolved request from discovery.
-      pending |= list.iter().any(|raw| {
+      for raw in list {
         let item = raw.get("approval").filter(|v| v.is_object()).unwrap_or(raw);
         let status = item.get("status").or_else(|| raw.get("status")).and_then(Value::as_str).unwrap_or("");
-        !is_muse_terminal_approval_status(&status.trim().to_ascii_lowercase())
-      });
+        if is_muse_terminal_approval_status(&status.trim().to_ascii_lowercase()) { continue; }
+        report.pending = true;
+        let id = item.get("approval_id").or_else(|| item.get("id")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        if let Some(id) = id { report.ids.insert(id.to_string()); }
+        else { report.unidentified = true; }
+      }
     }
   }
-  if recognized { Ok(pending) } else { Err("muse_discovery_unknown_schema".into()) }
+  if recognized { Ok(report) } else { Err("muse_discovery_unknown_schema".into()) }
 }
 
 #[cfg(test)]
 mod demand_discovery_tests {
   use super::*;
+  fn discovery_has_pending(value: &Value) -> Result<bool, String> { discovery_report(value).map(|r| r.pending) }
+  #[test]
+  fn discovery_keeps_pending_identifiers_and_unknown_items_separate() {
+    let r = discovery_report(&serde_json::json!({"data":{"approvals":[
+      {"approval_id":"one","status":"pending"},
+      {"approval":{"id":"two","status":"pending"}},
+      {"id":"old","status":"approved"},{}
+    ]}})).unwrap();
+    assert!(r.pending && r.unidentified);
+    assert_eq!(r.ids, ["one".to_string(),"two".to_string()].into_iter().collect());
+  }
   #[test]
   fn only_recognized_empty_or_terminal_lists_are_clear() {
     for value in [serde_json::json!([]), serde_json::json!({"data":{"approvals":[]}}),

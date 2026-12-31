@@ -86,10 +86,10 @@ try {
     /叠号|ldjx7|赞助|福利|抽奖|点击打开会话|号同IP/i,
   );
   for (const status of [
-    "审批监听中",
-    "本页已点击 2 次",
+    "待命",
+    "审批处理中",
     "手动审批",
-    "需人工核对",
+    "需要处理",
     "需重新登录",
   ])
     assert.ok(allText.includes(status));
@@ -128,23 +128,26 @@ try {
   await layoutOK();
   await page.locator("#desktop-search-input").focus();
   for (const [status, label, hint] of [
-    ["standby", "待命休眠", "3 分钟"],
-    ["standbyLoaded", "待命待回收", "停止自动唤醒"],
-    ["discoveryUnknown", "待办状态未知", "失败后退避"],
-    ["demandApproval", "待审批激活中", "已有授权"],
-    ["completionUnknown", "等待确认结束", "保留页面"],
-    ["taskSettling", "任务收尾中", "安静 3 分钟"],
-    ["recoveryExhausted", "恢复已暂停", "3 次"],
-    ["foregroundIdle", "前台空闲", "不主动唤醒"],
-    ["idleWatching", "空闲待唤醒", "8 秒"],
-    ["idleCheck", "空闲唤醒中", "30 秒"],
-    ["idleStalled", "空闲等待刷新", "错峰刷新"],
-    ["panelStalled", "批准页等待刷新", "未加载"],
-    ["viewStalled", "批准页准备刷新", "自动刷新一次"],
-    ["holdProgress", "网页仍在加载", "进度条"],
-    ["verifyingReload", "正在核实刷新", "重新加载"],
-    ["checkingConnection", "正在确认连接", "60 秒"],
-    ["cooldown", "刷新冷却中", "10 分钟"],
+    ["retained", "结束未确认", "停止无待办"],
+    ["panelClosed", "待命", "侧栏关闭"],
+    ["panelUnavailable", "需要处理", "唯一可靠"],
+    ["standby", "待命", "3 分钟"],
+    ["standbyLoaded", "待命", "停止自动唤醒"],
+    ["discoveryUnknown", "连接待确认", "失败后退避"],
+    ["demandApproval", "审批处理中", "已有授权"],
+    ["completionUnknown", "结束未确认", "页面保留"],
+    ["taskSettling", "处理中", "安静 3 分钟"],
+    ["recoveryExhausted", "需要处理", "3 次"],
+    ["foregroundIdle", "待命", "不主动唤醒"],
+    ["idleWatching", "连接恢复中", "8 秒"],
+    ["idleCheck", "连接恢复中", "30 秒"],
+    ["idleStalled", "连接恢复中", "错峰刷新"],
+    ["panelStalled", "连接恢复中", "未加载"],
+    ["viewStalled", "连接恢复中", "自动刷新一次"],
+    ["holdProgress", "暂缓恢复", "进度条"],
+    ["verifyingReload", "连接恢复中", "重新加载"],
+    ["checkingConnection", "连接恢复中", "60 秒"],
+    ["cooldown", "连接恢复中", "10 分钟"],
   ]) {
     await page.evaluate((value) => { window.report = value; }, status);
     await page.waitForFunction(([text, help]) => {
@@ -155,7 +158,7 @@ try {
   await page.evaluate(() => { window.report = "holdDraft"; });
   await page.waitForFunction(() => {
     const row = document.querySelector("[data-muse-watch]");
-    return row?.innerText.includes("有未提交内容") && row.title.includes("保存草稿");
+    return row?.innerText.includes("暂缓恢复") && row.title.includes("保存草稿");
   }, null, { timeout: 8000 });
   await page.evaluate(() => {
     window.report = "paused";
@@ -175,7 +178,7 @@ try {
   });
   await page.waitForFunction(
     () =>
-      document.querySelector("[data-muse-watch]")?.innerText.includes("监听中"),
+      document.querySelector("[data-muse-watch]")?.innerText.includes("待命"),
     null,
     { timeout: 8000 },
   );

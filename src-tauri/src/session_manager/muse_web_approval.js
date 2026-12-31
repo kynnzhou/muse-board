@@ -5,7 +5,8 @@
   if (previous && previous.revision >= revision) return;
   previous?.stop();
   let timer, interval, observer;
-  let demandActive = policy.demandActive !== false, demandRecovery = true;
+  let demandActive = policy.demandActive !== false, demandRecovery = policy.recoveryAllowed !== false;
+  let pendingDemand = policy.pendingDemand === true, activation = 0;
   let lastContentChange = Date.now();
   const handled = previous?.handled || new WeakMap();
   const handledCards = previous?.handledCards || new WeakMap();
@@ -15,7 +16,7 @@
     // Keep the document marker when a policy change reinstalls this watcher.
     documentStart: previous?.documentStart ?? Math.trunc(performance.timeOrigin || Date.now()),
     get displayStatus() {
-      if (!demandActive) return state.status;
+      if (!demandActive || !demandRecovery) return state.status;
       if (state.phase === 'recoveryExhausted' && ['waiting','idleCheck','idleStalled','disconnected','loadingPanel','panelStalled','cooldown'].includes(state.status)) return state.phase;
       if (!inBackground) return state.status === 'waiting' && !state.connected ? 'foregroundIdle' : state.status;
       if (!state.phase) return state.status === 'waiting' && idleSince ? 'idleWatching' : state.status;
@@ -230,6 +231,24 @@
     }
     return result;
   }
+  // Open only a recognized avatar toggle or a control explicitly associated
+  // with Muse's three-tab status panel. Never click a bare account name.
+  function panelOpener() {
+    const candidates = new Set();
+    for (const button of document.querySelectorAll(controls)) {
+      if (!usable(button) || button.closest(excluded + ',' + boundary + ',article,' + chatHistory + ',' + past) ||
+          button.matches('[aria-haspopup]:not([aria-haspopup="false"]),[aria-expanded="true"]') ||
+          button.querySelector('input,textarea,select,a[href],button') ||
+          ![button.innerText,button.title,button.getAttribute('aria-label')].every(v => !forbidden.test(compact(v)))) continue;
+      const target = document.getElementById(button.getAttribute('aria-controls') || '');
+      const tabs = target && [...target.querySelectorAll(toggles)].map(tabName).join('/');
+      const linked = ['动态/批准/身份','动态/批准/身份/邮箱'].includes(tabs);
+      const avatar = button.matches('[data-hatch-avatar-host]') || button.querySelector('[data-hatch-avatar-host]');
+      const named = policy.accountName && tabName(button) === compact(policy.accountName);
+      if (linked || (avatar && named)) candidates.add(button);
+    }
+    return candidates.size === 1 ? [...candidates][0] : null;
+  }
   // Inspect the status above the switcher, never the activity feed or chat.
   function avatarStatus(group) {
     if (!group) return '';
@@ -263,6 +282,7 @@
   const panelTimeout = 20000, selectedTimeout = 30000;
   let selectedRetry = false;
   let triedReopen = false, idleReopened = false, cooling = false;
+  let sidebarAttempts = 0, sidebarLastOpen = 0;
   let idleSince = 0, idleCheck = 0, idleMode, idleButton, idleNudged = false;
   const idleTimeout = 60000, idleGrace = 30000;
   function resetIdle() {
@@ -272,6 +292,7 @@
     idleReopened = false;
   }
   function checkIdle(group, now) {
+    if (!demandRecovery) { resetIdle(); return; }
     // Receipts can remain mounted after the connection goes to sleep. Only
     // live status or activity can end this lease. Avoid reading the history.
     const mode = idleRecoveryMode(group);
@@ -523,7 +544,7 @@
     }
     const group = reviewTabs();
     const status = avatarStatus(group);
-    if (disconnected(status)) {
+    if (disconnected(status) && demandRecovery) {
       resetIdle();
       resetLoading();
       disconnectedSince ||= lastScan;
@@ -542,7 +563,7 @@
       triedReopen = false;
     }
     if (!group || !panelOpen || mounted) resetLoading();
-    const watchIdle = inBackground && group && idle(status) && !manualTab &&
+    const watchIdle = demandRecovery && inBackground && group && idle(status) && !manualTab &&
       (mounted && panelOpen || group.active === group.tabs[0]);
     // Preserve the grace period across our own brief Activity → Approval trip.
     if (!watchIdle && !(idleReopened && inBackground && group && idle(status) && !manualTab)) resetIdle();
@@ -589,6 +610,27 @@
       return;
     }
     if (state.status === 'manual' || state.status === 'choices') return;
+    // Retained external work has no verified end event. Continue observing
+    // approval cards, with all wake, navigation and reload timers stopped.
+    if (!demandRecovery) {
+      resetLoading(); resetIdle(); disconnectedSince = 0;
+      state.status = state.phase === 'recoveryExhausted' ? 'recoveryExhausted' : 'retained';
+      return;
+    }
+    if (group) sidebarAttempts = 0;
+    if (!group && !entry && !mounted) {
+      const block = refreshBlock(null, false);
+      if (!pendingDemand) { state.status = 'panelClosed'; return; }
+      if (!inBackground || manualTab || modal() || lastScan - lastInteraction < 2500) { state.status = 'holdForeground'; return; }
+      if (block && block !== 'holdRequest') { state.status = block; return; }
+      const opener = panelOpener();
+      if (!opener || sidebarAttempts >= 3) { state.status = 'panelUnavailable'; return; }
+      state.status = 'opening';
+      if (sidebarAttempts && lastScan - sidebarLastOpen < 12000) return;
+      sidebarLastOpen = lastScan; sidebarAttempts++;
+      opener.click(); schedule();
+      return;
+    }
     // Opening a summary only reveals the card. A fresh scan must validate the
     // full title, request details and both actions before approving anything.
     if (disclosure || state.status !== 'waiting') resetIdle();
@@ -688,11 +730,16 @@
     nudge();
   }
   // The desktop host can drive a scan even if a hidden page throttles timers.
-  state.pulse = (background = false, missed = false, allowStartupRetry = true, cooldown = false, phase = '', allowIdlePanel = true, allowSelected = true, activeDemand = true, allowRecovery = true) => {
-    const demandChanged = demandActive !== activeDemand;
+  state.pulse = (background = false, missed = false, allowStartupRetry = true, cooldown = false, phase = '', allowIdlePanel = true, allowSelected = true, activeDemand = true, allowRecovery = true, epoch = 0, hasPending = false) => {
+    const demandChanged = demandActive !== activeDemand || demandRecovery !== allowRecovery || activation !== epoch;
+    if (activation !== epoch || !activeDemand || !allowRecovery) { sidebarAttempts = 0; sidebarLastOpen = 0; }
+    activation = epoch; pendingDemand = hasPending;
     demandActive = activeDemand;
     demandRecovery = allowRecovery;
-    if (demandChanged) { clearTimeout(timer); timer = undefined; resetIdle(); }
+    if (demandChanged) {
+      clearTimeout(timer); timer = undefined; resetIdle(); resetLoading();
+      disconnectedSince = 0; openAttempts = 0; lastOpen = 0; triedReopen = false;
+    }
     state.phase = phase;
     const canRetry = !background && allowSelected;
     const changed = demandChanged || background !== inBackground || cooling !== cooldown || selectedRetry !== canRetry;

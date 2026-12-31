@@ -1107,6 +1107,13 @@ struct ReviewRecovery {
 
 #[cfg(desktop)]
 impl ReviewRecovery {
+  fn begin_episode(&mut self) {
+    self.attempts = 0;
+    self.reload_after = 0;
+    self.requested_document = None;
+    self.connected_since = None;
+  }
+
   fn request(&mut self, status: &str, background: bool, now: u64) -> Option<bool> {
     // One guarded foreground reload per selection, even across navigation.
     if background { self.selected_reload_used = false; }
@@ -3442,7 +3449,7 @@ impl SessionManager {
     tauri::async_runtime::spawn(async move {
       let mut retry_after = HashMap::new();
       #[derive(Default)]
-      struct Probe { missed: bool, recovery: ReviewRecovery, notice: ReviewNotice }
+      struct Probe { missed: bool, recovery: ReviewRecovery, notice: ReviewNotice, epoch: u64 }
       // Keep a single startup retry per native view across document reloads.
       // Space reloads out when several profiles get stuck together.
       let next_reload = Arc::new(AtomicU64::new(0));
@@ -3458,9 +3465,11 @@ impl SessionManager {
               Self::resume_warm_entry_if_needed(&app, entry, locked.store.settings.auto_approve);
               let demand = Self::muse_has_demand(&locked, key);
               let recovery = locked.muse_demand.get(key).is_some_and(|d| d.recovery_needed());
+              let epoch = locked.muse_demand.get(key).map_or(0, |d| d.recovery_epoch);
+              let pending = locked.muse_demand.get(key).is_some_and(|d| d.pending);
               let background = Self::review_in_background(&locked, key);
               let allow_idle_panel = background && manager.review_can_reload(&locked, key, entry.view_instance_id, now, false);
-              ready.push((key.clone(), entry.webview_label.clone(), entry.view_instance_id, background, allow_idle_panel, demand, recovery));
+              ready.push((key.clone(), entry.webview_label.clone(), entry.view_instance_id, background, allow_idle_panel, demand, recovery, epoch, pending));
             }
           }
           let failed = locked.prewarm_failed.iter()
@@ -3476,7 +3485,7 @@ impl SessionManager {
         };
         // Run independent checks so a stalled WebView cannot delay another account.
         probes.retain(|id, _| ready.iter().any(|(_, _, view, ..)| view == id));
-        for (key, label, view, background, allow_idle_panel, demand, recovery) in ready {
+        for (key, label, view, background, allow_idle_panel, demand, recovery, epoch, pending) in ready {
           let Some(wv) = app.get_webview(&label) else { continue };
           // A WebView callback can take longer than one loop iteration.
           let Ok(mut probe) = probes.entry(view).or_default().clone().try_lock_owned() else { continue };
@@ -3484,16 +3493,17 @@ impl SessionManager {
           let handle = app.clone();
           let next_reload = Arc::clone(&next_reload);
           tauri::async_runtime::spawn(async move {
+            if probe.epoch != epoch { probe.recovery.begin_episode(); probe.epoch = epoch; }
             let missed = probe.missed;
             let allow_selected = !probe.recovery.selected_reload_used;
             let allow_startup = !probe.recovery.startup_done && (background || allow_selected);
             let now = now_ms();
             let cooling = now < probe.recovery.reload_after;
-            let phase = probe.recovery.phase(now);
+            let phase = if recovery { probe.recovery.phase(now) } else { "" };
             let allow_recovery = recovery && probe.recovery.attempts < 3;
             let js = format!(r#"(() => {{
               const s = window.__museBoardReview;
-              if (!s?.pulse?.({background}, {missed}, {allow_startup}, {cooling}, '{phase}', {allow_idle_panel}, {allow_selected}, {demand}, {allow_recovery})) return JSON.stringify(false);
+              if (!s?.pulse?.({background}, {missed}, {allow_startup}, {cooling}, '{phase}', {allow_idle_panel}, {allow_selected}, {demand}, {allow_recovery}, {epoch}, {pending})) return JSON.stringify(false);
               return JSON.stringify([s.status, s.revision, s.documentStart, s.connected === true]);
             }})()"#);
             let response = Self::eval_json_callback(&wv, &js).await;
@@ -3566,8 +3576,7 @@ impl SessionManager {
         return (Self::review_cold_status(&locked, &key).into(), 0);
       };
       if !entry.paint_ready { return ("starting".into(), 0); }
-      let lifecycle = Self::review_in_background(&locked, &key).then(||
-        locked.muse_demand.get(&key).map(|d| d.status(true))).flatten();
+      let lifecycle = locked.muse_demand.get(&key).map(|d| d.status(true));
       (entry.webview_label.clone(), lifecycle)
     };
     let Some(wv) = app.get_webview(&label) else { return ("absent".into(), 0) };
@@ -3587,10 +3596,11 @@ impl SessionManager {
         "holdForeground" | "holdRecent" | "holdDialog" | "holdTask" | "holdUpload" |
         "holdDraft" | "holdRequest" | "holdProgress" |
         "choices" | "manual" | "manualPayment" | "submitted" | "missing" | "error" |
-        "standbyLoaded" | "pageConnected" | "foregroundIdle" | "recoveryExhausted")) => s,
+        "standbyLoaded" | "pageConnected" | "foregroundIdle" | "recoveryExhausted" |
+        "retained" | "panelClosed" | "panelUnavailable")) => s,
       _ => "missing",
     };
-    let status = if matches!(status, "waiting" | "submitted" | "standbyLoaded") {
+    let status = if matches!(status, "waiting" | "submitted" | "standbyLoaded" | "retained" | "panelClosed") {
       lifecycle.unwrap_or(status)
     } else { status };
     (status.into(), result[1].as_u64().unwrap_or(0))
@@ -3615,6 +3625,9 @@ impl SessionManager {
       }
       let mut policy = serde_json::json!(policy);
       policy["demandActive"] = serde_json::json!(Self::muse_has_demand(&locked, &key));
+      policy["recoveryAllowed"] = serde_json::json!(locked.muse_demand.get(&key).is_some_and(|d| d.recovery_needed()));
+      policy["pendingDemand"] = serde_json::json!(locked.muse_demand.get(&key).is_some_and(|d| d.pending));
+      policy["accountName"] = serde_json::json!(locked.store.accounts.iter().find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid).map(|a| a.alias.as_str()).unwrap_or(""));
       (entry.webview_label.clone(), policy, REVISION.fetch_add(1, Ordering::Relaxed))
     };
     if let Some(wv) = app.get_webview(&label) {
