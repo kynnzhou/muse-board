@@ -52,7 +52,8 @@ async function index(action: string, page: string): Promise<Result[]> {
   return (list || []).filter(item => !item.trashedAtMs).map(item => ({ page, id: item.id, status: item.status,
     title: [item.code, item.name || item.prompt].filter(Boolean).join(" · ") || item.id }));
 }
-export function LakeShell({ host, page, rows, go, controls, queueLabel, version, dark, toggleTheme, windowAction, platform, locked }: {
+export function LakeShell({ host, page, rows, phaseLabel, go, controls, queueLabel, version, dark, toggleTheme, windowAction, platform, locked }: {
+  phaseLabel(phase: Job["phase"]): string;
   host: LakeHost; page: string; rows: Job[]; go: (page: string, id?: string) => void;
   controls: ReactNode; queueLabel: string; version?: string; dark: boolean; toggleTheme(): void;
   windowAction?: (action: string) => void; platform: string; locked: boolean;
@@ -64,6 +65,7 @@ export function LakeShell({ host, page, rows, go, controls, queueLabel, version,
   const [results, setResults] = useState<Result[]>([]);
   const [loading, setLoading] = useState(false);
   const [partial, setPartial] = useState(false);
+  const [retry, reload] = useState(0);
   const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const [history, setHistory] = useState({ stack: [page], at: 0 });
@@ -147,7 +149,7 @@ export function LakeShell({ host, page, rows, go, controls, queueLabel, version,
       setResults(list.flatMap(r => r.status === "fulfilled" ? r.value : []));
     });
     return () => { live = false; };
-  }, [panel]);
+  }, [panel, retry]);
   const term = query.trim().toLowerCase();
   const match = (value: string) => value.toLowerCase().includes(term);
   const alerts = rows.filter(r => ["review", "error", "done"].includes(r.phase));
@@ -163,8 +165,11 @@ export function LakeShell({ host, page, rows, go, controls, queueLabel, version,
     {links(primary)}<small>{text("协作与管理","Workspace")}</small>{links(manage)}
     <div className="lake-push"/>
     {!!rows.length && <><button className="lake-pin" title={text("常用账号","Quick accounts")} onClick={() => open("pins")}><Pin/><span>{text("常用账号","Quick accounts")}</span><Plus/></button>
-      {shortcuts.map(r => <button key={r.account.uuid} title={name(r)} aria-label={name(r)} onClick={() => navigate("会话中心",r.account.uuid)}>
-        <i className={"mb-art art-" + rows.indexOf(r)%6}/><span>{name(r)}</span><i className={"lake-dot is-"+r.phase}/></button>)}</>}
+      {shortcuts.map(r => {
+        const label = name(r) + " · " + phaseLabel(r.phase);
+        return <button key={r.account.uuid} title={label} aria-label={label} onClick={() => navigate("会话中心",r.account.uuid)}>
+          <i className={"mb-art art-" + rows.indexOf(r)%6}/><span>{name(r)}</span><i className={"lake-dot is-"+r.phase}/></button>;
+      })}</>}
     <div className="lake-bottom">
       <button title={tr("应用设置")} aria-label={tr("应用设置")} aria-current={settings?"page":undefined} onClick={() => navigate("应用设置")}>{settings && <i className="lake-indicator"/>}<Settings2/><span>{text("设置","Settings")}</span></button>
       <button title={tr(version || "检查更新")} aria-label={tr("检查更新")} onClick={() => navigate("检查更新")}><RefreshCw/>{version && <i className="mb-release-dot"/>}</button>
@@ -227,9 +232,12 @@ export function LakeShell({ host, page, rows, go, controls, queueLabel, version,
         </div><button onClick={() => {show(""); host.command();}}><Search/>{text("更多命令与群聊","More commands and groups")}</button></>}
         {panel === "alerts" && <>{alerts.map(r => result("任务工作台",r.account.uuid,name(r)+" · "+r.prompt,tr(r.phase === "review" ? "待审批" : r.phase === "error" ? "异常" : "已回复")))}
           {notifications.slice(0,60).map(r => result(r.page,r.id,r.title,tr(r.status === "waiting_approval" ? "待审批" : r.status === "failed" ? "异常" : r.status === "done" ? "已完成" : "待核对")))}
-          {!loading && !alerts.length && !notifications.length && <p>{text("暂无通知","No notifications")}</p>}</>}
+          {!loading && !partial && !alerts.length && !notifications.length && <p>{text("暂无通知","No notifications")}</p>}</>}
         {loading && <p className="lake-loading" role="status">{text("正在读取本机记录…","Loading local records…")}</p>}
-        {partial && <small>{text("部分本机记录暂时无法读取","Some local records are unavailable.")}</small>}
+        {partial && (panel === "alerts" ? <>
+          <p role="alert">{text("任务记录未加载", "Task history could not be loaded.")}</p>
+          <button onClick={() => { setLoading(true); setPartial(false); reload(n => n + 1); }}><RefreshCw/>{text("重试", "Retry")}</button>
+        </> : <small>{text("部分本机记录暂时无法读取","Some local records are unavailable.")}</small>)}
       </div>
     </dialog>
   </div>;

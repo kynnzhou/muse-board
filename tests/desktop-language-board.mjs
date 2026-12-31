@@ -35,6 +35,7 @@ window.sent = [];
 window.__TAURI_INTERNALS__ = { invoke: async (cmd, {action}) => {
   if (cmd !== "board_workspace") throw Error(cmd);
   if (action === "task_schedule") return defaultPolicy();
+  if (action === "employee_list") return [];
   if (action === "task_reservations") return { accounts: [], running: 0 };
   if (action === "task_list") return [{ id: "t", code: "T1", kind: "direct", prompt: "任务记录",
     result: { content: "已完成" }, status: "done", createdAt: 1700000000000 }];
@@ -43,7 +44,7 @@ window.__TAURI_INTERNALS__ = { invoke: async (cmd, {action}) => {
 const root = createRoot(document.getElementById("board"));
 const review = async () => ["submitted", 2];
 function render() {
-  root.render(<Board open queue={queue} add={() => {}} close={() => {}} visit={async () => {}} windowAction={() => {}}
+  root.render(<Board open queue={queue} add={() => { state.accounts = [account]; state.stateVersion++; queue.update(state); }} close={() => {}} visit={async () => {}} windowAction={() => {}}
     updates={() => {}} updateLabel="发现新版本" approval={async () => {}} readReview={review} />);
 }
 window.switchLanguage = next => { setLanguage(next); render(); };
@@ -169,7 +170,9 @@ test("First use, persisted dismissal and narrow navigation in both languages", a
     await page.evaluate(() => window.switchLanguage("en"));
   }
   await boot();
+  assert.equal(await page.locator('.mb-guide section button').first().innerText(), 'Add Muse account');
   await page.getByRole("button", {name:"Hide guide"}).click();
+  await page.locator('.mb-empty').getByRole('button', {name:'Add Muse account'}).waitFor();
   await boot();
   await page.getByRole("button", {name:"Getting started"}).click();
   await page.getByRole("button", {name:"Open Task history"}).waitFor();
@@ -177,6 +180,17 @@ test("First use, persisted dismissal and narrow navigation in both languages", a
     nodes.filter(n => n.scrollWidth > n.clientWidth + 1).map(n => [n.className,n.scrollWidth,n.clientWidth])), []);
   await checkWidth();
   await page.evaluate(() => window.switchLanguage("zh-CN"));
+  const guide = page.locator('.mb-guide section');
+  await guide.getByText('添加 Muse 账号').click();
+  await guide.getByText('新建任务').click();
+  await page.locator('.mb-fields textarea').first().fill('首次派单');
+  await page.getByRole('button', {name:/核对任务/}).click();
+  await page.getByRole('button', {name:'确认派发'}).click();
+  await page.waitForFunction(() => window.sent[0]?.content === '首次派单');
+  await guide.getByText('打开员工').click();
+  await page.locator('.emp-center').waitFor();
+  await page.getByRole('combobox', {name:'主导航'}).selectOption('任务工作台');
+  await page.getByRole('button', {name:'新手引导'}).click();
   await page.getByRole("button", {name:"打开任务记录"}).click();
   await page.getByRole("heading", {name:"任务中心"}).waitFor();
   await page.getByRole("combobox", {name:"主导航"}).selectOption("任务工作台");

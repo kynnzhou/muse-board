@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Check, Download, FileUp, Film, ImagePlus, Images, Layers, ListOrdered,
@@ -215,7 +215,14 @@ function QueueView({ queue, accounts, assets, run, pick, reuse }: {
           onClick={() => setFilter(key)}>{statusLabel(key)} {n}</Button>;
       })}
     </div>
-    {next >= 0 && <small>{b.paused ? text("已暂停新派发，仍会查询在途任务。", "The queue is paused. Tasks in progress are still being checked.") : text("离开创作工作台后，未派发任务将暂停。返回队列可继续。", "Leaving Creative Studio pauses unsent tasks. Return to the queue to resume them.")}</small>}
+    {(next >= 0 || b.jobs.some(j => j.status === "submitting")) && <>
+      <label><input type="checkbox" checked={!!b.pauseOnLeave}
+        onChange={e => { const checked = e.currentTarget.checked; run(() => queue.setPauseOnLeave(b.id, checked)); }} />
+        {text("离开创作台时暂停", "Pause this batch when leaving Studio")}</label>
+      <small>{b.paused ? text("已暂停新派发，仍会查询在途任务。", "The queue is paused. Tasks in progress are still being checked.") :
+        b.pauseOnLeave ? text("返回后需手动继续排队。", "Resume manually when you return.") :
+        text("切换页面后，本批次会继续派发。", "This batch continues in the background.")}</small>
+    </>}
     {filter && !b.jobs.some(j => j.status === filter) && <p>{text("当前状态下已无任务，请切回全部查看。", "No tasks have this status. Select All to see every task.")}</p>}
     {missing.length > 0 && <p role="alert">{text("账号不可用，固定任务不会改派", "Accounts unavailable. Assigned tasks will not be reassigned.")} · {missing.join(text("、", ", "))}</p>}
     {b.selected && <p>{text(`已采用 ${b.selected.assetId} · 来源任务 ${b.selected.taskId}，其余候选保留为草稿。`,
@@ -369,8 +376,7 @@ type Draft = {
 };
 const empty: Draft = { project: "", pool: [], prompt: "", kind: "image", repeat: "1", refs: [], rows: [], raw: "" };
 
-export function Studio({ accounts, visible, reference, consumed }: { visible?: boolean; reference?: string; consumed?: () => void; accounts: { uuid: string; alias: string }[] }) {
-  const lake = visible !== undefined;
+export function Studio({ accounts, visible, lake = visible !== undefined, reference, consumed }: { visible?: boolean; lake?: boolean; reference?: string; consumed?: () => void; accounts: { uuid: string; alias: string }[] }) {
   const [focus, setFocus] = useState("");
   const [review, check] = useState(false);
   const tabs = [text("创作", "Create"), text("批量", "Batch"), text("队列", "Queue"), text("素材与产物", "Assets and results")];
@@ -390,6 +396,7 @@ export function Studio({ accounts, visible, reference, consumed }: { visible?: b
   const batchFile = useRef<HTMLInputElement>(null);
   const area = useRef<HTMLDivElement>(null);
   const ids = JSON.stringify(accounts.map(a => a.uuid));
+  const hasWork = batches.some(b => b.jobs.some(j => active(j) || (!b.paused && j.status === "queued")));
   const delivered = batches.reduce((n, b) => n + b.jobs.filter(j => j.status === "done").length, 0);
   const images = useMemo(() => assets.filter(canReference), [assets]);
   const { pool, project, kind, repeat, rows, raw, refs, prompt } = draft;
@@ -409,12 +416,6 @@ export function Studio({ accounts, visible, reference, consumed }: { visible?: b
   useEffect(() => {
     let live = true;
     try {
-      const references = sessionStorage.getItem(referenceKey);
-      if (references) {
-        change({ refs: JSON.parse(references) });
-        sessionStorage.removeItem(referenceKey);
-        setNotice("已从素材库载入参考图，请核对后提交。");
-      }
       let stored = localStorage.getItem(queueKey);
       const restored = restoreQueue(stored);
       setBatches(restored);
@@ -429,7 +430,23 @@ export function Studio({ accounts, visible, reference, consumed }: { visible?: b
     return () => { live = false; };
   }, []);
   useEffect(() => {
-    if (!queue) return;
+    if (visible === false) return;
+    try {
+      const references = sessionStorage.getItem(referenceKey);
+      if (references) {
+        show(0);
+        change({ refs: JSON.parse(references) });
+        sessionStorage.removeItem(referenceKey);
+        setNotice("已从素材库载入参考图，请核对后提交。");
+      }
+    } catch (e) { setError(report(e)); }
+  }, [visible]);
+  useLayoutEffect(() => {
+    try { queue?.setVisible(visible !== false); }
+    catch (e) { setError(report(e)); }
+  }, [queue, visible]);
+  useEffect(() => {
+    if (!queue || !hasWork) return;
     let live = true;
     const accountIds: string[] = JSON.parse(ids);
     // A slow account must not block polling or dispatch on another account.
@@ -438,9 +455,8 @@ export function Studio({ accounts, visible, reference, consumed }: { visible?: b
       if (live) setError(report(e));
     });
     const timer = window.setInterval(tick, 1800);
-    void tick();
     return () => { live = false; clearInterval(timer); };
-  }, [queue, ids]);
+  }, [queue, ids, hasWork]);
   useEffect(() => {
     let live = true;
     if (visible === false) return;
@@ -516,6 +532,7 @@ export function Studio({ accounts, visible, reference, consumed }: { visible?: b
   const candidates = refs.flatMap(id => images.filter(a => a.id === id));
   const current = candidates.find(a => a.id === focus) ?? candidates[0];
   const canvas = lake && !batch && tab === 0;
+  if (visible === false) return null;
   return <main className="mb-main mb-studio">
     <div className="mb-heading">
       <h1>{text("创作工作台", "Creative Studio")}</h1>

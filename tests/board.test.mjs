@@ -248,3 +248,13 @@ test("queue keeps original drafts separate and restores them after failures", as
   await flush();
   assert.deepEqual(restored.at(-1), ["0", outgoing, original]);
 });
+
+test("a cancelled reply leaves its account available for a new job", async () => {
+  const { q, update, data, calls } = harness();
+  update("0", "cancelled");
+  q.update(data);
+  assert.equal(q.rows()[0].phase, "cancelled");
+  q.enqueue({ 0: "new job" });
+  await flush();
+  assert.deepEqual(calls, [["0", "new job"]]);
+});

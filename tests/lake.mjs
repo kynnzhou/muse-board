@@ -49,6 +49,9 @@ try {
     api.invoke = async (cmd,args) => {
       if (cmd === 'board_workspace') {
         const {action,args:payload} = args;
+        if (action === 'task_list' && window.failTasks) throw Error('read failed');
+        if (action === 'task_list' && window.notifications) return window.notifications;
+        if (action === 'asset_list' && window.failAssets && payload.details) throw Error('read failed');
         if (action==='asset_trash') {
           if (payload.id==='1') throw Error('busy');
           trashed.add(payload.id); return;
@@ -93,6 +96,48 @@ try {
       continue;
     }
     if (!classic && lang === 'zh-CN') {
+      for (const content of ['', '部分输出']) {
+        await page.evaluate(content => window.setBoardChats([{providerId:'muse', accountUuid:'row-0', messages:[
+          {id:'u',role:'user',status:'done',content:'已停止的任务'},
+          {id:'a',role:'assistant',status:'cancelled',content},
+        ]}]), content);
+        await page.locator('.mb-row[data-phase="cancelled"]').click();
+        const detail = page.locator('.mb-detail');
+        await detail.getByText('已取消').first().waitFor();
+        if (content) await detail.getByText(content).waitFor();
+        assert.doesNotMatch(await detail.innerText(), /正在等待回复/);
+        await detail.getByRole('button',{name:'收起详情'}).click();
+      }
+      await page.evaluate(() => window.setBoardChats([]));
+      for (const records of [[], [{ id:'n1', prompt:'重试结果', status:'done' }]]) {
+        await page.evaluate(() => { window.failTasks = true; });
+        await top('通知');
+        await page.getByText('任务记录未加载').waitFor();
+        assert.equal(await page.getByText('暂无通知').count(), 0);
+        await page.evaluate(rows => { window.failTasks = false; window.notifications = rows; }, records);
+        await page.locator('.lake-pop').getByText('重试').click();
+        await page.getByText(records.length ? '重试结果' : '暂无通知').waitFor();
+        await page.keyboard.press('Escape');
+      }
+      await page.evaluate(() => {
+        window.notifications = [];
+        window.failTasks = true;
+        window.setBoardChats(['waiting_approval', 'error'].map((status,i) => ({
+          providerId:'muse', accountUuid:'row-'+i, messages:[{role:'assistant',id:'a'+i,status,content:'审核'}],
+        })));
+      });
+      await top('通知');
+      await page.getByText('任务记录未加载').waitFor();
+      await page.locator('.lake-pop').getByRole('button',{name:/CEO007.*待审批/}).waitFor();
+      await page.keyboard.press('Escape');
+      await page.evaluate(() => { window.failTasks = false; });
+      await top('任务队列');
+      await page.getByRole('button',{ name:'1 待审批' }).click();
+      await page.getByRole('tab',{name:/待审批/,selected:true}).waitFor();
+      assert.equal(await page.locator('.mb-row').count(), 1);
+      assert.match(await page.locator('.mb-row').innerText(), /CEO007/);
+      await page.getByRole('tab',{name:/全部/}).click();
+      await page.evaluate(() => window.setBoardChats([]));
       await page.getByRole('button',{name:'任务视图'}).click();
       await page.locator('.lake-task').first().click();
       await page.locator('.mb-composer textarea').fill('湖面草稿');
@@ -129,7 +174,7 @@ try {
         await nav('会话中心'); await page.waitForSelector('#app:not([inert])');
       }
       await nav('任务工作台');
-      await page.locator('.lake-shell nav button[title="CEO007"]').click();
+      await page.locator('.lake-shell nav button[title="CEO007 · 空闲"]').click();
       await page.waitForSelector('.wx-stage-webview'); // shortcuts preserve web mode
       await nav('任务工作台');
       await page.locator('.mb-detail-end > button').last().click();
@@ -139,7 +184,18 @@ try {
       await snap('lake-chat');
       await nav('团队中心'); await page.waitForSelector('.mb-team'); await snap('lake-team');
       await nav('员工'); await page.waitForSelector('.emp-detail'); await snap('lake-employee');
-      await nav('素材库'); await page.waitForSelector('.lake-cover img'); await snap('lake-assets');
+      await page.evaluate(() => { window.failAssets = true; });
+      await nav('素材库');
+      const library = page.locator('.mb-assets');
+      await library.getByRole('alert').waitFor();
+      for (const name of ['收藏','全部']) {
+        await library.getByRole('button',{ name, exact:true }).click();
+        assert.match(await library.innerText(), /读取归档列表失败/);
+        assert.doesNotMatch(await library.innerText(), /0 件素材|原件就会显示|当前没有匹配/);
+      }
+      await page.evaluate(() => { window.failAssets = false; });
+      await library.getByText('重试').click();
+      await page.waitForSelector('.lake-cover img'); await snap('lake-assets');
       await page.locator('.lake-cover').first().click();
       await page.waitForSelector('.lake-lightbox img');
       await page.keyboard.press('ArrowRight');
@@ -147,6 +203,28 @@ try {
       await page.getByRole('button',{name:'放大',exact:true}).click();
       await page.waitForSelector('.lake-lightbox [data-zoomed=true]');
       await snap('lake-preview');
+      const viewport = page.locator('.lake-lightbox .lake-viewport');
+      for (let i = 0; i < 11; i++) await viewport.press('+');
+      await page.getByRole('button',{name:'适应画布'}).filter({hasText:'400%'}).waitFor();
+      const box = await viewport.boundingBox();
+      for (let i = 0; i < 3; i++) {
+        await page.mouse.move(box.x + 5, box.y + box.height / 2);
+        await page.mouse.down();
+        await page.mouse.move(box.x + box.width - 5, box.y + box.height / 2);
+        await page.mouse.up();
+      }
+      for (const width of [640, 1360]) {
+        await page.setViewportSize({width, height:860});
+        await page.waitForFunction(() => {
+          const el = document.querySelector('.lake-lightbox .lake-viewport');
+          const img = el.querySelector('img');
+          const fitted = Math.min(el.clientWidth, el.clientHeight * img.naturalWidth / img.naturalHeight);
+          const dx = new DOMMatrix(getComputedStyle(el.firstElementChild).transform).m41;
+          return Math.abs(dx - Math.max(0, (4 * fitted - el.clientWidth) / 2)) < 2;
+        });
+      }
+      await page.getByRole('button',{name:'适应画布'}).click();
+      assert.ok(await viewport.evaluate(el => new DOMMatrix(getComputedStyle(el.firstElementChild).transform).isIdentity));
       await page.keyboard.press('Escape');
       await page.waitForSelector('.lake-lightbox',{state:'detached'});
       const picks = page.locator('.mb-asset-info input');
@@ -180,7 +258,32 @@ try {
       await nav('外部接入'); await page.waitForSelector('.aa-main .team-tabs'); await snap('lake-access');
       await page.locator('.aa-main').getByRole('button',{name:'技能',exact:true}).click(); await page.waitForSelector('.agent-skill');
       await nav('应用设置'); await page.waitForSelector('.settings-modal-card'); await snap('lake-settings');
+      await page.evaluate(() => { window.confirms = 0; window.confirm = () => { window.confirms++; return true; }; });
+      const zoomIn = async () => {
+        await page.click('[data-settings-tab="appearance"]');
+        await page.click('[data-ui-zoom-preset="125"]');
+        await page.keyboard.press('Control+=');
+        assert.equal(await page.locator('#modal-ui-zoom-pct').innerText(),'130%');
+      };
+      await zoomIn();
+      await page.keyboard.press('Escape');
+      await page.waitForFunction(() => window.zoomCalls.at(-1).zoomPercent === 100);
+      assert.deepEqual(await page.evaluate(() => window.zoomCalls.slice(-3).map(c => c.persist)), [false,false,false]);
+      assert.equal(await page.evaluate(() => window.confirms), 1);
+      await page.reload();
+      await nav('应用设置');
+      await page.click('[data-settings-tab="appearance"]');
+      assert.equal(await page.locator('#modal-ui-zoom-pct').innerText(),'100%');
+      await zoomIn();
+      await page.click('#modal-confirm-btn');
+      await page.locator('.settings-modal-card').waitFor({state:'detached'});
+      await page.reload();
+      await page.evaluate(() => { window.confirms = 0; window.confirm = () => { window.confirms++; return true; }; });
+      await nav('应用设置');
       await page.locator('[data-settings-tab="appearance"]').click();
+      assert.equal(await page.locator('#modal-ui-zoom-pct').innerText(),'130%');
+      await page.click('[data-ui-zoom-preset="125"]');
+      await page.keyboard.press('Control+=');
       for (const [key,value] of [['motion','off'],['surface','solid'],['motion','simple'],['motion','full'],['surface','glass']]) {
         await page.locator('[data-lake-option="'+key+'"][value="'+value+'"]').click();
         assert.equal(await page.locator('html').getAttribute('data-lake-'+key),value);
@@ -194,6 +297,7 @@ try {
       await page.locator('[data-layout-lake="true"]').click();
       await page.waitForSelector('.lake-shell',{state:'attached'});
       await page.locator('#settings-close-x-btn').click();
+      assert.equal(await page.evaluate(() => window.confirms), 0);
       await nav('任务工作台');
       for (const width of [1280,1125,1024,900,768,390,320]) {
         await page.setViewportSize({width,height:760});
@@ -201,6 +305,27 @@ try {
         assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth && document.querySelector('.lake-top').scrollWidth<=innerWidth+1),'overflow '+width);
       }
       await page.setViewportSize({width:1360,height:860});
+      await top('任务队列');
+      await page.getByRole('button', {name:'暂停派发'}).click();
+      await page.getByRole('button', {name:'继续派发'}).waitFor();
+      await page.keyboard.press('Escape');
+      await page.evaluate(() => window.setBoardChats([{providerId:'muse', accountUuid:'row-1',
+        messages:[{role:'assistant',id:'approve',status:'waiting_approval',content:'审核'}]}]));
+      await page.locator('.mb-row').filter({hasText:'CEO007'}).click();
+      await page.locator('.mb-composer textarea').fill('排队任务');
+      await page.getByRole('button',{name:'核对当前任务'}).click();
+      await page.getByRole('button',{name:'确认派发'}).click();
+      const markers = [];
+      for (const name of ['CEO007 · 排队中','文章002 · 待审批']) {
+        const shortcut = page.locator('.lake-shell nav').getByRole('button',{name,exact:true});
+        assert.equal(await shortcut.getAttribute('title'),name);
+        markers.push(await shortcut.locator('.lake-dot').evaluate(el => {
+          const css = getComputedStyle(el);
+          return [css.backgroundColor, css.borderRadius];
+        }));
+      }
+      assert.notEqual(markers[0][0],markers[1][0]);
+      assert.notEqual(markers[0][1],markers[1][1]);
     }
     if (!classic) assert.equal(await page.locator('.lake-shell').count(),1);
   }

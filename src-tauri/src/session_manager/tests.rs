@@ -2,6 +2,36 @@
   use super::*;
   use crate::storage::save_store_atomic;
 
+  #[test]
+  fn topic_deletion_checks_both_live_and_archived_replies_under_lock() {
+    let mut chat: CueDirectChatRecord = serde_json::from_value(serde_json::json!({
+      "providerId":"muse", "accountUuid":"test", "activeTopicId":"A", "threadUrl":"thread",
+      "messages":[{"id":"a", "role":"assistant"}],
+      "archivedTopics":[{"id":"B", "title":"old", "messages":[{"id":"b", "role":"assistant"}]}]
+    })).unwrap();
+    for status in [GroupReplyStatus::Queued, GroupReplyStatus::Sending, GroupReplyStatus::Streaming,
+      GroupReplyStatus::WaitingApproval] {
+      chat.messages[0].status = status;
+      chat.archived_topics[0].messages[0].status = status;
+      let before = chat.clone();
+      assert!(SessionManager::remove_confirmed_topic(&mut chat, "A", true, 1, "a", 0).is_err());
+      assert!(SessionManager::remove_confirmed_topic(&mut chat, "B", false, 1, "b", 0).is_err());
+      assert_eq!(chat, before);
+    }
+    chat.messages[0].status = GroupReplyStatus::Done;
+    chat.archived_topics[0].messages[0].status = GroupReplyStatus::Done;
+    assert!(SessionManager::remove_confirmed_topic(&mut chat, "__current__", true, 1, "a", 0).is_err());
+    assert!(SessionManager::remove_confirmed_topic(&mut chat, "B", true, 1, "b", 0).is_err());
+    assert!(SessionManager::remove_confirmed_topic(&mut chat, "A", true, 1, "a", 2).is_err());
+    assert!(SessionManager::remove_confirmed_topic(&mut chat, "A", true, 3, "other", 2).is_err());
+    SessionManager::remove_confirmed_topic(&mut chat, "B", false, 1, "b", 0).unwrap();
+    assert!(chat.archived_topics.is_empty());
+    assert_eq!(chat.thread_url.as_deref(), Some("thread"));
+    SessionManager::remove_confirmed_topic(&mut chat, "A", true, 3, "a", 2).unwrap();
+    assert!(chat.messages.is_empty() && chat.thread_url.is_none());
+    assert_ne!(chat.active_topic_id.as_deref(), Some("A"));
+  }
+
   #[tokio::test]
   async fn compact_snapshot_filters_accounts_and_shares_full_snapshot_ordering() {
     let dir = tempfile::tempdir().unwrap();
@@ -1212,6 +1242,20 @@
       muse_session_mode: None,
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
+
+    for (body, attachment, expected) in [
+      ("整理会议纪要", "@「全体成员」", &m1),
+      ("整理会议纪要", "@Muse2 请看", &m1),
+      ("@Muse2 请总结", "@「全体成员」", &m2),
+      ("", "重发旧材料 @Muse2 @「全体成员」", &m1),
+    ] {
+      let (recipients, stored) = SessionManager::route_group_text_locked(
+        &mut locked, "g-mutex-1", body, attachment, &eligible, Some(vec![m1.clone()]), None, 9000,
+      ).unwrap();
+      assert_eq!(recipients.len(), 1);
+      assert_eq!(&recipients[0].0, expected);
+      assert!(stored.starts_with(body) && stored.ends_with(attachment));
+    }
 
     // 显式点名 @Muse1 + 同时传 auto_channels=["muse", "hark"]：
     // Muse 渠道与 @Muse1 互斥被过滤；跨渠道的 Hark 自动按最高剩余额度选中 Hark2

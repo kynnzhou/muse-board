@@ -39,6 +39,7 @@ import {
   CircleCheck,
   CircleDashed,
   Clock3,
+  Contact,
   Copy,
   FileText,
   Hourglass,
@@ -80,6 +81,7 @@ const Employees = deferredPage(() => import("./Employees").then(module => module
 
 const phases = {
   idle: ["空闲", Circle],
+  cancelled: ["已取消", X],
   running: ["生成中", LoaderCircle],
   sending: ["派发中", LoaderCircle],
   review: ["待审批", Hourglass],
@@ -242,13 +244,14 @@ export function Board({
     [drawer, showDrawer] = useState(false);
   const [page, setPage] = useState("");
   const [practice, setPractice] = useState(false);
+  const [firstUse] = useState(() => !queue.rows().length);
   const [sharedText, fill] = useState("");
   const [teamQuery, findLibrary] = useState("");
   const scrollTop = useRef(0);
   const [target, setTarget] = useState("");
   const [studioReady, startStudio] = useState(false);
   const [incoming, setIncoming] = useState("");
-  const inStudio = !!lake && page === "创作台" && open;
+  const inStudio = page === "创作台" && open;
   useEffect(() => { if (inStudio) startStudio(true); }, [inStudio]);
   const consumed = useRef(entry && !open ? entry : undefined);
   const [drafts, setDrafts] = useState<Record<string, string>>(() => demo ? {} : readDrafts()),
@@ -256,6 +259,21 @@ export function Board({
     [review, setReview] = useState<string[]>([]),
     [batch, setBatch] = useState(false);
   const [savingApproval, setSavingApproval] = useState(false);
+  const [grant, setGrant] = useState<{ id: string; account: string; label: string;
+    kind: Parameters<NonNullable<BoardProps["approval"]>>[1] }>();
+  const approvalScope = tr("后台处理当前及后续待审请求，不限联系人或网站。仅在任务来源可信时开启。");
+  const scriptScope = tr("脚本模式自动点「使用浏览器」「允许一次」「允许」「接受」，包括上传和多文件接收。关闭后恢复分项设置。");
+  async function saveApproval(id: string, kind: NonNullable<typeof grant>["kind"], enabled: boolean) {
+    if (!approval || savingApproval) return;
+    setSavingApproval(true);
+    try {
+      await approval(id, kind, enabled);
+    } catch (error) {
+      window.alert(tr("自动审批设置异常：") + boardError(tBackend(String(error))));
+    } finally {
+      setSavingApproval(false);
+    }
+  }
   const [plans, setPlans] = useState<Record<string, Choice[] | null>>({});
   const retries = useRef(new Map<string, { context: string; selected: Set<string> }>());
   const [verifying, setVerifying] = useState(false);
@@ -434,6 +452,10 @@ export function Board({
     document.documentElement.dataset.platform ||
     (navigator.platform.startsWith("Win") ? "windows" : "macos");
   const compact = window.matchMedia("(max-width: 1050px)").matches;
+  const detailTrigger = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    if (!compact) showDrawer(false);
+  }, [compact]);
   const dark = document.documentElement.dataset.theme === "dark";
   const confirming = review.length > 0,
     modal = batch || confirming;
@@ -463,6 +485,7 @@ export function Board({
   }, [queue, revision, drafts]);
   useEffect(() => {
     if (!open) {
+      setGrant(undefined);
       setReview([]);
       setBatch(false);
       showDrawer(false);
@@ -480,7 +503,7 @@ export function Board({
     return () => clearTimeout(timer);
   }, [notice]);
   useEffect(() => {
-    if (!open || modal) return;
+    if (!open || modal || grant) return;
     const key = (ev: KeyboardEvent) => {
       if (ev.isComposing || ev.defaultPrevented || document.querySelector('.team-dialog,dialog[open],[role="dialog"][data-state="open"]')) return;
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
@@ -499,8 +522,8 @@ export function Board({
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
-  }, [open, modal, drawer, query, demo, close, page]);
-  if (!open && !lake) return null;
+  }, [open, modal, grant, drawer, query, demo, close, page]);
+  if (!open && !lake && !studioReady) return null;
   const rows = queue.rows(),
     find = (id: string) => rows.find((r) => idOf(r) === id);
   const visible = rows.filter(
@@ -542,7 +565,16 @@ export function Board({
     setAccounts(value);
     showDrawer(false);
   }
-  function inspect(r: Job) {
+  function closeDetail() {
+    showDrawer(false);
+    if (!compact) showDetail(false);
+  }
+  function toggleDetail(event: MouseEvent<HTMLButtonElement>) {
+    if (activeDetail) return closeDetail();
+    if (current) inspect(current, event.currentTarget);
+  }
+  function inspect(r: Job, trigger?: HTMLElement) {
+    if (compact && !drawer) detailTrigger.current = trigger ?? null;
     select(idOf(r));
     showDetail(true);
     showDrawer(compact);
@@ -646,7 +678,7 @@ export function Board({
     const { account: a, phase, prompt } = r;
     const draft = drafts[a.uuid]?.trim();
     if (lake && list && !accounts) return (
-      <button key={a.uuid} className="mb-row lake-task" data-phase={phase} aria-pressed={!!activeDetail && r === current} onClick={() => inspect(r)}>
+      <button key={a.uuid} className="mb-row lake-task" data-phase={phase} aria-pressed={!!activeDetail && r === current} onClick={e => inspect(r, e.currentTarget)}>
         <span className={art(r)} />
         <span className="lake-task-name"><strong>{draft || prompt || name(r)}</strong>
           <small>{draft || prompt ? name(r) + " · " : ""}{draft ? tr("草稿") : r.hold ? tr(r.hold) : !prompt ? quota(r) : r.message?.content || quota(r)}</small></span>
@@ -659,7 +691,7 @@ export function Board({
         className="mb-row"
         data-phase={phase}
         aria-pressed={!!activeDetail && r === current}
-        onClick={() => inspect(r)}
+        onClick={e => inspect(r, e.currentTarget)}
       >
         <span className="mb-cover">
           <span className={art(r)} />
@@ -704,14 +736,20 @@ export function Board({
     const { account: a, phase, prompt, message: m, error } = r,
       id = a.uuid;
     const used = planUsage(a);
+    const switches = [
+      ["simple", tr("脚本模式 · 四种按钮")], ["browser", tr("使用浏览器")],
+      ["web", tr("访问网页")], ["receive", tr("接收单个文件")],
+    ] as const;
+    const running = switches.filter(([kind]) => kind !== "simple" && a.museAutoApproval?.[kind]);
     return (
       <aside className="mb-detail" aria-label={tr("详情")} key={id}>
         <div className="mb-detail-head">
-          <strong>{accounts ? tr("账号详情") : tr("任务详情")}</strong>
+          {compact ? <Dialog.Title asChild><strong>{accounts ? tr("账号详情") : tr("任务详情")}</strong></Dialog.Title>
+            : <strong>{accounts ? tr("账号详情") : tr("任务详情")}</strong>}
           <Button
             variant="icon"
             aria-label={tr("收起详情")}
-            onClick={() => (compact ? showDrawer(false) : showDetail(false))}
+            onClick={closeDetail}
           >
             <X />
           </Button>
@@ -792,12 +830,11 @@ export function Board({
                     <strong>{tr("自动审批")}</strong>
                     <span>{demo ? tr("本地模拟") : savingApproval ? tr("保存中…") : Object.values(a.museAutoApproval ?? {}).some(Boolean) ? tr("后台运行已开启") : tr("仅此账号")}</span>
                   </div>
-                  {([
-                    ["simple", tr("脚本模式 · 四种按钮")],
-                    ["browser", tr("使用浏览器")],
-                    ["web", tr("访问网页")],
-                    ["receive", tr("接收单个文件")],
-                  ] as const).filter(([kind]) => !a.museAutoApproval?.simple || kind === "simple").map(([kind, label]) => (
+                  <div className="mb-approval-scope"><strong>{name(r)}</strong> · {approvalScope} {scriptScope}</div>
+                  {!a.museAutoApproval?.simple && running.length > 0 && <strong role="status">
+                    {text("运行中的分项：", "Active rules: ")}{running.map(([, label]) => label).join(" / ")}
+                  </strong>}
+                  {switches.filter(([kind]) => !a.museAutoApproval?.simple || kind === "simple").map(([kind, label]) => (
                     <label className="mb-approval-toggle" key={kind}>
                       <span>{label}</span>
                       <input
@@ -805,16 +842,9 @@ export function Board({
                         role="switch"
                         disabled={savingApproval}
                         checked={Boolean(a.museAutoApproval?.[kind])}
-                        onChange={async (event) => {
-                          const enabled = event.currentTarget.checked;
-                          setSavingApproval(true);
-                          try {
-                            await approval(id, kind, enabled);
-                          } catch (error) {
-                            window.alert(tr("自动审批设置异常：") + boardError(tBackend(String(error))));
-                          } finally {
-                            setSavingApproval(false);
-                          }
+                        onChange={event => {
+                          if (event.currentTarget.checked) setGrant({ id, account: name(r), kind, label });
+                          else void saveApproval(id, kind, false);
                         }}
                       />
                     </label>
@@ -822,8 +852,6 @@ export function Board({
                   {readReview && Object.values(a.museAutoApproval ?? {}).some(Boolean) && (
                     <ReviewStatus key={id} id={id} read={readReview} />
                   )}
-                  <small>{tr("脚本模式自动点「使用浏览器」「允许一次」「允许」「接受」，包括上传和多文件接收。关闭后恢复分项设置。")}</small>
-                  <small>{tr("后台处理当前及后续待审请求，不限联系人或网站。仅在任务来源可信时开启。")}</small>
                 </div>
               )}
               {manage && (
@@ -870,6 +898,7 @@ export function Board({
               <p>
                 {(error && boardError(tBackend(error))) ||
                   m?.content ||
+                  (m?.status === "cancelled" && tr("已取消")) ||
                   (m?.stageLabel && tr(tBackend(m.stageLabel))) ||
                   (phase === "queued"
                     ? tr("等待空闲并发位")
@@ -959,7 +988,7 @@ export function Board({
             aria-label={approvals.length + " " + tr("待审批")}
             onClick={() => {
               navigate(false);
-              setFilter("待处理");
+              setFilter(lake ? "待审批" : "待处理");
               inspect(approvals[0]);
             }}>
             <span>{approvals.length} {tr("待审批")}</span>
@@ -996,7 +1025,7 @@ export function Board({
   return (
     <>
     {lake && <LakeShell host={lake} page={lake.mode === "settings" ? "应用设置" : !open ? "会话中心" : page || (team ? "团队中心" : accounts ? "账号管理" : "任务工作台")}
-      platform={platform} windowAction={windowAction} rows={rows} version={updateLabel} locked={modal || practice}
+      platform={platform} windowAction={windowAction} rows={rows} phaseLabel={phase => tr(phases[phase][0])} version={updateLabel} locked={modal || practice}
       controls={queueControls} queueLabel={queue.stopped ? tr("已暂停") : running + " " + tr("运行中")}
       dark={dark} toggleTheme={() => theme?.(!dark)} go={(to, id) => {
         if (to === "会话中心") {
@@ -1020,18 +1049,15 @@ export function Board({
         }
       }}/>}
     {/* Keep the single queue owner alive while the user checks chat or picks assets. */}
-    {lake && (inStudio || studioReady) && <div className={inStudio ? "mb-panel" : ""} hidden={!inStudio}>
-      <Studio visible={inStudio} reference={incoming} consumed={() => setIncoming("")} accounts={rows.map(r => r.account)}/>
-    </div>}
-    {open && !inStudio && <div
-      className={
+    {(open || studioReady) && <div hidden={!open}
+      className={!open ? "" :
         "mb-panel" +
         (collapsed ? " folded" : "") +
         (activeDetail ? " showing" : "") +
         (demo ? " demo" : "")
       }
     >
-      {!lake && <><nav className="mb-nav" aria-label={tr("主导航")}>
+      {open && !lake && <><nav className="mb-nav" aria-label={tr("主导航")}>
         <div className="mb-brand" onMouseDown={drag}>
           <img src={logo} alt="" />
           <b>Muse Board</b>
@@ -1060,7 +1086,7 @@ export function Board({
             <BookOpen /><span>{tr("团队中心")}</span>
           </Button>}
           {!demo && ([
-            ["员工", UsersRound], ["任务记录", ListChecks], ["创作台", Clapperboard], ["素材库", Archive], ["外部接入", KeyRound],
+            ["员工", Contact], ["任务记录", ListChecks], ["创作台", Clapperboard], ["素材库", Archive], ["外部接入", KeyRound],
           ] as const).map(([name, Icon]) => (
             <Button key={name} variant="link" aria-label={tr(name)} aria-pressed={page === name}
               onClick={() => { setPage(name); setTeam(false); showDrawer(false); }}>
@@ -1212,7 +1238,7 @@ export function Board({
           aria-label={tr("切换详情")}
           aria-pressed={!!activeDetail}
           disabled={!current || team || !!page}
-          onClick={() => (compact ? showDrawer(!drawer) : showDetail(!detail))}
+          onClick={toggleDetail}
         >
           <PanelRight />
         </Button>
@@ -1242,10 +1268,13 @@ export function Board({
           </div>
         )}
       </header></>}
+      {(inStudio || studioReady) && <Studio visible={inStudio} lake={!!lake} reference={incoming}
+        consumed={() => setIncoming("")} accounts={rows.map(r => r.account)}/>}
+      {open && !inStudio && <>
       {page === "员工" ? <Employees openTeam={lake ? id => { select(id); findLibrary(""); setPage(""); setTeam(true); } : undefined} key={target} initialId={target} accounts={rows.map(r => r.account)} dispatch={async (employeeId, prompt, revision, autonomous) => {
         const requestId = crypto.getRandomValues(new Uint32Array(4)).join("-");
         await invoke("board_workspace", {action: "task_create", args: {employeeId, prompt, revision, requestId, autonomous}});
-      }}/> : page === "任务记录" ? <TaskCenter key={target} initialId={target} back={historyButton}/> : page === "外部接入" ? <AgentAccess configure={lake ? () => lake.configure("mcp") : undefined}/> : page === "创作台" ? <Studio accounts={rows.map(r => r.account)}/> : page === "素材库" ? <Assets create={lake ? id => { setIncoming(id); setPage("创作台"); } : undefined} key={target} initialId={target}/> : team ? <Team queue={queue} rows={rows} selected={selected} select={select} query={lake ? teamQuery : query} search={lake ? findLibrary : undefined} clear={lake ? () => findLibrary("") : reset} notify={notify} add={add} /> :
+      }}/> : page === "任务记录" ? <TaskCenter key={target} initialId={target} back={historyButton}/> : page === "外部接入" ? <AgentAccess configure={lake ? () => lake.configure("mcp") : undefined}/> : page === "素材库" ? <Assets create={lake ? id => { setIncoming(id); setPage("创作台"); } : undefined} key={target} initialId={target}/> : team ? <Team queue={queue} rows={rows} selected={selected} select={select} query={lake ? teamQuery : query} search={lake ? findLibrary : undefined} clear={lake ? () => findLibrary("") : reset} notify={notify} add={add} /> :
       <main className="mb-main">
         <div className="mb-heading">
           <h1>{accounts ? tr("账号管理") : tr("任务工作台")}</h1>
@@ -1255,7 +1284,7 @@ export function Board({
             <Button variant="icon" aria-label={tr("刷新状态")} disabled={refreshing} onClick={async () => {
               refresh(true); try { await queue.refresh(); } finally { refresh(false); }
             }}><RefreshCw className={refreshing ? "mb-spin" : ""}/></Button>
-            <Button variant="icon" aria-label={tr("切换详情")} disabled={!current} aria-pressed={!!activeDetail} onClick={() => compact ? showDrawer(!drawer) : showDetail(!detail)}><PanelRight/></Button>
+            <Button variant="icon" aria-label={tr("切换详情")} disabled={!current} aria-pressed={!!activeDetail} onClick={toggleDetail}><PanelRight/></Button>
           </div>}
           {!!rows.length &&
             (accounts ? (
@@ -1317,7 +1346,10 @@ export function Board({
           </div>
         )}
         <div className="mb-scroll" ref={scroll} onScroll={e => {scrollTop.current = e.currentTarget.scrollTop;}}>
-          {!demo && !accounts && <GettingStarted empty={!rows.length} visit={to=>{setTarget(""); setPage(to);}} />}
+          {!demo && !accounts && <GettingStarted firstUse={firstUse} empty={!rows.length} add={add}
+            signedIn={rows.some(r => r.account.authState === "authenticated")}
+            login={() => go(rows[0])} create={() => { reset(); setBatch(true); }}
+            visit={to=>{setTarget(""); setPage(to);}} />}
           {visible.length ? (
             <div className={list ? "mb-list" : "mb-grid"}>
               {visible.map(card)}
@@ -1352,18 +1384,35 @@ export function Board({
           )}
         </div>
       </main>}
-      {activeDetail && (
-        <>
-          {compact && (
-            <button
-              className="mb-scrim"
-              aria-label={tr("关闭侧面板")}
-              onClick={() => showDrawer(false)}
-            />
-          )}
-          {inspector(current)}
-        </>
-      )}
+      {activeDetail && (compact ? (
+        <Dialog.Root open onOpenChange={value => { if (!value) closeDetail(); }}>
+          <Dialog.Overlay className="mb-scrim" />
+          <Dialog.Content asChild aria-describedby={undefined} onCloseAutoFocus={event => {
+            event.preventDefault();
+            const trigger = detailTrigger.current;
+            detailTrigger.current = null;
+            if (trigger?.isConnected) trigger.focus();
+            else scroll.current?.querySelector<HTMLElement>('.mb-row[aria-pressed="true"], .mb-row')?.focus();
+          }}>
+            {inspector(current)}
+          </Dialog.Content>
+        </Dialog.Root>
+      ) : inspector(current))}
+      {grant && <Dialog.Root open onOpenChange={() => setGrant(undefined)}>
+        <Dialog.Overlay className="mb-shade" />
+        <Dialog.Content className="mb-dialog team-dialog">
+          <Dialog.Title>{grant.account} · {grant.label}</Dialog.Title>
+          <Dialog.Description>{approvalScope} {grant.kind === "simple" && scriptScope}
+            {text("已提交的请求无法撤回。", "Submitted requests cannot be undone.")}</Dialog.Description>
+          <footer>
+            <Dialog.Close asChild><Button>{tr("取消")}</Button></Dialog.Close>
+            <Button variant="primary" onClick={() => {
+              setGrant(undefined);
+              void saveApproval(grant.id, grant.kind, true);
+            }}>{text("确认开启", "Confirm and enable")}</Button>
+          </footer>
+        </Dialog.Content>
+      </Dialog.Root>}
       {practice && lake && <Dialog.Root open onOpenChange={()=>setPractice(false)}>
         <Dialog.Overlay className="mb-shade"/><Dialog.Content className="mb-dialog team-dialog">
           <Dialog.Title>{text("离线体验", "Offline tour")}</Dialog.Title>
@@ -1371,6 +1420,8 @@ export function Board({
           <Practice/>
           <Dialog.Close asChild><Button>{text("退出体验","Exit tour")}</Button></Dialog.Close>
         </Dialog.Content></Dialog.Root>}
+      </>}
+      {open && (!lake || !inStudio) && <>
       {!lake && queueControls}
       {(queue.warning || notice) && (
         <div className="mb-toast" role="status">
@@ -1488,6 +1539,7 @@ export function Board({
           </div>
         </Dialog.Content>
       </Dialog.Root>
+    </>}
     </div>}
     </>
   );

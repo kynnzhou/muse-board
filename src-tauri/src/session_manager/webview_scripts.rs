@@ -311,6 +311,12 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
         window.__maamAutoApproveWatcher = true;
         const DANGER_RE = /注销(?:账号|账户)|退出登录|退出账户|确认退出|删除账号|删除账户|停用账号|永久封禁|确认支付|确认付款|立即购买|确认订阅|充值|转账|更改邮箱|delete\s+(?:my\s+)?account|logout|log\s+out|sign\s+out|payment\s+checkout|purchase\s+now|transfer\s+money|deactivate\s+account|reset\s+account/i;
         window.__maamIsDangerText = (s) => DANGER_RE.test(String(s || ''));
+        const host = (location && location.hostname ? location.hostname : '').toLowerCase();
+        // Muse uses its own per-account watcher. Keep the shared danger check
+        // and the generic API, but skip the observer and timer that can never
+        // process a request on this host.
+        const isMuseHost = host === 'muse.ai' || host.endsWith('.muse.ai') ||
+          host === 'museai.com' || host.endsWith('.museai.com');
         const PROMPT_RE = /授权|审批|权限|批准|需要审核|请求允许|请求执行|需要你的允许|需要您的允许|需要确认|是否(?:允许|批准|授权|同意)|要允许|你的助手想要|助手想要|仅允许当前|永久允许|始终允许|总是允许|想(?:要|使用|访问|运行|执行|打开|上传|下载|读取|写入|查看|获取|调用|连接|发送)|允许.{0,28}(?:此操作|此次|使用|运行|执行|访问|操作|工具|命令|浏览|上传|下载|读取|写入|修改|打开|连接|发送|调用|查看|获取)|approve|approval|authorize|permission|needs\s+review|wants to|would like to|asks? to|needs approval|allow\s+.{0,32}\bto\b|allow\s+.{0,24}(?:this|use|run|execute|access|tool|command|browser|upload|download|read|write|open|connect|send)/i;
         const AUTH_PAGE_HOST_RE = /(?:^|\.)(?:auth\.meta\.com|facebook\.com|instagram\.com|accounts\.google\.com|appleid\.apple\.com|idmsa\.apple\.com|login\.microsoftonline\.com)$/i;
         const AUTH_PAGE_PATH_RE = /\/(?:login|signin|sign-in|oauth|checkpoint|two_factor|two-factor|2fa|authenticator|verify|sso)\b/i;
@@ -393,16 +399,8 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
           const targets = [];
           const seenBoxes = new Set();
           try {
-            const host = (location && location.hostname ? location.hostname : '').toLowerCase();
             const path = (location && location.pathname ? location.pathname : '').toLowerCase();
-            if (
-              host === 'muse.ai' ||
-              host.endsWith('.muse.ai') ||
-              host === 'museai.com' ||
-              host.endsWith('.museai.com')
-            ) {
-              return targets;
-            }
+            if (isMuseHost) return targets;
             if (AUTH_PAGE_HOST_RE.test(host) || AUTH_PAGE_PATH_RE.test(path)) {
               return targets;
             }
@@ -525,7 +523,7 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
           }, 350);
         };
         window.__maamSyncAutoApproveWatcher = () => {
-          if (window.__maamAutoApprove === true) {
+          if (!isMuseHost && window.__maamAutoApprove === true) {
             try {
               if (!autoObserver && document.documentElement) {
                 autoObserver = new MutationObserver(() => scheduleAutoApproveScan());
@@ -571,7 +569,7 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
           }
         };
         window.__maamSyncAutoApproveWatcher();
-        if (!document.documentElement) {
+        if (!isMuseHost && !document.documentElement) {
           document.addEventListener('DOMContentLoaded', window.__maamSyncAutoApproveWatcher, { once: true });
         }
       }"#;

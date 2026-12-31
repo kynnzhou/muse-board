@@ -676,6 +676,7 @@ async fn send_direct_message(
   provider_id: String,
   uuid: String,
   content: String,
+  expected_topic_id: Option<String>,
   board_context: Option<[String; 3]>,
   board_receipt: Option<serde_json::Value>,
   attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
@@ -690,7 +691,7 @@ async fn send_direct_message(
     return workspace::dispatch(&app,&mgr,"board",&args,info,Some(ctx),attachments).await.map(|(_,snap)|snap)
   }
   mgr
-    .send_direct_message_checked(&app, &provider_id, &uuid, &content, attachments, board_context, false)
+    .send_direct_message_checked(&app, &provider_id, &uuid, &content, attachments, board_context, false, expected_topic_id)
     .await
 }
 
@@ -1977,12 +1978,15 @@ async fn delete_direct_chat_topic(
   provider_id: String,
   uuid: String,
   topic_id: String,
+  current: bool,
+  expected_count: usize,
+  expected_last_id: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以删除历史话题".to_string());
   }
   mgr
-    .delete_direct_chat_topic(&app, &provider_id, &uuid, &topic_id)
+    .delete_direct_chat_topic(&app, &provider_id, &uuid, &topic_id, current, expected_count, &expected_last_id)
     .await
 }
 
@@ -3189,6 +3193,7 @@ async fn send_group_message(
   webview: tauri::Webview,
   group_id: String,
   content: String,
+  text_attachment: Option<String>,
   target_members: Option<Vec<AccountKey>>,
   auto_channels: Option<Vec<String>>,
   attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
@@ -3199,7 +3204,7 @@ async fn send_group_message(
     return Err("仅账号管理页可以发送群聊消息".to_string());
   }
   mgr
-    .send_group_message(&app, group_id, content, target_members, auto_channels, attachments, reply_to_id, template_id)
+    .send_group_message(&app, group_id, content, text_attachment, target_members, auto_channels, attachments, reply_to_id, template_id)
     .await
 }
 
