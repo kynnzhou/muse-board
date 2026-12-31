@@ -11,8 +11,8 @@ const browser = await chromium.launch({
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
   headless: true,
 });
-const page = await browser.newPage({ viewport: { width: 1360, height: 860 } });
-page.setDefaultTimeout(3000);
+const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1360, height: 860 } });
+page.setDefaultTimeout(process.env.CI ? 10000 : 3000);
 try {
   page.on("pageerror", (e) => console.error(e.message));
   await page.route("**/*", (route) => {
