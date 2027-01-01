@@ -681,6 +681,51 @@ try {
   assert.equal(await roleTabs.evaluate(()=>clicks.length),3);
   assert.equal(await roleTabs.evaluate(()=>window.__museBoardReview.status),'notReady');
   console.log('PASS Activity to Approval, manual override, reconnect, draft/upload/task guards, reload, backoff, stop');
+  // Native panels may render a pending browser card directly before receipts,
+  // without the old pending heading or the inline-card test identifier.
+  const approvalTabs = tabs.replace('aria-pressed="true" aria-label="动态"', 'aria-pressed="false" aria-label="动态"')
+    .replace('aria-pressed="false" aria-label="批准"', 'aria-pressed="true" aria-label="批准"');
+  const screenshotTask = '出入境102城发布核查，先查重。已有则只报链接/状态，绝不重复发布。';
+  for (const config of [{browser:true}, {simple:true}]) {
+    for (const plain of [false, true]) {
+      const card = make('headingless',heading,'使用浏览器','不使用',details+screenshotTask);
+      const historyCard = make('headingless-history',heading,'使用浏览器','不使用',details);
+      const body = card+'<h3>批准记录</h3>'+historyCard;
+      const html = plain ? '<div data-hatch-status-panel-card><header>已连接</header>'+approvalTabs+'<div>'+body+'</div></div>' :
+        '<aside><header>已连接</header>'+approvalTabs+body+'</aside>';
+      const p = await start(html+'<textarea>保留草稿</textarea>');
+      await apply(p,config,1);
+      await p.waitForFunction(()=>window.__museBoardReview.clicks===1);
+      await check(p,[['headingless','使用浏览器']]);
+      await p.waitForTimeout(450);
+      assert.equal(await p.locator('textarea').inputValue(),'保留草稿');
+      assert.equal(await p.evaluate(()=>window.__museBoardReview.clicks),1);
+      await p.close();
+    }
+    const collapsedPanel = await start('<aside><header>已连接</header>'+approvalTabs+
+      '<section data-request-id="headingless-closed">'+closed+'</section><h3>批准记录</h3></aside>');
+    await collapsedPanel.locator('[data-request-id="headingless-closed"] button').evaluate((el,html)=>{
+      el.onclick=()=>el.parentElement.outerHTML=html;
+    },make('headingless-closed',heading,'使用浏览器','不使用',details));
+    await apply(collapsedPanel,config,1);
+    await collapsedPanel.waitForFunction(()=>window.__museBoardReview.clicks===1);
+    assert.deepEqual(await collapsedPanel.evaluate(()=>clicks.map(c=>c[1]==='使用浏览器'?'使用浏览器':'展开')),['展开','使用浏览器']);
+    await collapsedPanel.close();
+  }
+  for (const [prefix,card,suffix] of [
+    [approvalTabs,make('danger',heading,'使用浏览器','不使用',details+'确认支付'),'<h3>批准记录</h3>'],
+    [tabs,make('activity',heading,'使用浏览器','不使用',details),'<h3>批准记录</h3>'],
+    [approvalTabs+'<h3>批准记录</h3>',make('old',heading,'使用浏览器','不使用',details),''],
+    ['',make('unverified',heading,'使用浏览器','不使用',details),'<h3>批准记录</h3>'],
+    [approvalTabs,'<div aria-label="聊天消息">'+make('chat',heading,'使用浏览器','不使用',details)+'</div>','<h3>批准记录</h3>'],
+  ]) {
+    const p=await start('<aside><header>已连接</header>'+prefix+card+suffix+'</aside>');
+    await apply(p,{simple:true,recoveryAllowed:false},1);
+    await p.waitForTimeout(450);
+    await check(p,[]);
+    await p.close();
+  }
+  console.log('PASS headingless native browser cards, expanded and collapsed, both policies, receipts and chat guards');
   const sidebar = await start('<aside><section aria-label="需要审核"><h3>需要审核</h3>' +
     make('opened',heading,'使用浏览器','不使用',details) +
     '<section data-request-id="closed">'+closed+'</section></section>' +

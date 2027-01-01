@@ -66,7 +66,7 @@
       if (reviewTitle.test(compact(node.getAttribute('aria-label')))) return true;
       if (node.matches('aside,[role="complementary"]')) break;
     }
-    return Boolean(card.closest(inline));
+    return Boolean(card.closest(inline)) || headinglessBrowserRequest(card);
   };
   const names = new Set(['允许', '允许一次', '使用浏览器', '接受']);
   const desired = name => {
@@ -92,6 +92,35 @@
     if (['', '详情', '展开', '收起', '更多', '显示详情', '隐藏详情'].includes(text)) return true;
     return kind === 'browser' && el.hasAttribute('aria-expanded') &&
       signedSummary.test(text) && !/同意|允许|拒绝|授权|批准一次|使用浏览器|不使用/.test(text);
+  }
+  // Some native Approval panels omit the pending heading. Recognize only a
+  // browser request before the receipts in the unique selected avatar panel.
+  // The normal card inspection still checks policy, danger text and controls.
+  function headinglessBrowserRequest(el) {
+    if (el.closest(excluded + ',[aria-label="聊天消息"],[aria-label="聊天对话"]')) return false;
+    const group = reviewTabs();
+    if (!group || group.active !== group.button) return false;
+    const root = panelRoot(group);
+    if (!root?.contains(el) || !(group.box.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
+    const receipts = [...root.querySelectorAll('h1,h2,h3,h4,[role="heading"]')].filter(h =>
+      visible(h) && !h.closest(excluded + ',' + boundary) && /^(批准记录|审批记录)$/.test(compact(h.innerText)));
+    if (receipts.length !== 1 || !(el.compareDocumentPosition(receipts[0]) & Node.DOCUMENT_POSITION_FOLLOWING) ||
+        receipts[0].contains(el)) return false;
+    for (let card = el; card && card !== root; card = card.parentElement) {
+      if (card.contains(receipts[0]) || card.matches('main,form,article,[role="log"],[role="feed"]')) return false;
+      const text = compact(card.innerText);
+      if (matchesTitle(text, 'browser')) {
+        const buttons = [...card.querySelectorAll(controls)].filter(visible);
+        const yes = buttons.filter(b => label(b) === '使用浏览器');
+        const no = buttons.filter(b => label(b) === '不使用');
+        if (yes.length === 1 && no.length === 1 && buttons.every(b =>
+          b === yes[0] || b === no[0] || detailsOnly(b, 'browser'))) return true;
+        if (el.matches('[aria-expanded="false"]') && signedSummary.test(label(el)) &&
+            (card === el || card.matches(boundary)) && buttons.length <= 1) return true;
+      }
+      if (card.matches(boundary)) return false;
+    }
+    return false;
   }
   const unavailable = excluded + ',[aria-disabled="true"],[aria-busy="true"],:disabled,[disabled]';
   const usable = el => visible(el) && !el.closest(unavailable) && getComputedStyle(el).pointerEvents !== 'none';
