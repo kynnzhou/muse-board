@@ -1,0 +1,72 @@
+/* Shared controls must load with their owner, including cold account visits. */
+.tc-schedule,
+.mb-account-schedule {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  width: 100%;
+}
+.tc-schedule small,
+.mb-account-schedule small {
+  color: var(--mb-muted);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.mb-panel :is(.tc-schedule, .mb-account-schedule) :is(select, textarea) {
+  border: 1px solid var(--mb-stroke);
+  background: var(--mb-bg);
+  color: var(--mb-fg);
+  padding: 8px 10px;
+  border-radius: 8px;
+  min-width: 0;
+  max-width: 100%;
+  font: inherit;
+}
+.mb-account-schedule > .mb-caption {
+  height: auto;
+  margin: 0 0 4px;
+  line-height: 1.6;
+  color: var(--mb-fg);
+}
+.mb-account-field,
+.mb-account-actions,
+.mb-account-network {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.mb-account-field {
+  font-size: 13px;
+  line-height: 1.6;
+}
+.mb-account-field select {
+  width: 100%;
+  min-height: 38px;
+}
+.mb-account-help {
+  display: block;
+}
+.mb-account-actions {
+  padding-block: 4px;
+}
+.mb-account-network {
+  margin-top: 4px;
+  border-top: 1px solid var(--mb-stroke);
+  padding-top: 14px;
+}
+.mb-account-tools {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+.mb-panel .mb-account-schedule .mb-btn {
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  min-height: 38px;
+  padding: 8px 10px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}

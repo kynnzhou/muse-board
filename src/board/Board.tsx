@@ -69,6 +69,7 @@ import {
 import { BoardQueue, busy, executing, type Job, type Phase } from "./queue";
 import logo from "./art/mark.png";
 import "./board.css";
+import "./schedule.css";
 import { text } from "./productionLanguage";
 import { LakeShell, preference, remember, type LakeHost } from "./LakeShell";
 
@@ -792,23 +793,29 @@ export function Board({
                 await visit(id, false);
               } catch (e) { notify(String(e)); }
             }}>{t.message.status === "waiting_approval" ? tr("切回待审批话题") : tr("切回进行中话题")} · {t.topicId.slice(-8)}</Button>)}
-          {accounts && !demo && <section className="tc-schedule">
+          {accounts && !demo && <section className="mb-account-schedule">
             <div className="mb-caption">{tr("工作台派发 · 协议发送")}</div>
-            <label>{tr("每账号话题上限")} <select aria-label={tr("每账号话题上限")} disabled={scheduling}
+            <label className="mb-account-field"><span>{tr("每账号话题上限")}</span><select aria-label={tr("每账号话题上限")} disabled={scheduling}
               value={queue.policy.perAccount} onChange={e => schedule("perAccount", Number(e.target.value))}>
               <option value={1}>{tr("1 · 串行")}</option><option value={2}>{tr("2 · 待审批时另开话题")}</option>
             </select></label>
-            <small>{tr("网页仅供人工操作。接管会停止新派发，已发送的任务继续执行。")}</small>
-            {queue.policy.modes[id] ? <Button disabled={scheduling} onClick={() => schedule("mode", "resume", id)}>
-              {queue.policy.modes[id] === "paused" ? tr("恢复账号派发") : tr("退出接管并恢复派发")}</Button> : <>
-              <Button disabled={scheduling} onClick={() => schedule("mode", "now", id)}>{tr("立即接管")}</Button>
-              <Button disabled={scheduling} onClick={() => schedule("mode", "afterCurrent", id)}>{tr("当前任务结束后接管")}</Button>
-              <Button disabled={scheduling} onClick={() => schedule("mode", "paused", id)}>{tr("暂停账号派发")}</Button>
-            </>}
-            <small>{a.proxyPoolId ? tr("代理池") : a.proxyViaRelay ? tr("中转代理") : a.proxyUrl ? tr("独立代理") : a.proxySkipSystemProxy ? tr("直连") : tr("系统网络")}</small>
-            <Button disabled={scheduling || !!checkingProxy} onClick={() => checkProxy(r)}>
-              {checkingProxy === id ? tr("检查中…") : tr("检查出口")}</Button>
-            <Button onClick={() => void invoke<ManagerSnapshot>("trigger_quota_sync").then(s => queue.update(s)).catch(e => notify(String(e)))}>{tr("刷新额度")}</Button>
+            <small className="mb-account-help">{tr("网页仅供人工操作。接管会停止新派发，已发送的任务继续执行。")}</small>
+            <div className="mb-account-actions">
+              {queue.policy.modes[id] ? <Button disabled={scheduling} onClick={() => schedule("mode", "resume", id)}>
+                {queue.policy.modes[id] === "paused" ? tr("恢复账号派发") : tr("退出接管并恢复派发")}</Button> : <>
+                <Button disabled={scheduling} onClick={() => schedule("mode", "now", id)}>{tr("立即接管")}</Button>
+                <Button disabled={scheduling} onClick={() => schedule("mode", "afterCurrent", id)}>{tr("当前任务结束后接管")}</Button>
+                <Button disabled={scheduling} onClick={() => schedule("mode", "paused", id)}>{tr("暂停账号派发")}</Button>
+              </>}
+            </div>
+            <div className="mb-account-network">
+              <small>{a.proxyPoolId ? tr("代理池") : a.proxyViaRelay ? tr("中转代理") : a.proxyUrl ? tr("独立代理") : a.proxySkipSystemProxy ? tr("直连") : tr("系统网络")}</small>
+              <div className="mb-account-tools">
+                <Button disabled={scheduling || !!checkingProxy} onClick={() => checkProxy(r)}>
+                  {checkingProxy === id ? tr("检查中…") : tr("检查出口")}</Button>
+                <Button onClick={() => void invoke<ManagerSnapshot>("trigger_quota_sync").then(s => queue.update(s)).catch(e => notify(String(e)))}>{tr("刷新额度")}</Button>
+              </div>
+            </div>
           </section>}
           {accounts && (
             <>

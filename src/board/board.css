@@ -1113,6 +1113,8 @@
   }
   .mb-detail {
     position: absolute;
+    /* The drawer spans the panel even when the inline detail track is zero. */
+    grid-column: 1 / -1;
     inset: 0 0 0 auto;
     width: min(360px, 94vw);
     z-index: 5;
