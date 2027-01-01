@@ -70,10 +70,14 @@
   };
   const names = new Set(['允许', '允许一次', '使用浏览器', '接受']);
   const desired = name => {
-    if (simple && names.has(name)) return 'simple';
+    // Specific Muse request types must win when the general/simple switch is
+    // also enabled. Otherwise “使用浏览器” is routed to simpleCard(), which
+    // only understands the 允许/允许一次 pair and silently leaves browser
+    // approvals pending.
     if (name === '使用浏览器' && policy.browser === true) return 'browser';
     if ((name === '允许一次' || name === '允许') && policy.web === true) return 'web';
     if (name === '接受' && policy.receive === true) return 'receive';
+    if (simple && names.has(name)) return 'simple';
   };
   const matchesTitle = (text, kind) => {
     const titles = text.match(/使用[你您]的?已登录的?浏览器\?|访问网页来完成这项任务\?|接[受收]来自[^?]{1,60}?的\d+个文件\?/g);
