@@ -3430,7 +3430,7 @@ impl SessionManager {
     let selected = locked.active_slot.as_ref().is_some_and(|slot| slot.committed
       && &slot.account_key == key && slot.view_instance_id == view);
     (background || (startup && selected && !locked.desktop_extra_webviews.iter().any(|(k, ..)| k == key)))
-      && locked.muse_demand.get(key).is_some_and(|d| d.recovery_needed())
+      && Self::muse_review_demand(locked, key, now).1
       && !locked.modal_active
       && locked.warm_pool.get(key).is_some_and(|e| e.view_instance_id == view && e.paint_ready
         && e.popup_label.is_none() && now.saturating_sub(e.last_used_ms) >= if startup { 20_000 } else { 60_000 })
@@ -3463,8 +3463,7 @@ impl SessionManager {
           for (key, entry) in &locked.warm_pool {
             if entry.paint_ready && Self::has_muse_web_approval(&locked, key) {
               Self::resume_warm_entry_if_needed(&app, entry, locked.store.settings.auto_approve);
-              let demand = Self::muse_has_demand(&locked, key);
-              let recovery = locked.muse_demand.get(key).is_some_and(|d| d.recovery_needed());
+              let (demand, recovery) = Self::muse_review_demand(&locked, key, now);
               let epoch = locked.muse_demand.get(key).map_or(0, |d| d.recovery_epoch);
               let pending = locked.muse_demand.get(key).is_some_and(|d| d.pending);
               let background = Self::review_in_background(&locked, key);
@@ -3624,8 +3623,9 @@ impl SessionManager {
         Self::resume_warm_entry_if_needed(app, entry, locked.store.settings.auto_approve);
       }
       let mut policy = serde_json::json!(policy);
-      policy["demandActive"] = serde_json::json!(Self::muse_has_demand(&locked, &key));
-      policy["recoveryAllowed"] = serde_json::json!(locked.muse_demand.get(&key).is_some_and(|d| d.recovery_needed()));
+      let (demand, recovery) = Self::muse_review_demand(&locked, &key, now_ms());
+      policy["demandActive"] = serde_json::json!(demand);
+      policy["recoveryAllowed"] = serde_json::json!(recovery);
       policy["pendingDemand"] = serde_json::json!(locked.muse_demand.get(&key).is_some_and(|d| d.pending));
       policy["accountName"] = serde_json::json!(locked.store.accounts.iter().find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid).map(|a| a.alias.as_str()).unwrap_or(""));
       (entry.webview_label.clone(), policy, REVISION.fetch_add(1, Ordering::Relaxed))

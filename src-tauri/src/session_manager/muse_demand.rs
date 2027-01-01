@@ -165,6 +165,18 @@ impl SessionManager {
     locked.muse_demand.get(key).is_some_and(|d| d.wanted)
   }
 
+  // Opening an existing view permits a short connection check. Keep this
+  // separate from task demand so selection cannot wake other accounts or
+  // retain a fictitious external task after the check expires.
+  pub(super) fn muse_review_demand(locked: &InnerState, key: &AccountKey, now: u64) -> (bool, bool) {
+    let selected = locked.active_slot.as_ref().is_some_and(|slot| slot.committed
+      && &slot.account_key == key && locked.warm_pool.get(key).is_some_and(|entry|
+        entry.view_instance_id == slot.view_instance_id && entry.paint_ready
+          && now.saturating_sub(entry.last_used_ms) < 90_000));
+    (Self::muse_has_demand(locked, key) || selected,
+      locked.muse_demand.get(key).is_some_and(|d| d.recovery_needed()) || selected)
+  }
+
   fn muse_local_work(&self, locked: &InnerState, key: &AccountKey) -> bool {
     let active = |s| matches!(s, GroupReplyStatus::Queued | GroupReplyStatus::Sending
       | GroupReplyStatus::Streaming | GroupReplyStatus::WaitingApproval);
@@ -454,6 +466,39 @@ mod tests {
     assert!(d.can_sleep(400000));
     d.checking = true;
     assert!(!d.can_sleep(400000));
+  }
+
+  #[tokio::test]
+  async fn selected_connection_check_expires_without_creating_task_demand() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = SessionManager::new(dir.path().to_path_buf());
+    let mut locked = manager.inner.lock().await;
+    let key = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+    let other = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+    locked.active_slot = Some(ActiveSessionSlot { account_key: key.clone(), view_instance_id: 1, switch_seq: 1, committed: true });
+    locked.warm_pool.insert(key.clone(), WarmDesktopEntry {
+      account_key: key.clone(), view_instance_id: 1, webview_label: "connection-test".into(), popup_label: None,
+      paint_ready: true, readiness: tokio::sync::watch::channel(Ok(true)).0, staged_painted: true,
+      navigation_reached: true, load_gen: Arc::new(AtomicU64::new(1)), last_url: None,
+      captured_identity_hint: None, watcher_running: false, probe_notify: Arc::new(tokio::sync::Notify::new()),
+      last_used_ms: 1000, proxy_timeout_deadline_ms: 0, alive_flag: Arc::new(AtomicBool::new(true)),
+      suspended: Arc::new(AtomicBool::new(false)),
+    });
+    assert_eq!(SessionManager::muse_review_demand(&locked, &key, 1000), (true, true));
+    assert_eq!(SessionManager::muse_review_demand(&locked, &key, 90999), (true, true));
+    assert_eq!(SessionManager::muse_review_demand(&locked, &key, 91000), (false, false));
+    assert_eq!(SessionManager::muse_review_demand(&locked, &other, 1000), (false, false));
+    assert!(!SessionManager::muse_has_demand(&locked, &key));
+    assert!(locked.muse_demand.is_empty());
+    locked.active_slot.as_mut().unwrap().committed = false;
+    assert_eq!(SessionManager::muse_review_demand(&locked, &key, 2000), (false, false));
+    locked.active_slot.as_mut().unwrap().committed = true;
+    locked.active_slot.as_mut().unwrap().view_instance_id = 2;
+    assert_eq!(SessionManager::muse_review_demand(&locked, &key, 2000), (false, false));
+    locked.active_slot = None;
+    assert_eq!(SessionManager::muse_review_demand(&locked, &key, 2000), (false, false));
+    locked.muse_demand.entry(other.clone()).or_default().local(1000);
+    assert_eq!(SessionManager::muse_review_demand(&locked, &other, 200000), (true, true));
   }
 
   #[tokio::test]

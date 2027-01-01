@@ -293,12 +293,13 @@
         .find(el => !el.childElementCount && compact(el.innerText) && visible(el));
       const text = (leaf && compact(line).endsWith(compact(leaf.innerText)) ? leaf.innerText : line).trim();
       // Accept a separate status after the name, never an arbitrary suffix.
-      const status = text.match(/(?:^|\s)(空闲中|Idle|已连接|Connected|已断开(?:连接)?|连接已断开|连接失败|已离线|离线|已休眠|休眠中|努力工作中|工作中|思考中|生成中|处理中|执行中|发送中|上传中|正在\S+|Working|Thinking|Generating)$/i);
+      const status = text.match(/(?:^|\s)(空闲中|Idle|已连接|Connected|已断开(?:连接)?|连接已断开|连接失败|已离线|离线|已休眠|休眠中|连接中|重新连接中|重连中|(?:Re)?connecting[.…。]*|努力工作中|工作中|思考中|生成中|处理中|执行中|发送中|上传中|正在\S+|Working|Thinking|Generating)$/i);
       return compact(status?.[1] || text);
     }
     return '';
   }
   const disconnected = status => /^(?:已断开(?:连接)?|连接已断开|连接失败|已离线|离线|已休眠|休眠中)$/.test(status);
+  const connecting = status => /^(?:正在(?:重新)?连接|正在重连|连接中|重新连接中|重连中|(?:Re)?connecting)[.…。]*$/i.test(status);
   const idle = status => /^(?:空闲中|Idle)$/i.test(status);
   const paused = () => navigator.onLine === false ||
     /\/(login|auth|signin|sign-in|oauth|verify|sso|checkpoint|2fa)\b/i.test(location.pathname) ||
@@ -374,8 +375,9 @@
     if (!group || el.closest('form,article,[role="log"],[role="feed"],[data-testid*="message" i],'+boundary)) return false;
     return panelRoot(group)?.contains(el) && (group.box.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
   }
-  function idlePlaceholder(group) {
-    if (!group || group.active !== group.button || !idle(avatarStatus(group))) return false;
+  function statusPlaceholder(group) {
+    if (!group || group.active !== group.button ||
+        !(idle(avatarStatus(group)) || connecting(avatarStatus(group)))) return false;
     const root = panelRoot(group);
     const loader = '[aria-label="正在加载状态详情"]';
     return Boolean(root && [root, ...root.querySelectorAll(loader)].some(el =>
@@ -397,7 +399,7 @@
   function idleRecoveryMode(group) {
     if (!group || !idle(avatarStatus(group))) return '';
     if (group.active === group.button) {
-      if (idlePlaceholder(group)) return 'placeholder';
+      if (statusPlaceholder(group)) return 'placeholder';
       if (panelMounted(group, true)) return 'mounted';
     }
     return group.active === group.tabs[0] && openAttempts >= 3 ? 'activity' : '';
@@ -471,7 +473,10 @@
     return /(?:^|[\s.])(?:md|pdf|docx?|xlsx?|pptx?|txt|csv|png|jpe?g|webp|mp4|mov|mp3|wav|zip)$/i.test(name);
   }
   function refreshBlock(group, foreground, panelOnly = false) {
-    if (/^(正在|努力|工作中|思考中|生成中|处理中|执行中|发送中|上传中|Working|Thinking|Generating)/i.test(avatarStatus(group))) return 'holdTask';
+    // Reconnection is not evidence of a running task. Treating it as work
+    // also fabricates native task demand and blocks the guarded panel retry.
+    const status = avatarStatus(group);
+    if (!connecting(status) && /^(正在|努力|工作中|思考中|生成中|处理中|执行中|发送中|上传中|Working|Thinking|Generating)/i.test(status)) return 'holdTask';
     if (foreground && (lastInteraction || lastAction)) return 'holdForeground';
     if (Date.now() - Math.max(lastInteraction, lastAction) < 60000) return 'holdRecent';
     if (modal()) return 'holdDialog';
@@ -532,7 +537,7 @@
     if (startup) {
       if (!stalled || foreground === inBackground) return false;
       if (state.status === 'viewStalled') {
-        if (!foreground || !selectedRetry || !idlePlaceholder(group) || Date.now() - loadingSince < selectedTimeout) return false;
+        if (!foreground || !selectedRetry || !statusPlaceholder(group) || Date.now() - loadingSince < selectedTimeout) return false;
         selectedRetry = false;
       } else if (!startupRetry || firstPanelReady) return false;
       startupRetry = false;
@@ -705,13 +710,13 @@
         if (lastScan - lastWake >= 8000) wake();
         // Some views listen for movement, not focus. Notify the document once,
         // without targeting a control, transferring focus or clicking anything.
-        if (idlePlaceholder(group) && !manualTab && !modal() && lastScan - lastInteraction >= 8000) {
+        if (statusPlaceholder(group) && !manualTab && !modal() && lastScan - lastInteraction >= 8000) {
           nudge();
         }
       }
       if (elapsed < panelTimeout) state.status = 'loadingPanel';
       else if (!firstPanelReady && startupRetry) state.status = refreshBlock(group, !inBackground) || 'stalled';
-      else if (elapsed >= selectedTimeout && idlePlaceholder(group) && (inBackground || selectedRetry)) {
+      else if (elapsed >= selectedTimeout && statusPlaceholder(group) && (inBackground || selectedRetry)) {
         state.status = refreshBlock(group, !inBackground) || (cooling ? 'cooldown' :
           inBackground ? 'panelStalled' : 'viewStalled');
       } else if (!firstPanelReady && elapsed < idleTimeout + idleGrace) state.status = 'refreshFailed';
