@@ -163,14 +163,14 @@
     assert_eq!(a.request("idleStalled", true, 150_000), Some(false));
     a.attempted(150_000, 11, false, false);
     a.observe(154_000, 12, false);
-    assert_eq!(a.phase(154_000), "cooldown");
+    assert_eq!(a.phase(154_000), "recoveryExhausted");
     assert_eq!(a.request("idleStalled", true, 749_999), None);
-    assert_eq!(a.request("idleStalled", true, 750_000), Some(false));
+    assert_eq!(a.request("idleStalled", true, 750_000), None);
     a.attempted(750_000, 12, false, false);
     a.observe(754_000, 13, true);
     // A suspended machine does not supply continuous observations.
     a.observe(814_000, 13, true);
-    assert_eq!(a.phase(814_000), "cooldown");
+    assert_eq!(a.phase(814_000), "recoveryExhausted");
     for i in 1..=15 { a.observe(814_000 + i * 4_000, 13, true); }
     assert_eq!(a.phase(874_000), "");
     assert_eq!(a.request("idleStalled", true, 875_000), Some(false));
@@ -3165,7 +3165,7 @@
 
   #[cfg(desktop)]
   #[tokio::test]
-  async fn review_prewarm_uses_local_consent_without_switching_conversations() {
+  async fn review_prewarm_requires_task_demand_without_switching_conversations() {
     let old: crate::storage::MuseWebAutoApproval = serde_json::from_value(
       serde_json::json!({"browser":true,"web":true,"receive":true})
     ).unwrap();
@@ -3190,6 +3190,12 @@
       let mut locked = mgr.inner.lock().await;
       assert!(!locked.store.accounts[0].muse_auto_approval.enabled());
       assert!(!locked.store.settings.auto_approve);
+      assert!(SessionManager::next_cold_review(&locked).is_none());
+      assert_eq!(SessionManager::review_cold_status(&locked, &key(1)), "discoveryUnknown");
+      for i in 1..5 {
+        let demand = locked.muse_demand.entry(key(i)).or_default();
+        demand.local(1);
+      }
       assert_eq!(SessionManager::next_cold_review(&locked).unwrap().uuid, key(1).uuid);
       assert!(locked.store.accounts[1].lightweight_chat);
       locked.prewarm_failed.insert(key(1));

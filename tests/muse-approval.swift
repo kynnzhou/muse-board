@@ -15,7 +15,7 @@ let html = """
 <div id="first" aria-label="你已登录的浏览器的批准请求">
 <div>为&#x2068;示例&#x2069;使用你已登录的浏览器？</div>
 <button aria-expanded="true">Demo wants to start a signed-in browser task. 此任务来自 Muse 后台工作。隐藏详情</button>
-<dl><dt>联系信息</dt><dd>示例</dd></dl><div>任务</div><div>核对标题</div>
+<dl><dt>联系信息</dt><dd>示例</dd></dl><div>任务</div><div>只读核公众号发表记录：是否已发表/审核中，永久链接，首评，阅读/分享/在看，警告原文，防重复不重发。若需扫码登录停手报页面原文。Starting URL: https://mp.weixin.qq.com</div>
 <div><button>使用浏览器</button><button>不使用</button></div></div>
 <button id="second" aria-expanded="false">为&#x2068;示例&#x2069;使用你已登录的浏览器？ Demo wants to open a signed-in browser task in your logged-in browser. 此任务来自旁聊。</button>
 </section>

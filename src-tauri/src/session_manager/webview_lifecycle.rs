@@ -699,6 +699,7 @@ impl SessionManager {
           .iter()
           .filter(|(k, entry)| {
             (force || !entry.suspended.load(Ordering::SeqCst))
+              && (force || !k.provider_id.is_muse() || Self::muse_has_demand(&locked, k))
               && (force || !isolate_same_proxy || active_key.as_ref() == Some(*k))
           })
           .map(|(k, v)| {
@@ -3679,6 +3680,9 @@ impl SessionManager {
       let key = AccountKey { provider_id, uuid };
       let acc_opt = {
         let mut locked = self.inner.lock().await;
+        if key.provider_id.is_muse() && !Self::muse_has_demand(&locked, &key) {
+          return Ok(());
+        }
         if locked.warm_pool.contains_key(&key)
           || locked.store.pending_cleanup.contains(&key)
           || (locked.store.settings.isolate_same_proxy_keep_alive
@@ -3755,7 +3759,7 @@ impl SessionManager {
             HashSet::new()
           };
           let is_eligible_cold = |a: &&AccountRecord| {
-            if a.provider_id.is_muse() && a.muse_auto_approval.enabled() { return false; }
+            if a.provider_id.is_muse() { return false; }
             if a.provider_id.is_cue() || a.provider_id.is_xiaodou() || a.provider_id.is_dot() || a.provider_id.is_gemini() || a.lightweight_chat {
               return false;
             }

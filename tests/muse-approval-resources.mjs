@@ -46,17 +46,18 @@ const pulse = (page, ms = 0) => page.evaluate(ms => {
 
 try {
   if (!process.env.APPROVAL_BENCHMARK_ONLY) {
-    const idle = await start(panel + '<main><textarea></textarea></main>', true);
+    const idle = await start(panel.replace('示例 空闲中', '示例 已连接') + '<main><textarea></textarea></main>', true);
     for (let i = 0; i < 480; i++) {
       if (i === 240) await idle.locator("textarea").fill("保留草稿");
-      assert.equal(await pulse(idle, 4000), "waiting", "a mounted idle panel must remain listening");
+      assert.equal(await pulse(idle, 4000), "waiting", "a connected panel must remain listening");
+      assert.equal(await idle.evaluate(() => window.__museBoardReview.connected), true);
       assert.equal(await idle.evaluate(() => window.__museBoardReview.recover(1, Date.now() + 2000)), false);
     }
     assert.equal(await idle.locator("textarea").inputValue(), "保留草稿");
     assert.deepEqual(await idle.evaluate(() => window.clicks), []);
     assert.ok(await idle.evaluate(() => window.wakes > 5), "soft wake must remain active");
     await idle.close();
-    console.log("PASS 32 simulated minutes of mounted idle, retained draft, soft wake and no reload or tab clicks");
+    console.log("PASS 32 simulated minutes of confirmed connection, retained draft and no reload or tab clicks");
 
     const pages = await Promise.all(Array.from({ length: 10 }, () => start(panel)));
     await Promise.all(pages.map(page => pulse(page)));

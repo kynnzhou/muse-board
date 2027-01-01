@@ -258,3 +258,27 @@ test("a cancelled reply leaves its account available for a new job", async () =>
   await flush();
   assert.deepEqual(calls, [["0", "new job"]]);
 });
+
+
+import { reviewMessages, reviewPresentation } from "../src/board/review-status.ts";
+test("account summaries retain detailed reasons and meaningful uncertainty", () => {
+  for (const s of ["standby", "standbyLoaded", "pageConnected", "foregroundIdle", "panelClosed", "waiting"])
+    assert.equal(reviewPresentation(s).summary, "待命");
+  for (const s of ["retained", "completionUnknown"]) {
+    const p = reviewPresentation(s);
+    assert.equal(p.summary, "结束未确认");
+    assert.equal(p.tone, "");
+    assert.match(p.title, /未确认.*页面保留/);
+  }
+  for (const s of ["manual", "manualPayment", "choices", "recoveryExhausted", "panelUnavailable"]) {
+    const p = reviewPresentation(s, 2);
+    assert.equal(p.summary, "需要处理");
+    assert.equal(p.tone, "warn");
+    assert.match(p.title, /本页已点击 2 次/);
+  }
+  assert.equal(reviewPresentation("idleStalled").summary, "连接恢复中");
+  assert.match(reviewPresentation("holdDraft").title, /保存草稿/);
+  for (const s of Object.keys(reviewMessages)) assert.ok(reviewPresentation(s).title.includes(reviewMessages[s]));
+  assert.equal(reviewPresentation("new-unknown-code").summary, "需要处理");
+  assert.equal(reviewPresentation("new-unknown-code").tone, "warn");
+});

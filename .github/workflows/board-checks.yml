@@ -26,6 +26,10 @@ jobs:
         env:
           CHROME_PATH: /usr/bin/google-chrome
         run: |
+          node tests/muse-status-lifecycle.mjs
+          node tests/muse-demand.mjs
+          node tests/muse-idle-recovery.mjs
+          node tests/muse-approval.mjs
           node tests/task-center-ui.mjs
           node tests/desktop.mjs
           node tests/lake.mjs
