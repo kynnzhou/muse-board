@@ -5,6 +5,9 @@
   if (previous && previous.revision >= revision) return;
   previous?.stop();
   let timer, interval, observer;
+  let demandActive = policy.demandActive !== false, demandRecovery = policy.recoveryAllowed !== false;
+  let pendingDemand = policy.pendingDemand === true, activation = 0;
+  let lastContentChange = Date.now();
   const handled = previous?.handled || new WeakMap();
   const handledCards = previous?.handledCards || new WeakMap();
   const ids = previous?.ids || new Set();
@@ -13,7 +16,9 @@
     // Keep the document marker when a policy change reinstalls this watcher.
     documentStart: previous?.documentStart ?? Math.trunc(performance.timeOrigin || Date.now()),
     get displayStatus() {
-      if (!inBackground) return state.status;
+      if (!demandActive || !demandRecovery) return state.status;
+      if (state.phase === 'recoveryExhausted' && ['waiting','idleCheck','idleStalled','disconnected','loadingPanel','panelStalled','cooldown'].includes(state.status)) return state.phase;
+      if (!inBackground) return state.status === 'waiting' && !state.connected ? 'foregroundIdle' : state.status;
       if (!state.phase) return state.status === 'waiting' && idleSince ? 'idleWatching' : state.status;
       if (state.status === 'waiting' && state.connected) return 'checkingConnection';
       if (state.status === 'disconnected' && !cooling) return state.status;
@@ -27,7 +32,7 @@
       observer?.disconnect();
       for (const type of ['click','pointerdown','keydown','input']) document.removeEventListener(type, interaction, true);
       for (const type of ['online','pageshow']) window.removeEventListener(type, onRestore);
-      state.pulse = state.recover = undefined;
+      state.pulse = state.recover = state.sleepSample = undefined;
     },
   };
   const simple = policy.simple === true;
@@ -40,7 +45,9 @@
   const excludedContent = '[role="listbox"],[role="menuitem"],[role="option"],summary,form,dialog,[role="dialog"],[role="menu"],[role="log"],[role="feed"],pre,code,blockquote,a[href],[contenteditable="true"],[data-testid*="history" i],[data-testid*="message" i]';
   const excluded = 'nav,' + excludedContent;
   const history = /批准记录|审批记录|历史记录|已处理|已完成的请求/;
-  const forbidden = /永久|始终|总是允许|一直允许|批量|全部允许|全部接受|接受全部|不再询问|记住此选择|always|forever|permanent|allowall|acceptall|已过期|已拒绝|已批准|已允许|已接受|审批失败|请求失败|已撤销|超时|支付|付款|转账|删除账号|退出登录|注销账号|修改密码/i;
+  // “永久链接” is a permalink in the task description, not permanent consent.
+  // Keep every other permanent-action phrase and dangerous control blocked.
+  const forbidden = /永久(?!链接)|始终|总是允许|一直允许|批量|全部允许|全部接受|接受全部|不再询问|记住此选择|always|forever|permanent|allowall|acceptall|已过期|已拒绝|已批准|已允许|已接受|审批失败|请求失败|已撤销|超时|支付|付款|转账|删除账号|退出登录|注销账号|修改密码/i;
   const compact = s => (s || '').normalize('NFKC').replace(/[\s\u200b\ufeff\u2066-\u2069\u200e\u200f\ufe00-\ufe0f]/g, '');
   const visible = el => el.isConnected && !el.closest('[hidden],[inert],[aria-hidden="true"]') &&
     el.getClientRects().length && getComputedStyle(el).visibility === 'visible' &&
@@ -224,6 +231,24 @@
     }
     return result;
   }
+  // Open only a recognized avatar toggle or a control explicitly associated
+  // with Muse's three-tab status panel. Never click a bare account name.
+  function panelOpener() {
+    const candidates = new Set();
+    for (const button of document.querySelectorAll(controls)) {
+      if (!usable(button) || button.closest(excluded + ',' + boundary + ',article,' + chatHistory + ',' + past) ||
+          button.matches('[aria-haspopup]:not([aria-haspopup="false"]),[aria-expanded="true"]') ||
+          button.querySelector('input,textarea,select,a[href],button') ||
+          ![button.innerText,button.title,button.getAttribute('aria-label')].every(v => !forbidden.test(compact(v)))) continue;
+      const target = document.getElementById(button.getAttribute('aria-controls') || '');
+      const tabs = target && [...target.querySelectorAll(toggles)].map(tabName).join('/');
+      const linked = ['动态/批准/身份','动态/批准/身份/邮箱'].includes(tabs);
+      const avatar = button.matches('[data-hatch-avatar-host]') || button.querySelector('[data-hatch-avatar-host]');
+      const named = policy.accountName && tabName(button) === compact(policy.accountName);
+      if (linked || (avatar && named)) candidates.add(button);
+    }
+    return candidates.size === 1 ? [...candidates][0] : null;
+  }
   // Inspect the status above the switcher, never the activity feed or chat.
   function avatarStatus(group) {
     if (!group) return '';
@@ -257,48 +282,37 @@
   const panelTimeout = 20000, selectedTimeout = 30000;
   let selectedRetry = false;
   let triedReopen = false, idleReopened = false, cooling = false;
-  let idleSince = 0, idleCheck = 0, idleSnapshot, idleNudged = false;
+  let sidebarAttempts = 0, sidebarLastOpen = 0;
+  let idleSince = 0, idleCheck = 0, idleMode, idleButton, idleNudged = false;
   const idleTimeout = 60000, idleGrace = 30000;
   function resetIdle() {
     idleSince = idleCheck = 0;
-    idleSnapshot = undefined;
+    idleMode = idleButton = undefined;
     idleNudged = false;
     idleReopened = false;
   }
-  // This comparison stays in the page. Never persist or transmit panel text.
-  function panelSnapshot(group) {
-    const root = panelRoot(group);
-    if (!root) return null;
-    // Relative ages in completed receipts change even on a frozen connection.
-    const text = root.innerText.replace(/((?:已允许(?:一次|本次会话|这项任务)?|已批准|已拒绝|已接受|已过期|已撤销|超时)\s*[·•]\s*)(?:刚刚|\d+\s*(?:秒|分钟|小时|天)前)/g, '$1');
-    return tabName(group.active) + '\n' + text;
-  }
   function checkIdle(group, now) {
-    // A mounted panel can stay idle indefinitely. Start the soft wake clock
-    // without reading and normalizing its entire history on every pulse.
-    if (!idleNeedsRecovery(group)) {
-      if (idleSnapshot !== undefined) resetIdle();
-      idleSince ||= now;
-      return;
-    }
-    const snapshot = panelSnapshot(group);
-    if (snapshot === null) {
+    if (!demandRecovery) { resetIdle(); return; }
+    // Receipts can remain mounted after the connection goes to sleep. Only
+    // live status or activity can end this lease. Avoid reading the history.
+    const mode = idleRecoveryMode(group);
+    if (!mode) {
       resetIdle();
-      state.status = 'notReady';
       return;
     }
-    if (idleSnapshot !== snapshot || !idleSince) {
+    if (idleMode !== mode || idleButton !== group.button || !idleSince) {
       const justReopened = idleReopened && !idleSince;
       resetIdle();
       idleReopened = justReopened;
       idleSince = now;
-      idleSnapshot = snapshot;
+      idleMode = mode;
+      idleButton = group.button;
       return;
     }
     if (now - idleSince < idleTimeout) return;
     if (!idleCheck) {
       idleCheck = now;
-      if (now - lastWake >= 10000) wake();
+      if (demandRecovery && now - lastWake >= 10000) wake();
     }
     state.status = refreshBlock(group, false) || (now - idleCheck < idleGrace ? 'idleCheck' :
       cooling ? 'cooldown' : 'idleStalled');
@@ -351,9 +365,13 @@
       el.childElementCount < 2 && el.textContent.length < 36 && empty.test(compact(el.textContent)) &&
       inReviewPanel(el, group) && visible(el));
   }
-  function idleNeedsRecovery(group) {
-    return Boolean(group && (idlePlaceholder(group) ||
-      (group.active === group.tabs[0] && openAttempts >= 3)));
+  function idleRecoveryMode(group) {
+    if (!group || !idle(avatarStatus(group))) return '';
+    if (group.active === group.button) {
+      if (idlePlaceholder(group)) return 'placeholder';
+      if (panelMounted(group, true)) return 'mounted';
+    }
+    return group.active === group.tabs[0] && openAttempts >= 3 ? 'activity' : '';
   }
   function resetLoading() {
     loadingSince = 0;
@@ -382,9 +400,18 @@
     document.dispatchEvent(new Event('visibilitychange'));
     schedule();
   }
-  // Notify document listeners without targeting a control or moving the cursor.
+  // Bubble through the app root as real pointer movement would. Dispatching
+  // at document skips delegated listeners mounted inside the React root.
+  // Movement does not focus, click a control, or move the system cursor.
   function nudge() {
-    document.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, buttons: 0 }));
+    const target = reviewTabs()?.box || document;
+    const rect = target.getBoundingClientRect?.();
+    const options = { bubbles: true, composed: true, buttons: 0,
+      clientX: rect ? rect.left + rect.width / 2 : 0,
+      clientY: rect ? rect.top + rect.height / 2 : 0 };
+    if (typeof PointerEvent === 'function') target.dispatchEvent(new PointerEvent('pointermove',
+      { ...options, pointerType: 'mouse', isPrimary: true }));
+    target.dispatchEvent(new MouseEvent('mousemove', options));
     schedule();
   }
   // Only report fixed reason codes to the host. Never return editor contents.
@@ -452,9 +479,21 @@
     }
     return '';
   }
+  // Pure observation used before native resource release. No clicks, wake,
+  // focus transfer, text extraction or approval decisions are performed here.
+  state.sleepSample = () => {
+    if (state !== window.__museBoardReview || paused()) return { safe: false, running: false };
+    const group = reviewTabs();
+    if (!group) return { safe: false, running: false };
+    const status = avatarStatus(group);
+    const block = refreshBlock(group, false);
+    const running = block === 'holdTask';
+    const known = /^(已连接|Connected|空闲中|空闲|Idle)$/i.test(status);
+    return { running, safe: known && !block, quietMs: Math.max(0, Date.now() - Math.max(lastContentChange, lastInteraction, lastAction)) };
+  };
   // A reload requires a fresh native check of account identity and foreground use.
   state.recover = (expected, deadline, startup = false, foreground = false) => {
-    if (state !== window.__museBoardReview || revision !== expected || !(Date.now() <= deadline) || paused()) return false;
+    if (!demandActive || !demandRecovery || state !== window.__museBoardReview || revision !== expected || !(Date.now() <= deadline) || paused()) return false;
     const group = reviewTabs();
     if (!group || cooling || manualTab || refreshBlock(group, foreground)) return false;
     const status = avatarStatus(group);
@@ -473,9 +512,9 @@
       const lost = disconnectedSince && Date.now() - disconnectedSince >= 30000 && disconnected(status);
       const missing = state.status === 'panelStalled' && stalled;
       const stale = state.status === 'idleStalled' && idleCheck && Date.now() - idleCheck >= idleGrace &&
-        idleNeedsRecovery(group) &&
+        idleMode === idleRecoveryMode(group) && idleButton === group.button &&
         idle(status) && (open ? panelMounted(group, true) : group.active === group.tabs[0] && openAttempts >= 3) &&
-        idleSnapshot === panelSnapshot(group);
+        Boolean(idleMode);
       if (!lost && !missing && !stale) return false;
     }
     state.status = 'refreshing';
@@ -490,6 +529,13 @@
     if (state !== window.__museBoardReview) return;
     state.connected = false;
     state.status = 'paused';
+    if (!demandActive) {
+      resetLoading(); resetIdle(); disconnectedSince = 0;
+      if (paused()) return;
+      const group = reviewTabs();
+      state.status = inBackground ? 'standbyLoaded' : /^(已连接|Connected)$/i.test(avatarStatus(group)) ? 'pageConnected' : 'foregroundIdle';
+      return;
+    }
     if (paused()) {
       resetLoading();
       resetIdle();
@@ -498,12 +544,12 @@
     }
     const group = reviewTabs();
     const status = avatarStatus(group);
-    if (disconnected(status)) {
+    if (disconnected(status) && demandRecovery) {
       resetIdle();
       resetLoading();
       disconnectedSince ||= lastScan;
       state.status = lastScan - disconnectedSince < 30000 ? 'waking' : 'disconnected';
-      if (lastScan - lastWake >= 15000) wake();
+      if (demandRecovery && lastScan - lastWake >= 15000) wake();
       return;
     }
     disconnectedSince = 0;
@@ -517,7 +563,7 @@
       triedReopen = false;
     }
     if (!group || !panelOpen || mounted) resetLoading();
-    const watchIdle = inBackground && group && idle(status) && !manualTab &&
+    const watchIdle = demandRecovery && inBackground && group && idle(status) && !manualTab &&
       (mounted && panelOpen || group.active === group.tabs[0]);
     // Preserve the grace period across our own brief Activity → Approval trip.
     if (!watchIdle && !(idleReopened && inBackground && group && idle(status) && !manualTab)) resetIdle();
@@ -564,6 +610,27 @@
       return;
     }
     if (state.status === 'manual' || state.status === 'choices') return;
+    // Retained external work has no verified end event. Continue observing
+    // approval cards, with all wake, navigation and reload timers stopped.
+    if (!demandRecovery) {
+      resetLoading(); resetIdle(); disconnectedSince = 0;
+      state.status = state.phase === 'recoveryExhausted' ? 'recoveryExhausted' : 'retained';
+      return;
+    }
+    if (group) sidebarAttempts = 0;
+    if (!group && !entry && !mounted) {
+      const block = refreshBlock(null, false);
+      if (!pendingDemand) { state.status = 'panelClosed'; return; }
+      if (!inBackground || manualTab || modal() || lastScan - lastInteraction < 2500) { state.status = 'holdForeground'; return; }
+      if (block && block !== 'holdRequest') { state.status = block; return; }
+      const opener = panelOpener();
+      if (!opener || sidebarAttempts >= 3) { state.status = 'panelUnavailable'; return; }
+      state.status = 'opening';
+      if (sidebarAttempts && lastScan - sidebarLastOpen < 12000) return;
+      sidebarLastOpen = lastScan; sidebarAttempts++;
+      opener.click(); schedule();
+      return;
+    }
     // Opening a summary only reveals the card. A fresh scan must validate the
     // full title, request details and both actions before approving anything.
     if (disclosure || state.status !== 'waiting') resetIdle();
@@ -604,7 +671,7 @@
       // Wait for actual approval content, even when the avatar says 空闲中.
       loadingSince ||= lastScan;
       const elapsed = lastScan - loadingSince;
-      if (!nudged && elapsed >= 8000) {
+      if (demandRecovery && !nudged && elapsed >= 8000) {
         nudged = true;
         if (lastScan - lastWake >= 8000) wake();
         // Some views listen for movement, not focus. Notify the document once,
@@ -626,6 +693,7 @@
     }
   }
   function schedule() {
+    if (!demandActive) return;
     if (timer === undefined) timer = setTimeout(() => {
       try { scan(); } catch (_) { state.status = 'error'; }
     }, 300);
@@ -639,8 +707,7 @@
     const group = reviewTabs();
     if (!group || group.active !== group.button || panelMounted(group, true) !== idlePanel ||
         disconnected(avatarStatus(group)) || refreshBlock(group, false, true)) return;
-    if (idlePanel && !idleNeedsRecovery(group)) return;
-    if (idlePanel && (!idle(avatarStatus(group)) || idleSnapshot !== panelSnapshot(group))) return;
+    if (idlePanel && (!idleMode || idleMode !== idleRecoveryMode(group) || idleButton !== group.button)) return;
     const activity = group.tabs[0];
     if ([activity, group.button].some(t => t.closest(':disabled,[disabled],[aria-disabled="true"],[aria-busy="true"]') ||
         getComputedStyle(t).pointerEvents === 'none')) return;
@@ -658,15 +725,24 @@
     const group = reviewTabs();
     if (!group || group.active !== group.button || !idle(avatarStatus(group)) ||
         !panelMounted(group, true) ||
-        (idleSnapshot !== undefined && idleSnapshot !== panelSnapshot(group)) || refreshBlock(group, false, true)) return;
+        idleMode !== idleRecoveryMode(group) || idleButton !== group.button || refreshBlock(group, false, true)) return;
     idleNudged = true;
     nudge();
   }
   // The desktop host can drive a scan even if a hidden page throttles timers.
-  state.pulse = (background = false, missed = false, allowStartupRetry = true, cooldown = false, phase = '', allowIdlePanel = true, allowSelected = true) => {
+  state.pulse = (background = false, missed = false, allowStartupRetry = true, cooldown = false, phase = '', allowIdlePanel = true, allowSelected = true, activeDemand = true, allowRecovery = true, epoch = 0, hasPending = false) => {
+    const demandChanged = demandActive !== activeDemand || demandRecovery !== allowRecovery || activation !== epoch;
+    if (activation !== epoch || !activeDemand || !allowRecovery) { sidebarAttempts = 0; sidebarLastOpen = 0; }
+    activation = epoch; pendingDemand = hasPending;
+    demandActive = activeDemand;
+    demandRecovery = allowRecovery;
+    if (demandChanged) {
+      clearTimeout(timer); timer = undefined; resetIdle(); resetLoading();
+      disconnectedSince = 0; openAttempts = 0; lastOpen = 0; triedReopen = false;
+    }
     state.phase = phase;
     const canRetry = !background && allowSelected;
-    const changed = background !== inBackground || cooling !== cooldown || selectedRetry !== canRetry;
+    const changed = demandChanged || background !== inBackground || cooling !== cooldown || selectedRetry !== canRetry;
     selectedRetry = canRetry;
     cooling = cooldown;
     inBackground = background;
@@ -677,15 +753,16 @@
     const release = background && manualTab && now - lastInteraction >= 2500;
     if (release) manualTab = false;
     try {
-      if (!paused() && now - lastWake >= 10000 && (resumed || wakeRequested ||
+      if (demandActive && demandRecovery && !paused() && now - lastWake >= 10000 && (resumed || wakeRequested ||
           (background && now - lastWake >= 60000 && now - lastInteraction >= 10000))) wake();
       if (changed || release || resumed || now - lastScan >= 1500) scan();
-      if (allowIdlePanel) nudgeIdle(now);
+      if (demandActive && demandRecovery && allowIdlePanel) nudgeIdle(now);
       // Only switch a mounted panel on a fresh native background check, never
       // from a delayed mutation observer that may still see the previous slot.
-      if (allowIdlePanel && idleCheck && !cooling && ['idleCheck', 'holdDraft'].includes(state.status)) {
+      if (demandActive && demandRecovery && allowIdlePanel && idleCheck && !cooling &&
+          (state.status === 'idleCheck' || state.status === 'holdDraft' && idleMode === 'placeholder')) {
         retryPanel(now, true);
-      } else if (state.status === 'loadingPanel' || state.status === 'holdProgress') retryPanel(now);
+      } else if (demandRecovery && (state.status === 'loadingPanel' || state.status === 'holdProgress')) retryPanel(now);
     } catch (_) { state.status = 'error'; }
     return true;
   };
@@ -711,6 +788,10 @@
     return true;
   }
   observer = new MutationObserver(records => {
+    if (records.some(record => record.type !== 'attributes' &&
+        (record.target.nodeType === 1 ? record.target : record.target.parentElement)?.closest(chatHistory))) {
+      lastContentChange = Date.now();
+    }
     if (records.some(record => !passiveMutation(record))) schedule();
   });
   observer.observe(document.documentElement, {
