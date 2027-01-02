@@ -42,12 +42,12 @@ Muse-Board-0.12.2-Windows-x64.zip
 ~~~sh
 export MUSE_TEST_RELEASE="$(cd ../release && pwd)"
 python3 scripts/sign-release.py "$MUSE_TEST_RELEASE" ../release-notes.md
-cargo test --manifest-path src-tauri/Cargo.toml --lib updater::tests::signed_release_pair -- --ignored
+cargo test --manifest-path src-tauri/Cargo.toml --lib desktop_updater::tests::signed_release_pair -- --ignored
 ~~~
 
 5. 在 Mac 上运行上面的签名及临时应用安装测试。确认所有测试通过，推送源码和对应的 v 前缀标签。先创建草稿 Release，上传四个产物、updater.json 和 SHA256SUMS.txt。签名已嵌入清单，单独的 .sig 文件无需上传。核对 GitHub 的文件大小和 SHA-256 后公开为 Latest。只推送源码或标签不会触发桌面更新。
 6. 验证 [公开清单](https://github.com/kynnzhou/muse-board/releases/latest/download/updater.json)，并在对应版本源码中运行下面的测试。下次发版请在两端从前一正式版试升级，验证重启与数据保留。
 
 ~~~sh
-cargo test --manifest-path src-tauri/Cargo.toml --lib updater::tests::live_release_check -- --ignored
+cargo test --manifest-path src-tauri/Cargo.toml --lib desktop_updater::tests::live_release_check -- --ignored
 ~~~
