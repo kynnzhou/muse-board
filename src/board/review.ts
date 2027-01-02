@@ -1,19 +1,19 @@
 import { invoke } from "@tauri-apps/api/core";
 
-import { reviewPresentation } from "./review-status";
+import { reviewPresentation, type MuseDiscoveryHealth, type MuseReviewReport } from "./review-status";
 export { reviewMessages } from "./review-status";
 
 const reports = new Map<
   string,
-  { time: number; status: string; clicks: number }
+  { time: number; status: string; clicks: number; health?: MuseDiscoveryHealth }
 >();
 const pending = new Set<string>();
 const selector = "[data-muse-watch]";
 function paint(node: HTMLElement, id: string) {
   const report = reports.get(id);
   if (!report) return;
-  const { status, clicks } = report;
-  const { summary, tone, title } = reviewPresentation(status, clicks);
+  const { status, clicks, health } = report;
+  const { summary, tone, title } = reviewPresentation(status, clicks, health);
   if (node.textContent !== summary) node.textContent = summary;
   if (node.dataset.tone !== tone) node.dataset.tone = tone;
   if (node.title !== title) node.title = title;
@@ -42,9 +42,9 @@ export function refreshReviewRows() {
     if (pending.has(uuid) || Date.now() - (reports.get(uuid)?.time ?? 0) < 2800)
       return;
     pending.add(uuid);
-    void invoke<[string, number]>("muse_review_status", { uuid })
-      .then(([status, clicks]) => {
-        reports.set(uuid, { time: Date.now(), status, clicks });
+    void invoke<MuseReviewReport>("muse_review_status", { uuid })
+      .then(([status, clicks, health]) => {
+        reports.set(uuid, { time: Date.now(), status, clicks, health });
       })
       .catch(() => {
         reports.set(uuid, {

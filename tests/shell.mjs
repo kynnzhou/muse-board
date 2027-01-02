@@ -133,7 +133,7 @@ try {
     ["panelUnavailable", "需要处理", "唯一可靠"],
     ["standby", "待命", "3 分钟"],
     ["standbyLoaded", "待命", "停止自动唤醒"],
-    ["discoveryUnknown", "连接待确认", "失败后退避"],
+    ["discoveryUnknown", "待办待检查", "失败后退避"],
     ["demandApproval", "审批处理中", "已有授权"],
     ["completionUnknown", "结束未确认", "页面保留"],
     ["taskSettling", "处理中", "安静 3 分钟"],
@@ -155,6 +155,21 @@ try {
       return row?.innerText.includes(text) && row.title.includes(help);
     }, [label, hint], { timeout: 8000 });
   }
+  for (const [error, checking, text, hint] of [
+    [null, true, "正在检查待办", "正在检查待办"],
+    ["connect_timeout", false, "待办检查异常", "待办连接建立超时"],
+  ]) {
+    await page.evaluate(({error, checking}) => {
+      window.report = "discoveryUnknown";
+      window.discoveryHealth = {error, checking, failures: error ? 1 : 0,
+        checkedAtMs: 0, lastSuccessAtMs: 0, nextCheckAtMs: Date.now() + 180000};
+    }, {error, checking});
+    await page.waitForFunction(([text, hint]) => {
+      const row = document.querySelector("[data-muse-watch]");
+      return row?.innerText.includes(text) && row.title.includes(hint);
+    }, [text, hint], {timeout: 8000});
+  }
+  await page.evaluate(() => { window.discoveryHealth = undefined; });
   await page.evaluate(() => { window.report = "holdDraft"; });
   await page.waitForFunction(() => {
     const row = document.querySelector("[data-muse-watch]");
@@ -326,7 +341,8 @@ try {
   assert.deepEqual(errors, []);
   console.log("SHELL PASS");
 } catch (e) {
-  console.log((await page.locator("body").innerText()).slice(0, 360));
+  const snapshot = await page.locator("body").innerText().catch(() => "Page unavailable while collecting failure details");
+  console.log(snapshot.slice(0, 360));
   throw e;
 } finally {
   await browser.close();

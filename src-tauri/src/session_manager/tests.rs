@@ -3156,10 +3156,55 @@
     mgr.set_muse_auto_approval(a, "web", false).await.unwrap();
     drop(mgr);
     let snapshot = SessionManager::new(dir.clone()).get_snapshot().await;
-    assert_eq!(serde_json::to_value(snapshot.accounts[0].muse_auto_approval).unwrap(),
-      serde_json::json!({"simple":false,"browser":true,"web":false,"receive":false}));
+    let policy = &snapshot.accounts[0].muse_auto_approval;
+    assert!(!policy.simple && policy.browser && !policy.web && !policy.receive);
+    assert_eq!(policy.mode, crate::storage::MuseApprovalMode::Precise);
+    assert_eq!(policy.keywords, crate::storage::default_muse_approval_keywords());
     assert!(!snapshot.accounts[1].muse_auto_approval.enabled());
     assert!(!snapshot.settings.auto_approve);
+    std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  #[tokio::test]
+  async fn muse_approval_rules_are_configurable_persistent_and_account_scoped() {
+    use crate::storage::MuseApprovalMode;
+    let dir = std::env::temp_dir().join(format!("muse-rules-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = Uuid::new_v4().to_string();
+    let b = Uuid::new_v4().to_string();
+    let c = Uuid::new_v4().to_string();
+    let store = AccountsStoreFile { accounts: vec![
+      make_test_account(ProviderId::muse(), &a, "a"),
+      make_test_account(ProviderId::muse(), &b, "b"),
+      make_test_account(ProviderId::hark(), &c, "c"),
+    ], ..Default::default() };
+    std::fs::write(dir.join("accounts.json"), serde_json::to_string(&store).unwrap()).unwrap();
+    let mgr = SessionManager::new(dir.clone());
+    assert!(mgr.set_muse_approval_rules(&c, MuseApprovalMode::Full, vec![]).await.is_err());
+    assert!(mgr.set_muse_approval_rules(&a, MuseApprovalMode::Precise, vec!["x".repeat(129)]).await.is_err());
+    assert!(mgr.set_muse_approval_rules(&a, MuseApprovalMode::Precise, vec!["x".into(); 129]).await.is_err());
+    assert!(mgr.set_muse_approval_rules(&a, MuseApprovalMode::Precise, vec!["x\ny".into()]).await.is_err());
+    mgr.set_muse_approval_rules(&a, MuseApprovalMode::Full, vec!["  自定义  ".into(), "Pay".into(), "pay".into(), "".into()]).await.unwrap();
+    drop(mgr);
+    let mgr = SessionManager::new(dir.clone());
+    let snapshot = mgr.get_snapshot().await;
+    let policy = &snapshot.accounts[0].muse_auto_approval;
+    assert_eq!(policy.mode, MuseApprovalMode::Full);
+    assert_eq!(policy.keywords, vec!["自定义", "Pay"]);
+    assert!(policy.enabled(), "full mode must run even with all legacy scopes off");
+    assert!(!policy.simple && !policy.browser && !policy.web && !policy.receive,
+      "legacy precise-mode scope preferences remain available when switching back");
+    assert_eq!(snapshot.accounts[1].muse_auto_approval.mode, MuseApprovalMode::Precise);
+    assert_eq!(snapshot.accounts[1].muse_auto_approval.keywords, crate::storage::default_muse_approval_keywords());
+    mgr.set_muse_approval_rules(&a, MuseApprovalMode::Precise, vec![]).await.unwrap();
+    assert!(!mgr.get_snapshot().await.accounts[0].muse_auto_approval.enabled(),
+      "switching back to precise restores the disabled legacy scopes");
+    mgr.set_muse_auto_approval(&a, "browser", true).await.unwrap();
+    drop(mgr);
+    let policy = SessionManager::new(dir.clone()).get_snapshot().await.accounts[0].muse_auto_approval.clone();
+    assert_eq!(policy.mode, MuseApprovalMode::Precise);
+    assert!(policy.keywords.is_empty(), "explicitly empty list must survive restart");
+    assert!(policy.browser);
     std::fs::remove_dir_all(dir).unwrap();
   }
 

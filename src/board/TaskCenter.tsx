@@ -6,6 +6,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { ArrowUpRight, Paperclip, RefreshCw, RotateCcw, Search, Send, Trash2 } from "lucide-react";
 import { Button } from "./Button";
 import "./task-center.css";
+import "./schedule.css";
 
 type Reply = {
   sender_name?: string;

@@ -1113,6 +1113,8 @@
   }
   .mb-detail {
     position: absolute;
+    /* The drawer spans the panel even when the inline detail track is zero. */
+    grid-column: 1 / -1;
     inset: 0 0 0 auto;
     width: min(360px, 94vw);
     z-index: 5;
@@ -1405,6 +1407,17 @@
   gap: 8px;
 }
 .mb-approval-head { margin-bottom: 8px; }
+.mb-approval-rules { display: grid; gap: 12px; margin: 14px 0; padding: 14px 0; border-block: 1px solid var(--mb-stroke); }
+.mb-approval-modes { display: grid; gap: 8px; }
+.mb-approval-modes label { display: grid; grid-template-columns: 18px 1fr; gap: 4px 8px; padding: 12px; border: 1px solid var(--mb-stroke); border-radius: 10px; cursor: pointer; }
+.mb-approval-modes label.selected { border-color: var(--mb-accent); background: var(--mb-pane); }
+.mb-approval-modes input { grid-row: span 2; margin: 3px 0 0; accent-color: var(--mb-accent); }
+.mb-approval-modes strong { font-size: 13px; }
+.mb-approval-rules small { display: block; color: var(--mb-muted); font-size: 12px; line-height: 1.6; }
+.mb-approval-keywords { display: grid; gap: 8px; font-size: 13px; }
+.mb-approval-keywords textarea { width: 100%; box-sizing: border-box; resize: vertical; padding: 10px; border: 1px solid var(--mb-stroke); border-radius: 8px; color: inherit; background: var(--mb-bg); font: inherit; line-height: 1.65; }
+.mb-approval-warning { margin: 0; padding: 10px 12px; border: 1px solid color-mix(in srgb, #c58117 40%, var(--mb-stroke)); border-radius: 8px; background: color-mix(in srgb, #c58117 8%, var(--mb-pane)); font-size: 12px; line-height: 1.7; }
+.mb-approval-warning p { margin: 0 0 8px; }
 .mb-approval-scope {
   margin-bottom: 10px;
   font-size: 14px;

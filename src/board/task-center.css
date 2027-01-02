@@ -131,17 +131,6 @@
 .tc-detail .tc-options .mb-btn[aria-pressed="true"] { color: var(--mb-blue); border-color: currentColor; }
 .tc-review p { color: var(--mb-gold); margin-bottom: 12px; }
 .tc-review textarea { margin-bottom: 8px; }
-.tc-schedule { display: grid; gap: 8px; min-width: 0; width: 100%; }
-.tc-schedule small { color: var(--mb-muted); line-height: 1.55; }
-.mb-panel .tc-schedule :is(select, textarea) {
-  border: 1px solid var(--mb-stroke);
-  background: var(--mb-bg);
-  color: var(--mb-fg);
-  padding: 8px;
-  border-radius: 8px;
-  min-width: 0;
-  max-width: 100%;
-}
 @container (max-width: 670px) {
   .tc-split { grid-template-columns: 1fr; grid-template-rows: 130px minmax(0, 1fr); min-height: 460px; }
   .tc-list { border-right: 0; border-bottom: 1px solid var(--mb-stroke); }

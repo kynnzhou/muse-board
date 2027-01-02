@@ -30,7 +30,13 @@ jobs:
           node tests/muse-demand.mjs
           node tests/muse-idle-recovery.mjs
           node tests/muse-approval.mjs
+          node tests/muse-approval-policy-precedence.mjs
+          node tests/muse-approval-guardrails.mjs
+          node tests/muse-full-approval.mjs
+          node tests/muse-approval-settings.mjs
+          node tests/muse-web-open.mjs
           node tests/task-center-ui.mjs
+          node tests/account-detail-layout.mjs
           node tests/desktop.mjs
           node tests/lake.mjs
   windows-startup:

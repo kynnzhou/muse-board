@@ -3,6 +3,21 @@ import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { readBoardState } from "../src/board/boardState.ts";
 
+test("approval rules have manager-only native registration and permission", () => {
+  const build = readFileSync(new URL("../src-tauri/build.rs", import.meta.url), "utf8");
+  const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
+  const capability = JSON.parse(readFileSync(new URL("../src-tauri/capabilities/manager.json", import.meta.url), "utf8"));
+  assert.ok(build.includes('"set_muse_approval_rules",'));
+  assert.ok(lib.includes("      set_muse_approval_rules,"));
+  const command = lib.slice(lib.indexOf("async fn set_muse_approval_rules("), lib.indexOf("async fn get_manager_state("));
+  assert.ok(command.includes('webview.label() != "manager"'));
+  assert.ok(command.includes("sync_muse_web_approval"));
+  assert.ok(capability.permissions.includes("allow-set-muse-approval-rules"));
+  assert.equal(capability.local, true);
+  assert.deepEqual(capability.webviews, ["manager"]);
+  assert.equal(capability.remote, undefined);
+});
+
 test("compact reads are registered and allowed only for the local manager", () => {
   const source = readFileSync(new URL("../src-tauri/build.rs", import.meta.url), "utf8");
   assert.ok(source.includes('"get_board_state",'));

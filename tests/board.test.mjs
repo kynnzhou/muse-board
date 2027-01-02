@@ -270,7 +270,7 @@ test("account summaries retain detailed reasons and meaningful uncertainty", () 
     assert.equal(p.tone, "");
     assert.match(p.title, /未确认.*页面保留/);
   }
-  for (const s of ["manual", "manualPayment", "choices", "recoveryExhausted", "panelUnavailable"]) {
+  for (const s of ["manual", "manualPayment", "manualAccount", "manualPermission", "manualUnavailable", "manualStructure", "manualProtected", "choices", "recoveryExhausted", "panelUnavailable"]) {
     const p = reviewPresentation(s, 2);
     assert.equal(p.summary, "需要处理");
     assert.equal(p.tone, "warn");

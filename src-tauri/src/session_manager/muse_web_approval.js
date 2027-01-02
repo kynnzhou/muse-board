@@ -36,19 +36,44 @@
     },
   };
   const simple = policy.simple === true;
-  if (!simple && !policy.browser && !policy.web && !policy.receive) return;
+  const fullApproval = policy.mode === 'full';
+  if (!fullApproval && !simple && !policy.browser && !policy.web && !policy.receive) return;
+  const defaultKeywords = __MUSE_DEFAULT_KEYWORDS__;
+  const keywords = Array.isArray(policy.keywords) ? policy.keywords.filter(word => typeof word === 'string' && word.trim()) : defaultKeywords;
 
   state.status = 'starting';
   const controls = 'button,[role="button"]';
   const inline = '[data-testid="hatch-inline-approval-card"]';
   const boundary = inline + ',[data-approval-id],[data-request-id]';
-  const excludedContent = '[role="listbox"],[role="menuitem"],[role="option"],summary,form,dialog,[role="dialog"],[role="menu"],[role="log"],[role="feed"],pre,code,blockquote,a[href],[contenteditable="true"],[data-testid*="history" i],[data-testid*="message" i]';
+  const excludedContent = '[role="listbox"],[role="menuitem"],[role="option"],summary,form,dialog,[role="dialog"],[role="menu"],[role="log"],[role="feed"],[aria-label="聊天消息"],[aria-label="聊天对话"],pre,code,blockquote,a[href],[contenteditable="true"],[data-testid*="history" i],[data-testid*="message" i]';
   const excluded = 'nav,' + excludedContent;
   const history = /批准记录|审批记录|历史记录|已处理|已完成的请求/;
-  // “永久链接” is a permalink in the task description, not permanent consent.
-  // Keep every other permanent-action phrase and dangerous control blocked.
-  const forbidden = /永久(?!链接)|始终|总是允许|一直允许|批量|全部允许|全部接受|接受全部|不再询问|记住此选择|always|forever|permanent|allowall|acceptall|已过期|已拒绝|已批准|已允许|已接受|审批失败|请求失败|已撤销|超时|支付|付款|转账|删除账号|退出登录|注销账号|修改密码/i;
+  // These patterns classify configured matches for status messages only.
+  const grantRisk = /永久|始终|总是允许|一直允许|批量|全部允许|全部接受|接受全部|不再询问|记住此选择|always|forever|permanent|allowall|acceptall/i;
+  const staleRisk = /已过期|已拒绝|已批准|已允许|已接受|审批失败|请求失败|已撤销|超时/i;
+  const paymentRisk = /支付|付款|转账|充值|提现|汇款|扣款|确认购买|立即购买|确认订阅|确认续费|payment\s+checkout|purchase\s+now|transfer\s+money|confirm\s+(?:payment|purchase|subscription)|\b(?:pay\s+now|top\s*up|withdraw\s+(?:money|funds))\b/i;
+  const accountRisk = /删除[账帐][号户]|注销[账帐][号户]|退出登录|退出账户|确认退出|停用账号|永久封禁|修改密码|更改邮箱|delete\s+(?:my\s+)?account|logout|log\s+out|sign\s+out|deactivate\s+account|reset\s+account/i;
   const compact = s => (s || '').normalize('NFKC').replace(/[\s\u200b\ufeff\u2066-\u2069\u200e\u200f\ufe00-\ufe0f]/g, '');
+  const textRiskReason = text => {
+    // Full approval skips all keyword checks, including shared danger hooks.
+    // Both modes retain card identity, history exclusion and deduplication.
+    if (fullApproval) return '';
+    const raw = compact(text).toLocaleLowerCase();
+    const matched = keywords.find(word => {
+      const key = compact(word).toLocaleLowerCase();
+      return key && raw.includes(key);
+    });
+    // No implicit deny list is applied after the configurable list.
+    if (!matched) return '';
+    const normalized = matched.normalize('NFKC');
+    const flat = compact(normalized);
+    if (paymentRisk.test(normalized) || paymentRisk.test(flat)) return 'payment';
+    if (accountRisk.test(normalized) || accountRisk.test(flat)) return 'account';
+    if (grantRisk.test(flat)) return 'permission';
+    if (staleRisk.test(flat)) return 'unavailable';
+    return 'keyword';
+  };
+  const forbidden = { test: text => Boolean(textRiskReason(text)) };
   const visible = el => el.isConnected && !el.closest('[hidden],[inert],[aria-hidden="true"]') &&
     el.getClientRects().length && getComputedStyle(el).visibility === 'visible' &&
     (!el.checkVisibility || el.checkVisibility({ opacityProperty: true, checkOpacity: true }));
@@ -66,42 +91,105 @@
       if (reviewTitle.test(compact(node.getAttribute('aria-label')))) return true;
       if (node.matches('aside,[role="complementary"]')) break;
     }
-    return Boolean(card.closest(inline));
+    return Boolean(card.closest(inline)) || headinglessBrowserRequest(card);
   };
   const names = new Set(['允许', '允许一次', '使用浏览器', '接受']);
   const desired = name => {
-    if (simple && names.has(name)) return 'simple';
+    // Specific Muse request types must win when the general/simple switch is
+    // also enabled. Otherwise “使用浏览器” is routed to simpleCard(), which
+    // only understands the 允许/允许一次 pair and silently leaves browser
+    // approvals pending.
     if (name === '使用浏览器' && policy.browser === true) return 'browser';
     if ((name === '允许一次' || name === '允许') && policy.web === true) return 'web';
     if (name === '接受' && policy.receive === true) return 'receive';
+    if (simple && names.has(name)) return 'simple';
   };
   const matchesTitle = (text, kind) => {
-    const titles = text.match(/使用[你您]的?已登录的?浏览器\?|访问网页来完成这项任务\?|接[受收]来自[^?]{1,60}?的\d+个文件\?/g);
+    const titles = text.match(/使用[你您]的?已登录的?浏览器\?|访问网页来完成这项任务\?|使用Browser打开这个网站\?|接[受收]来自[^?]{1,60}?的\d+个文件\?/g);
     if (titles?.length !== 1) return false;
     if (kind === 'browser') return /^(?:为|允许|让)[^?]{1,60}使用[你您]的?已登录的?浏览器\?/.test(text);
     if (kind === 'web' && /使用Browser上传|想将.+上传到/i.test(text)) return false;
-    if (kind === 'web') return /^允许[^?]{1,60}访问网页来完成这项任务\?/.test(text);
+    if (kind === 'web') return /^允许[^?]{1,60}(?:访问网页来完成这项任务|使用Browser打开这个网站)\?/.test(text);
     return /^接[受收]来自[^?]{1,60}的1个文件\?/.test(text) &&
       (text.match(/(?:[·•⋅・∙]|\.[a-z]{1,10})\d+(?:\.\d+)?(?:[KMGT]i?)?B/gi) || []).length === 1;
   };
   // Muse nests the entire request summary inside a disclosure button. It is
   // distinct from the allow/deny pair and must never be treated as consent.
   const signedSummary = /wantsto(?:start|open|use).{0,48}signed[-‐‑–]?inbrowser/i;
+  const nativeWebRequest = '[aria-label="浏览器的批准请求"]';
+  function websiteDetails(el) {
+    const card = el.closest(nativeWebRequest);
+    return card && matchesTitle(compact(card.innerText), 'web') &&
+      el.matches('[aria-expanded="false"],[aria-expanded="true"]') &&
+      !el.matches('[aria-haspopup]:not([aria-haspopup="false"]),[aria-pressed]') &&
+      !el.querySelector(controls) && /(?:查看详情|隐藏详情)$/.test(label(el));
+  }
+  function websiteMenu(el, card) {
+    // This split-button menu is never opened. Only the ordinary allow action
+    // is eligible, while every other menu or permanent grant stays blocked.
+    const owner = card.closest(nativeWebRequest);
+    const caption = compact(el.innerText).replace(/[⌄∨▼▾]/g, '');
+    const aria = compact(el.getAttribute('aria-label'));
+    return owner && el.closest(nativeWebRequest) === owner &&
+      matchesTitle(compact(owner.innerText), 'web') &&
+      (!aria || aria === '更多允许选项') && (!caption || caption === '更多允许选项') &&
+      (aria === '更多允许选项' || caption === '更多允许选项') &&
+      el.matches('[aria-haspopup="menu"],[aria-haspopup="true"]') &&
+      !el.matches('[aria-expanded="true"]') && !el.querySelector(controls);
+  }
   function detailsOnly(el, kind) {
     const text = label(el);
+    if (el.matches('[aria-haspopup]:not([aria-haspopup="false"]),[aria-pressed]')) return false;
+    if (kind === 'web' && websiteDetails(el)) return true;
     if (['', '详情', '展开', '收起', '更多', '显示详情', '隐藏详情'].includes(text)) return true;
     return kind === 'browser' && el.hasAttribute('aria-expanded') &&
       signedSummary.test(text) && !/同意|允许|拒绝|授权|批准一次|使用浏览器|不使用/.test(text);
   }
+  // Some native Approval panels omit the pending heading. Recognize only a
+  // browser request before the receipts in the unique selected avatar panel.
+  // The normal card inspection still checks policy, danger text and controls.
+  function headinglessBrowserRequest(el) {
+    if (el.closest(excluded + ',[aria-label="聊天消息"],[aria-label="聊天对话"]')) return false;
+    const group = reviewTabs();
+    if (!group || group.active !== group.button) return false;
+    const root = panelRoot(group);
+    if (!root?.contains(el) || !(group.box.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
+    const receipts = [...root.querySelectorAll('h1,h2,h3,h4,[role="heading"]')].filter(h =>
+      visible(h) && !h.closest(excluded + ',' + boundary) && /^(批准记录|审批记录)$/.test(compact(h.innerText)));
+    if (receipts.length !== 1 || !(el.compareDocumentPosition(receipts[0]) & Node.DOCUMENT_POSITION_FOLLOWING) ||
+        receipts[0].contains(el)) return false;
+    for (let card = el; card && card !== root; card = card.parentElement) {
+      if (card.contains(receipts[0]) || card.matches('main,form,article,[role="log"],[role="feed"]')) return false;
+      const text = compact(card.innerText);
+      if (matchesTitle(text, 'browser')) {
+        const buttons = [...card.querySelectorAll(controls)].filter(visible);
+        const yes = buttons.filter(b => label(b) === '使用浏览器');
+        const no = buttons.filter(b => label(b) === '不使用');
+        if (yes.length === 1 && no.length === 1 && buttons.every(b =>
+          b === yes[0] || b === no[0] || detailsOnly(b, 'browser'))) return true;
+        if (el.matches('[aria-expanded="false"]') && signedSummary.test(label(el)) &&
+            (card === el || card.matches(boundary)) && buttons.length <= 1) return true;
+      }
+      if (card.matches(boundary)) return false;
+    }
+    return false;
+  }
   const unavailable = excluded + ',[aria-disabled="true"],[aria-busy="true"],:disabled,[disabled]';
   const usable = el => visible(el) && !el.closest(unavailable) && getComputedStyle(el).pointerEvents !== 'none';
-  const restricted = (text, card) => text.length > 32000 || forbidden.test(text) || /[\u202a-\u202e]/.test(text) ||
-    window.__maamIsDangerText?.(card.innerText) || window.__maamIsDangerText?.(text);
+  const restrictedReason = (text, card) => {
+    if (text.length > 32000 || /[\u202a-\u202e]/.test(text)) return 'structure';
+    const raw = card.innerText || '';
+    // Use only the configured literal list for both body and control text.
+    return textRiskReason(raw) || (compact(raw) === text ? '' : textRiskReason(text));
+  };
+  const restricted = (text, card) => Boolean(restrictedReason(text, card));
   const side = 'aside,[role="complementary"],[data-testid*="sidebar" i]';
   // Hint only. Keep the existing decision and never send card text to the host.
-  function markManual(text) {
+  function markManual(text, reason = textRiskReason(text)) {
     state.status = 'manual';
-    if (/支付|付款|转账/.test(text)) state.paymentMention = true;
+    if (reason === 'payment') state.paymentMention = true;
+    // Fixed codes only. Never return approval bodies or matched fragments.
+    if (!state.manualReason || reason === 'payment') state.manualReason = reason || 'structure';
   }
   const section = '[aria-label="需要审核"],'+side;
   function reviewArea(el) {
@@ -113,11 +201,15 @@
     return false;
   }
   function canExpand(el) {
+    if (fullApproval) return !expanded.has(el) && visible(el) && !el.closest(fullExcluded + ',:disabled,[disabled],[aria-disabled="true"]') &&
+      el.getAttribute('aria-expanded') === 'false' && !el.matches('[aria-haspopup]:not([aria-haspopup="false"])') &&
+      !el.querySelector(controls) && fullPending(el);
     if (expanded.has(el) || !usable(el) || el.matches('[aria-haspopup]:not([aria-haspopup="false"]),[aria-pressed]') ||
         el.querySelector(controls) || !reviewArea(el)) return false;
     const text = label(el);
     const all = text + compact(el.title) + compact(el.getAttribute('aria-label'));
-    if (history.test(all) || restricted(all, el) || names.has(text) || /^(拒绝|批准|同意|确认|不使用|取消)$/.test(text)) return false;
+    if (restricted(all, el) || names.has(text) || /^(拒绝|批准|同意|确认|不使用|取消)$/.test(text)) return false;
+    if ((simple || policy.web) && websiteDetails(el)) return true;
     if (simple) return /显示详情|展开|批准详情|审批详情|^详情$/.test(text) || signedSummary.test(text) ||
       (/^(为|允许|让|接[受收]|是否)/.test(text) && text.includes('?'));
     return (policy.browser && matchesTitle(text, 'browser') && signedSummary.test(text)) ||
@@ -145,7 +237,7 @@
     const owner = button.closest(boundary);
     let card = button.parentElement;
     for (let node = card; node && node !== limit; node = node.parentElement) {
-      if (node.matches('main,#root,#app,[role="main"]') || node.querySelector(boundary) || history.test(node.innerText) ||
+      if (node.matches('main,#root,#app,[role="main"]') || node.querySelector(boundary) ||
           node.querySelector('h1,h2,h3,h4,[role="heading"]')?.innerText.trim() === '需要审核') break;
       const choices = [...node.querySelectorAll(controls)].filter(el => names.has(label(el)) && visible(el));
       const pair = choices.length === 2 && new Set(choices.map(label)).size === 2 &&
@@ -155,12 +247,13 @@
       if (node.matches(boundary + ',article,li,section,[role="listitem"]')) break;
     }
     if (owner && !owner.querySelector(boundary)) card = owner;
-    if (!card || card === limit || card.querySelector(boundary) || history.test(card.innerText)) return;
+    if (!card || card === limit || card.querySelector(boundary)) return;
     const buttons = [...card.querySelectorAll(controls)].filter(visible);
     const text = compact(card.innerText);
-    if (restricted(text, card) || buttons.some(b => forbidden.test(compact(b.title) + compact(b.getAttribute('aria-label')))) ||
+    const reason = restrictedReason(text, card) || buttons.map(b => textRiskReason(b.title + ' ' + (b.getAttribute('aria-label') || ''))).find(Boolean);
+    if (reason ||
         card.querySelector('input,select,textarea,[aria-checked="true"],[aria-selected="true"][role="option"],[contenteditable="true"],[role="switch"]')) {
-      markManual(text);
+      markManual(text, reason || 'structure');
       return;
     }
     const choices = buttons.filter(b => names.has(label(b)));
@@ -171,26 +264,50 @@
     return card;
   }
   function inspect(button, name, kind) {
-    if (!usable(button) || button.querySelector('input,select,textarea,a[href]') ||
+    if (!usable(button) || button.closest('[aria-label="批准记录"],[aria-label="审批记录"],[aria-label="历史记录"]') ||
+        button.querySelector('input,select,textarea,a[href]') ||
         button.matches('[aria-haspopup]:not([aria-haspopup="false"]),[aria-expanded],[aria-pressed],[aria-controls]') ||
         [button.title, button.getAttribute('aria-label')].some(s => s && compact(s) !== name)) return;
-    if (kind === 'simple') return simpleCard(button, name);
+    // Native website requests use the same strict title and control checks
+    // under both web and general approval policies.
+    if (kind === 'simple') {
+      if (button.closest(nativeWebRequest)) kind = 'web';
+      else return simpleCard(button, name);
+    }
     for (let card = button.parentElement; card && !card.matches('body,main,aside,[role="main"],[role="complementary"],#root,#app'); card = card.parentElement) {
       const text = compact(card.innerText);
-      if (history.test(text) || card.querySelector(boundary)) return;
-      if (restricted(text, card)) {
-        markManual(text);
+      if (card.querySelector(boundary)) return;
+      const reason = restrictedReason(text, card);
+      if (reason) {
+        markManual(text, reason);
         return;
       }
       if (matchesTitle(text, kind)) {
-        if (!pending(card)) return;
+        // Some Muse layouts expose the request inside the selected avatar
+        // panel without a sibling heading or a pending marker. The card still
+        // has the unique request title and its exact positive/negative pair.
+        // Treat that native request card as pending when it is inside the
+        // review section. History cards remain excluded below.
+        const reviewSection = card.closest('[aria-label="需要审核"]');
+        const exactPair = (() => {
+          const choices = [...card.querySelectorAll(controls)].filter(visible).map(label);
+          return choices.length === 2 && new Set(choices).size === 2 &&
+            ((kind === 'browser' && choices.includes('使用浏览器') && choices.includes('不使用')) ||
+             (kind === 'web' && choices.includes('允许') && choices.includes('拒绝')) ||
+             (kind === 'receive' && choices.includes('接受') && choices.includes('拒绝')));
+        })();
+        if (!pending(card) && !(reviewSection && exactPair)) return;
         state.status = 'choices';
         if (card.querySelector('input,textarea,select,[contenteditable="true"],[role="checkbox"],[role="switch"]')) return;
         const buttons = [...card.querySelectorAll(controls)].filter(visible);
         const negative = kind === 'browser' ? '不使用' : '拒绝';
         const others = buttons.filter(b => b !== button && label(b) !== negative);
-        if (others.some(b => !detailsOnly(b, kind)) ||
-            buttons.some(b => forbidden.test(compact(b.title) + compact(b.getAttribute('aria-label'))))) return;
+        const controlReason = buttons.map(b => textRiskReason(b.title + ' ' + (b.getAttribute('aria-label') || ''))).find(Boolean);
+        if (controlReason) { markManual(text, controlReason); return; }
+        if (others.some(b => !detailsOnly(b, kind) && !(kind === 'web' && websiteMenu(b, card)))) return;
+        // Reveal the complete task first. A later scan validates the updated
+        // card before submitting consent.
+        if (kind === 'web' && buttons.some(b => websiteDetails(b) && b.getAttribute('aria-expanded') === 'false')) return;
         const paired = buttons.filter(b => label(b) === negative).length;
         // Some Muse versions render 不使用 as plain text.
         if (paired !== 1 && !(kind === 'browser' && paired === 0 && text.endsWith('使用浏览器不使用'))) return;
@@ -198,6 +315,58 @@
       }
       if (card.matches(boundary)) return;
     }
+  }
+  // Full mode is independent of the legacy per-type rules. Request titles,
+  // keywords, extra form controls and permission categories never veto it.
+  // Source boundaries and action direction still separate consent from chat,
+  // receipts, disclosure controls and rejection actions.
+  const fullExcluded = 'nav,[role="listbox"],[role="menu"],[role="menuitem"],[role="option"],[role="log"],[role="feed"],pre,code,blockquote,a[href],[contenteditable="true"],[aria-label="聊天消息"],[aria-label="聊天对话"],[data-testid*="history" i],[data-testid*="message" i],[aria-label="批准记录"],[aria-label="审批记录"],[aria-label="历史记录"]';
+  const fullOwner = boundary + ',[aria-label$="批准请求"],[aria-label$="审批请求"]';
+  const negativeAction = /^(?:不(?:使用|允许|同意|接受|接收|授权)|拒绝|拒收|取消|暂不|稍后|返回|关闭|停止|撤销|deny|reject|cancel|decline|close|back|notnow|never|don'?t)/i;
+  const affirmativeAction = /^(?:允许|同意|确认|批准|接受|接收|使用浏览器|继续|开始|执行|提交|授权|启用|连接|加入|上传|下载|删除|购买|支付|付款|转账|充值|提现|安装|保存|完成|allow|approve|accept|confirm|continue|proceed|authorize|grant|enable|connect|join|upload|download|delete|purchase|pay|install|save|finish)/i;
+  function fullAction(button) {
+    if (!visible(button) || button.closest(fullExcluded + ',[aria-disabled="true"],[aria-busy="true"],:disabled,[disabled]') ||
+        getComputedStyle(button).pointerEvents === 'none' || button.querySelector(controls) ||
+        button.matches('[aria-haspopup]:not([aria-haspopup="false"]),[aria-expanded],[role="checkbox"],[role="switch"]')) return false;
+    const name = label(button);
+    return Boolean(name && name.length <= 120 && !negativeAction.test(name) &&
+      !/^(?:查看详情|隐藏详情|显示详情|详情|展开|收起|更多|审核|批准页|viewdetails|hidedetails|details|more)$/i.test(name));
+  }
+  function fullPending(card) {
+    if (card.closest(fullExcluded)) return false;
+    if (pending(card)) return true;
+    // Native selected-avatar panels sometimes omit their pending heading.
+    const group = reviewTabs();
+    const root = group && group.active === group.button && panelRoot(group);
+    if (!root || !root.contains(card) || !card.matches(fullOwner)) return false;
+    const receipts = [...root.querySelectorAll('h1,h2,h3,h4,[role="heading"]')]
+      .filter(h => visible(h) && !h.closest('nav,[role="log"],[role="feed"],[aria-label="聊天消息"],[aria-label="聊天对话"]') && /^(批准记录|审批记录)$/.test(compact(h.innerText)));
+    return receipts.length === 1 && !card.contains(receipts[0]) &&
+      Boolean(card.compareDocumentPosition(receipts[0]) & Node.DOCUMENT_POSITION_FOLLOWING);
+  }
+  function fullCard(button) {
+    if (!fullAction(button)) return;
+    const owner = button.closest(fullOwner);
+    if (!owner && !affirmativeAction.test(label(button))) return;
+    for (let card = owner || button.parentElement; card && !card.matches('body,main,aside,[role="main"],[role="complementary"],#root,#app'); card = card.parentElement) {
+      if (card.querySelector(fullOwner) || !fullPending(card)) {
+        if (owner) return;
+        continue;
+      }
+      const actions = [...card.querySelectorAll(controls)].filter(fullAction);
+      const refusals = [...card.querySelectorAll(controls)].filter(b => visible(b) && !b.closest(fullExcluded) && negativeAction.test(label(b)));
+      const name = label(button);
+      if (!affirmativeAction.test(name) && !(owner && actions.length === 1 && refusals.length)) return;
+      // Prefer the one-time action when both choices are available. Full mode
+      // can still use an enabled allow action if the other one is disabled.
+      if (name === '允许' && actions.some(b => label(b) === '允许一次')) return;
+      if (owner || refusals.length === 1) return card;
+    }
+  }
+  function fullKey(card) {
+    const owner = card.closest('[data-approval-id],[data-request-id]');
+    return owner?.dataset.approvalId || owner?.dataset.requestId ||
+      'full:' + compact(card.innerText).slice(0, 32000);
   }
   // The avatar panel uses icon toggles, often without a pending-count banner.
   // Only a complete, unambiguous sibling group is safe to navigate.
@@ -264,12 +433,13 @@
         .find(el => !el.childElementCount && compact(el.innerText) && visible(el));
       const text = (leaf && compact(line).endsWith(compact(leaf.innerText)) ? leaf.innerText : line).trim();
       // Accept a separate status after the name, never an arbitrary suffix.
-      const status = text.match(/(?:^|\s)(空闲中|Idle|已连接|Connected|已断开(?:连接)?|连接已断开|连接失败|已离线|离线|已休眠|休眠中|努力工作中|工作中|思考中|生成中|处理中|执行中|发送中|上传中|正在\S+|Working|Thinking|Generating)$/i);
+      const status = text.match(/(?:^|\s)(空闲中|Idle|已连接|Connected|已断开(?:连接)?|连接已断开|连接失败|已离线|离线|已休眠|休眠中|连接中|重新连接中|重连中|(?:Re)?connecting[.…。]*|努力工作中|工作中|思考中|生成中|处理中|执行中|发送中|上传中|正在\S+|Working|Thinking|Generating)$/i);
       return compact(status?.[1] || text);
     }
     return '';
   }
   const disconnected = status => /^(?:已断开(?:连接)?|连接已断开|连接失败|已离线|离线|已休眠|休眠中)$/.test(status);
+  const connecting = status => /^(?:正在(?:重新)?连接|正在重连|连接中|重新连接中|重连中|(?:Re)?connecting)[.…。]*$/i.test(status);
   const idle = status => /^(?:空闲中|Idle)$/i.test(status);
   const paused = () => navigator.onLine === false ||
     /\/(login|auth|signin|sign-in|oauth|verify|sso|checkpoint|2fa)\b/i.test(location.pathname) ||
@@ -345,8 +515,9 @@
     if (!group || el.closest('form,article,[role="log"],[role="feed"],[data-testid*="message" i],'+boundary)) return false;
     return panelRoot(group)?.contains(el) && (group.box.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
   }
-  function idlePlaceholder(group) {
-    if (!group || group.active !== group.button || !idle(avatarStatus(group))) return false;
+  function statusPlaceholder(group) {
+    if (!group || group.active !== group.button ||
+        !(idle(avatarStatus(group)) || connecting(avatarStatus(group)))) return false;
     const root = panelRoot(group);
     const loader = '[aria-label="正在加载状态详情"]';
     return Boolean(root && [root, ...root.querySelectorAll(loader)].some(el =>
@@ -368,7 +539,7 @@
   function idleRecoveryMode(group) {
     if (!group || !idle(avatarStatus(group))) return '';
     if (group.active === group.button) {
-      if (idlePlaceholder(group)) return 'placeholder';
+      if (statusPlaceholder(group)) return 'placeholder';
       if (panelMounted(group, true)) return 'mounted';
     }
     return group.active === group.tabs[0] && openAttempts >= 3 ? 'activity' : '';
@@ -442,7 +613,10 @@
     return /(?:^|[\s.])(?:md|pdf|docx?|xlsx?|pptx?|txt|csv|png|jpe?g|webp|mp4|mov|mp3|wav|zip)$/i.test(name);
   }
   function refreshBlock(group, foreground, panelOnly = false) {
-    if (/^(正在|努力|工作中|思考中|生成中|处理中|执行中|发送中|上传中|Working|Thinking|Generating)/i.test(avatarStatus(group))) return 'holdTask';
+    // Reconnection is not evidence of a running task. Treating it as work
+    // also fabricates native task demand and blocks the guarded panel retry.
+    const status = avatarStatus(group);
+    if (!connecting(status) && /^(正在|努力|工作中|思考中|生成中|处理中|执行中|发送中|上传中|Working|Thinking|Generating)/i.test(status)) return 'holdTask';
     if (foreground && (lastInteraction || lastAction)) return 'holdForeground';
     if (Date.now() - Math.max(lastInteraction, lastAction) < 60000) return 'holdRecent';
     if (modal()) return 'holdDialog';
@@ -488,8 +662,17 @@
     const status = avatarStatus(group);
     const block = refreshBlock(group, false);
     const running = block === 'holdTask';
+    // A loaded official page is an independent source of pending-work evidence
+    // when the native endpoint is unavailable. Return only a boolean.
+    const pendingApproval = [...document.querySelectorAll(controls)].some(button => {
+      const name = label(button);
+      if (name === '审核' || name === '批准') return reviewEntry(button);
+      if (!names.has(name) && !button.matches('[aria-expanded="false"]')) return false;
+      return usable(button) && !button.closest(excluded) && pending(button) &&
+        (names.has(name) || canExpand(button));
+    });
     const known = /^(已连接|Connected|空闲中|空闲|Idle)$/i.test(status);
-    return { running, safe: known && !block, quietMs: Math.max(0, Date.now() - Math.max(lastContentChange, lastInteraction, lastAction)) };
+    return { running, pending: pendingApproval, safe: known && !block && !pendingApproval, quietMs: Math.max(0, Date.now() - Math.max(lastContentChange, lastInteraction, lastAction)) };
   };
   // A reload requires a fresh native check of account identity and foreground use.
   state.recover = (expected, deadline, startup = false, foreground = false) => {
@@ -503,7 +686,7 @@
     if (startup) {
       if (!stalled || foreground === inBackground) return false;
       if (state.status === 'viewStalled') {
-        if (!foreground || !selectedRetry || !idlePlaceholder(group) || Date.now() - loadingSince < selectedTimeout) return false;
+        if (!foreground || !selectedRetry || !statusPlaceholder(group) || Date.now() - loadingSince < selectedTimeout) return false;
         selectedRetry = false;
       } else if (!startupRetry || firstPanelReady) return false;
       startupRetry = false;
@@ -570,7 +753,8 @@
     if (panelOpen) openAttempts = 0;
     state.status = 'waiting';
     state.paymentMention = false;
-    let disclosure, entry;
+    state.manualReason = '';
+    let disclosure, entry, blockedStatus;
     for (const button of document.querySelectorAll(controls)) {
       const quick = compact(button.textContent) || compact(button.getAttribute('aria-label'));
       if (!entry && /^(审核|批准)$/.test(quick) && reviewEntry(button)) entry = button;
@@ -578,25 +762,36 @@
         disclosure = button;
         continue;
       }
-      if (!desired(quick)) continue;
+      if (!fullApproval && !desired(quick)) continue;
+      const full = fullApproval ? fullCard(button) : undefined;
+      if (fullApproval && !full) continue;
       const owner = button.closest('[data-approval-id],[data-request-id]');
-      const id = owner?.dataset.approvalId || owner?.dataset.requestId || '';
-      if (handled.get(button) === id || (id && ids.has(id))) {
+      const requestId = owner?.dataset.approvalId || owner?.dataset.requestId || '';
+      if (requestId && ids.has(requestId)) {
         if (visible(button) && state.status === 'waiting') state.status = 'submitted';
         continue;
       }
       const name = label(button);
-      const kind = desired(name);
+      const kind = full ? 'full' : desired(name);
       if (!kind) continue;
       if (state.status === 'waiting' && visible(button) && !button.closest(excluded) && pending(button)) state.status = 'unmatched';
-      const card = inspect(button, name, kind);
+      const card = full || inspect(button, name, kind);
       if (!card && (state.status === 'manual' || state.status === 'choices')) {
-        return;
+        // One protected request must not starve independent eligible cards.
+        // Restore its diagnostic after scanning the remaining requests.
+        if (state.status === 'manual' || !blockedStatus) blockedStatus = state.status;
+        state.status = 'waiting';
+        continue;
       }
-      if (!card || handledCards.get(card) === id) continue;
+      if (!card) continue;
+      const id = requestId || fullKey(card);
+      if (handledCards.get(card) === id || handled.get(button) === id) {
+        if (visible(button) && state.status === 'waiting') state.status = 'submitted';
+        continue;
+      }
       handledCards.set(card, id);
-      if (id) {
-        ids.add(id);
+      if (requestId) {
+        ids.add(requestId);
         if (ids.size > 512) ids.delete(ids.values().next().value);
       }
       handled.set(button, id);
@@ -609,7 +804,18 @@
       schedule();
       return;
     }
-    if (state.status === 'manual' || state.status === 'choices') return;
+    if (blockedStatus) {
+      state.status = blockedStatus;
+      // Expanding details is not consent. A fresh scan still validates the
+      // newly exposed card before it can approve anything.
+      if (disclosure) {
+        expanded.add(disclosure);
+        state.status = 'expanding';
+        disclosure.click();
+        schedule();
+      }
+      return;
+    }
     // Retained external work has no verified end event. Continue observing
     // approval cards, with all wake, navigation and reload timers stopped.
     if (!demandRecovery) {
@@ -676,13 +882,13 @@
         if (lastScan - lastWake >= 8000) wake();
         // Some views listen for movement, not focus. Notify the document once,
         // without targeting a control, transferring focus or clicking anything.
-        if (idlePlaceholder(group) && !manualTab && !modal() && lastScan - lastInteraction >= 8000) {
+        if (statusPlaceholder(group) && !manualTab && !modal() && lastScan - lastInteraction >= 8000) {
           nudge();
         }
       }
       if (elapsed < panelTimeout) state.status = 'loadingPanel';
       else if (!firstPanelReady && startupRetry) state.status = refreshBlock(group, !inBackground) || 'stalled';
-      else if (elapsed >= selectedTimeout && idlePlaceholder(group) && (inBackground || selectedRetry)) {
+      else if (elapsed >= selectedTimeout && statusPlaceholder(group) && (inBackground || selectedRetry)) {
         state.status = refreshBlock(group, !inBackground) || (cooling ? 'cooldown' :
           inBackground ? 'panelStalled' : 'viewStalled');
       } else if (!firstPanelReady && elapsed < idleTimeout + idleGrace) state.status = 'refreshFailed';
