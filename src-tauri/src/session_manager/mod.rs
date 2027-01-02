@@ -3360,7 +3360,7 @@ impl SessionManager {
       .position(|a| a.provider_id.is_muse() && a.uuid == uuid)
       .ok_or_else(|| "未找到对应 Muse 账号".to_string())?;
     let policy = &mut locked.store.accounts[index].muse_auto_approval;
-    let previous = *policy;
+    let previous = policy.clone();
     match kind {
       "simple" => policy.simple = enabled,
       "browser" => policy.browser = enabled,
@@ -3371,6 +3371,35 @@ impl SessionManager {
     if let Err(err) = locked.persist_metadata() {
       locked.store.accounts[index].muse_auto_approval = previous;
       return Err(err);
+    }
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  pub async fn set_muse_approval_rules(
+    &self, uuid: &str, mode: crate::storage::MuseApprovalMode, keywords: Vec<String>,
+  ) -> Result<ManagerSnapshot, String> {
+    if keywords.len() > 128 || keywords.iter().any(|word| word.chars().count() > 128) {
+      return Err("最多设置 128 个拦截词，每个词最多 128 个字符".into());
+    }
+    let mut normalized = Vec::new();
+    for word in keywords {
+      let word = word.trim();
+      if word.is_empty() { continue; }
+      if word.chars().any(char::is_control) { return Err("拦截词不能包含控制字符".into()); }
+      if !normalized.iter().any(|existing: &String| existing.eq_ignore_ascii_case(word)) {
+        normalized.push(word.to_string());
+      }
+    }
+    let mut locked = self.inner.lock().await;
+    let index = locked.store.accounts.iter()
+      .position(|a| a.provider_id.is_muse() && a.uuid == uuid)
+      .ok_or_else(|| "未找到对应 Muse 账号".to_string())?;
+    let previous = locked.store.accounts[index].muse_auto_approval.clone();
+    locked.store.accounts[index].muse_auto_approval.mode = mode;
+    locked.store.accounts[index].muse_auto_approval.keywords = normalized;
+    if let Err(error) = locked.persist_metadata() {
+      locked.store.accounts[index].muse_auto_approval = previous;
+      return Err(error);
     }
     Ok(Self::snapshot_from_locked(&locked))
   }
@@ -3465,7 +3494,7 @@ impl SessionManager {
               Self::resume_warm_entry_if_needed(&app, entry, locked.store.settings.auto_approve);
               let (demand, recovery) = Self::muse_review_demand(&locked, key, now);
               let epoch = locked.muse_demand.get(key).map_or(0, |d| d.recovery_epoch);
-              let pending = locked.muse_demand.get(key).is_some_and(|d| d.pending);
+              let pending = locked.muse_demand.get(key).is_some_and(|d| d.has_pending());
               let background = Self::review_in_background(&locked, key);
               let allow_idle_panel = background && manager.review_can_reload(&locked, key, entry.view_instance_id, now, false);
               ready.push((key.clone(), entry.webview_label.clone(), entry.view_instance_id, background, allow_idle_panel, demand, recovery, epoch, pending));
@@ -3567,25 +3596,27 @@ impl SessionManager {
   // Read only the current page's status code and click counter. No task text
   // or page identifiers are returned to the manager or written to disk.
   #[cfg(desktop)]
-  pub(crate) async fn muse_review_status(&self, app: &AppHandle, uuid: String) -> (String, u64) {
+  pub(crate) async fn muse_review_status(&self, app: &AppHandle, uuid: String) -> (String, u64, Option<serde_json::Value>) {
     let key = AccountKey { provider_id: ProviderId::muse(), uuid };
-    let (label, lifecycle) = {
+    let (label, lifecycle, health) = {
       let locked = self.inner.lock().await;
+      let health = locked.muse_demand.get(&key).map(|d| serde_json::json!(d.health()));
       let Some(entry) = locked.warm_pool.get(&key) else {
-        return (Self::review_cold_status(&locked, &key).into(), 0);
+        return (Self::review_cold_status(&locked, &key).into(), 0, health);
       };
-      if !entry.paint_ready { return ("starting".into(), 0); }
+      if !entry.paint_ready { return ("starting".into(), 0, health); }
       let lifecycle = locked.muse_demand.get(&key).map(|d| d.status(true));
-      (entry.webview_label.clone(), lifecycle)
+      (entry.webview_label.clone(), lifecycle, health)
     };
-    let Some(wv) = app.get_webview(&label) else { return ("absent".into(), 0) };
+    let Some(wv) = app.get_webview(&label) else { return ("absent".into(), 0, health) };
     let js = r#"(() => {
       const s = window.__museBoardReview;
-      const status = s?.status === 'manual' && s.paymentMention === true ? 'manualPayment' : s?.displayStatus ?? s?.status;
+      const reasons = {payment:'manualPayment',account:'manualAccount',permission:'manualPermission',unavailable:'manualUnavailable',structure:'manualStructure',protected:'manualProtected',keyword:'manualKeyword'};
+      const status = s?.status === 'manual' ? reasons[s.manualReason] || (s.paymentMention === true ? 'manualPayment' : 'manual') : s?.displayStatus ?? s?.status;
       return JSON.stringify([String(status || 'missing').slice(0, 20), Number(s?.clicks || 0)]);
     })()"#;
     let Some(result) = Self::eval_json_callback(&wv, js).await else {
-      return ("timeout".into(), 0);
+      return ("timeout".into(), 0, health);
     };
     let status = match result[0].as_str() {
       Some(s @ ("starting" | "off" | "paused" | "waiting" | "expanding" | "unmatched" |
@@ -3594,7 +3625,8 @@ impl SessionManager {
         "idleWatching" | "idleCheck" | "idleStalled" | "panelStalled" | "cooldown" | "verifyingReload" | "checkingConnection" |
         "holdForeground" | "holdRecent" | "holdDialog" | "holdTask" | "holdUpload" |
         "holdDraft" | "holdRequest" | "holdProgress" |
-        "choices" | "manual" | "manualPayment" | "submitted" | "missing" | "error" |
+        "choices" | "manual" | "manualPayment" | "manualAccount" | "manualPermission" |
+        "manualUnavailable" | "manualStructure" | "manualProtected" | "manualKeyword" | "submitted" | "missing" | "error" |
         "standbyLoaded" | "pageConnected" | "foregroundIdle" | "recoveryExhausted" |
         "retained" | "panelClosed" | "panelUnavailable")) => s,
       _ => "missing",
@@ -3602,7 +3634,7 @@ impl SessionManager {
     let status = if matches!(status, "waiting" | "submitted" | "standbyLoaded" | "retained" | "panelClosed") {
       lifecycle.unwrap_or(status)
     } else { status };
-    (status.into(), result[1].as_u64().unwrap_or(0))
+    (status.into(), result[1].as_u64().unwrap_or(0), health)
   }
 
   #[cfg(desktop)]
@@ -3618,7 +3650,7 @@ impl SessionManager {
       }
       let policy = locked.store.accounts.iter()
         .find(|a| a.provider_id.is_muse() && a.uuid == uuid)
-        .map(|a| a.muse_auto_approval).unwrap_or_default();
+        .map(|a| a.muse_auto_approval.clone()).unwrap_or_default();
       if policy.enabled() {
         Self::resume_warm_entry_if_needed(app, entry, locked.store.settings.auto_approve);
       }
@@ -3626,12 +3658,13 @@ impl SessionManager {
       let (demand, recovery) = Self::muse_review_demand(&locked, &key, now_ms());
       policy["demandActive"] = serde_json::json!(demand);
       policy["recoveryAllowed"] = serde_json::json!(recovery);
-      policy["pendingDemand"] = serde_json::json!(locked.muse_demand.get(&key).is_some_and(|d| d.pending));
+      policy["pendingDemand"] = serde_json::json!(locked.muse_demand.get(&key).is_some_and(|d| d.has_pending()));
       policy["accountName"] = serde_json::json!(locked.store.accounts.iter().find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid).map(|a| a.alias.as_str()).unwrap_or(""));
       (entry.webview_label.clone(), policy, REVISION.fetch_add(1, Ordering::Relaxed))
     };
     if let Some(wv) = app.get_webview(&label) {
-      let watcher = include_str!("muse_web_approval.js");
+      let watcher = include_str!("muse_web_approval.js").replace("__MUSE_DEFAULT_KEYWORDS__",
+        include_str!("../../../src/muse-approval-keywords.json"));
       let js = format!("({watcher})({}, {revision});", serde_json::json!(policy));
       wv.eval(&js).map_err(|_| "设置已保存，但网页未同步，请立即刷新该账号网页".to_string())?;
     }

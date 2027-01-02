@@ -1,3 +1,60 @@
+export type MuseDiscoveryHealth = {
+  error: string | null;
+  checking: boolean;
+  failures: number;
+  checkedAtMs: number;
+  lastSuccessAtMs: number;
+  nextCheckAtMs: number;
+};
+export type MuseReviewReport = [string, number, MuseDiscoveryHealth?];
+
+const discoveryReasons: Record<string, string> = {
+  auth: "待办接口未接受登录凭据",
+  cookies: "账号登录凭据读取失败",
+  cookie_timeout: "账号登录凭据读取超时",
+  proxy: "代理配置不可用",
+  connect_timeout: "待办连接建立超时",
+  web_required: "该账号需要通过官方网页建立连接",
+  gateway: "待办网关凭据获取失败",
+  ws_connect: "待办网关连接失败",
+  ws_timeout: "待办网关连接超时",
+  ws_closed: "待办网关提前断开连接",
+  ws_protocol: "待办网关握手响应不兼容",
+  secure_channel: "待办安全通道建立失败",
+  transport: "待办网络通道建立失败",
+  tls: "待办安全连接校验失败",
+  ws_rejected: "待办网关未接受连接请求",
+  connection: "待办连接建立失败",
+  request_timeout: "待办接口响应超时",
+  request: "待办请求传输失败",
+  forbidden: "待办接口拒绝访问（403）",
+  rate_limit: "待办接口限流（429）",
+  http_timeout: "待办网关请求超时",
+  http_500: "待办网关内部错误（500）",
+  http_502: "待办网关暂时不可达（502）",
+  http_503: "待办网关暂时不可用（503）",
+  http_504: "待办网关上游超时（504）",
+  http_server: "待办网关返回服务端错误",
+  http: "待办接口返回错误状态",
+  invalid_response: "待办接口返回失败结果",
+  schema: "待办接口返回格式未识别",
+  unavailable: "待办检查未完成，原因尚未确定",
+};
+
+export function discoveryMessage(health?: MuseDiscoveryHealth, now = Date.now()) {
+  if (!health) return "";
+  if (health.error) {
+    const reason = discoveryReasons[health.error] ?? discoveryReasons.unavailable;
+    const seconds = Math.max(0, Math.ceil((health.nextCheckAtMs - now) / 1000));
+    const retry = health.checking ? "正在复查" : seconds > 60
+      ? `约 ${Math.ceil(seconds / 60)} 分钟后复查`
+      : seconds > 0 ? `约 ${seconds} 秒后复查` : "等待复查";
+    return `${reason} · ${retry}。网页审批单独运行，检查失败不等于没有待办。`;
+  }
+  if (health.checking) return "正在检查待办，网页审批单独运行";
+  return health.lastSuccessAtMs > 0 ? "上次待办检查成功" : "尚未完成首次待办检查";
+}
+
 export const reviewMessages: Record<string, string> = {
   retained: "任务结束尚未确认，页面保留，停止无待办时的自动唤醒、切页和刷新",
   panelClosed: "没有已发现的待审批，允许批准侧栏关闭。发现新待审批后在后台打开",
@@ -6,7 +63,7 @@ export const reviewMessages: Record<string, string> = {
   recoveryExhausted: "本轮已尝试 3 次刷新仍未确认恢复，停止自动唤醒和刷新。请检查网络或重新登录，审批监听仍保留",
   standby: "待命休眠，网页已释放。每约 3 分钟只读检查待审批，有任务时按需激活。不保证发现所有官方互联任务",
   standbyLoaded: "无已知任务，停止自动唤醒和刷新。安全检查通过并连续安静 3 分钟后释放后台网页",
-  discoveryUnknown: "待办检查尚未成功或连接不可用。当前状态未知，失败后退避重试，不把失败当作没有任务",
+  discoveryUnknown: "待办接口状态尚未确认，失败后退避重试。网页审批单独运行，不把检查失败当作没有任务",
   demandApproval: "发现待审批请求，正在按需连接账号。仅按已有授权规则处理",
   completionUnknown: "官方互联任务结束尚未确认，页面保留，已停止无待办时的自动唤醒和刷新。出现新待审批后重新激活",
   taskSettling: "任务正在执行或收尾。确认无运行任务、审批、草稿和上传并连续安静 3 分钟后休眠",
@@ -54,7 +111,13 @@ export const reviewMessages: Record<string, string> = {
   unmatched: "未能核对卡片标题或待审核区域",
   choices: "卡片选项不明确，请手动核对",
   manual: "请求触发保护规则，请手动核对",
-  manualPayment: "审批卡提到支付、付款或转账，可能出现在停止条件中。请核对实际授权范围。",
+  manualPayment: "命中此账号配置的资金类拦截词。可在审批设置中编辑拦截词或切换全量审批。",
+  manualAccount: "命中此账号配置的账号操作拦截词。可在审批设置中修改规则。",
+  manualPermission: "命中此账号配置的授权类拦截词。可在审批设置中修改规则。",
+  manualUnavailable: "命中此账号配置的请求状态拦截词。历史记录与防重复点击始终生效。",
+  manualStructure: "请求内容过长、文字方向异常或包含额外选择，无法确认授权范围，暂停自动点击。",
+  manualProtected: "请求命中共享保护规则，暂停自动点击。",
+  manualKeyword: "请求命中此账号配置的拦截关键词。可在审批设置中编辑关键词或切换模式，历史记录与防重复点击始终生效。",
   submitted: "已点击，请在 Muse 批准记录中核对",
   error: "检查异常，请刷新 Muse 网页",
 };
@@ -76,7 +139,13 @@ const labels: Record<string, [string, string]> = {
   waiting: ["审批监听中", ""],
   submitted: ["已点击", "ok"],
   manual: ["需人工核对", "warn"],
-  manualPayment: ["含支付词，需核对", "warn"],
+  manualPayment: ["资金操作待确认", "warn"],
+  manualAccount: ["账号操作待确认", "warn"],
+  manualPermission: ["授权范围待确认", "warn"],
+  manualUnavailable: ["请求状态需核对", "warn"],
+  manualStructure: ["审批结构需核对", "warn"],
+  manualProtected: ["保护规则已拦截", "warn"],
+  manualKeyword: ["命中拦截关键词", "warn"],
   choices: ["选项不明，需核对", "warn"],
   unmatched: ["未匹配审批卡", "warn"],
   login: ["需重新登录", "error"],
@@ -122,7 +191,7 @@ const labels: Record<string, [string, string]> = {
 };
 
 // Preserve detailed reasons alongside the primary account summary.
-export function reviewPresentation(status: string, clicks = 0) {
+export function reviewPresentation(status: string, clicks = 0, health?: MuseDiscoveryHealth) {
   const [detail, tone] = labels[status] ?? labels.unavailable;
   let summary = "需要处理";
   if (["standby","standbyLoaded","pageConnected","foregroundIdle","panelClosed","waiting"].includes(status)) summary = "待命";
@@ -131,9 +200,14 @@ export function reviewPresentation(status: string, clicks = 0) {
   else if (["demandApproval","opening","expanding","submitted","loadingPanel"].includes(status)) summary = "审批处理中";
   else if (["starting","absent","retry","waking","disconnected","stalled","viewStalled","panelStalled","idleWatching","idleCheck","idleStalled","verifyingReload","checkingConnection","cooldown","refreshing"].includes(status)) summary = "连接恢复中";
   else if (["holdForeground","holdRecent","holdDialog","holdUpload","holdDraft","holdProgress","browsing"].includes(status)) summary = "暂缓恢复";
-  else if (["discoveryUnknown","timeout","unavailable"].includes(status)) summary = "连接待确认";
+  else if (status === "discoveryUnknown") summary = health?.checking
+    ? health.error ? "正在复查待办" : "正在检查待办"
+    : health?.error ? "待办检查异常" : "待办待检查";
+  else if (["timeout","unavailable"].includes(status)) summary = "连接待确认";
   else if (["off","paused"].includes(status)) summary = "已暂停";
   const count = clicks > 0 ? ' · 本页已点击 ' + clicks + ' 次' : "";
   const message = reviewMessages[status] ?? "未识别的状态，请查看账号详情";
-  return { summary, tone: summary === "连接恢复中" ? "" : tone, title: detail + ' · ' + message + count };
+  const discovery = discoveryMessage(health);
+  return { summary, tone: summary === "连接恢复中" || (status === "discoveryUnknown" && !health?.error) ? "" : tone,
+    title: detail + ' · ' + message + count + (discovery ? ' · ' + discovery : '') };
 }

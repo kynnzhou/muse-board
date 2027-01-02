@@ -5,18 +5,33 @@ pub(super) const DEMAND_SETTLE_MS: u64 = 180_000;
 const DISCOVERY_IDLE_MS: u64 = 180_000;
 const DISCOVERY_ACTIVE_MS: u64 = 30_000;
 
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MuseDiscoveryHealth {
+  pub error: Option<&'static str>,
+  pub checking: bool,
+  pub failures: u8,
+  pub checked_at_ms: u64,
+  pub last_success_at_ms: u64,
+  pub next_check_at_ms: u64,
+}
+
 #[derive(Default)]
 pub(super) struct MuseDemand {
   pub wanted: bool,
   pub external_unknown: bool,
   pub pending: bool,
   page_running: bool,
+  page_pending: bool,
   quiet_since: Option<u64>,
   last_page_sample: u64,
   pub last_local: u64,
   pub next_check: u64,
   checking: bool,
   failures: u8,
+  last_error: Option<&'static str>,
+  checked_at: u64,
+  last_success: u64,
   pub unknown: bool,
   last_clear: Option<u64>,
   pub generation: u64,
@@ -33,6 +48,9 @@ impl MuseDemand {
     if stamp <= self.last_local { return; }
     self.activity(stamp);
     self.recovery_epoch = self.recovery_epoch.wrapping_add(1);
+    // A newly submitted local task must not inherit a previous idle failure's
+    // 30-minute delay. This runs once per real assignment, never per page pulse.
+    self.next_check = self.next_check.min(stamp);
   }
 
   fn activity(&mut self, stamp: u64) {
@@ -73,11 +91,14 @@ impl MuseDemand {
 
   fn discovered(&mut self, now: u64, result: Result<bool, String>) {
     self.checking = false;
+    self.checked_at = now;
     self.generation = self.generation.wrapping_add(1);
     match result {
       Ok(pending) => {
         self.unknown = false;
         self.failures = 0;
+        self.last_error = None;
+        self.last_success = now;
         self.pending = pending;
         if pending {
           // Never infer completion just because an approval disappeared.
@@ -89,7 +110,8 @@ impl MuseDemand {
         } else { self.last_clear = Some(now); }
         self.next_check = now + if self.wanted { DISCOVERY_ACTIVE_MS } else { DISCOVERY_IDLE_MS };
       }
-      Err(_) => {
+      Err(error) => {
+        self.last_error = Some(crate::protocol_muse::discovery_failure_code(&error));
         self.unknown = true;
         self.last_clear = None;
         self.quiet_since = None;
@@ -106,11 +128,20 @@ impl MuseDemand {
     let continuous = self.last_page_sample > 0 && now.saturating_sub(self.last_page_sample) <= 15_000;
     self.last_page_sample = now;
     self.page_running = running;
+    let page_pending = sample["pending"].as_bool().unwrap_or(self.page_pending);
+    if page_pending {
+      if !self.page_pending { self.recovery_epoch = self.recovery_epoch.wrapping_add(1); }
+      self.wanted = true;
+      self.external_unknown = true;
+      self.external_page = true;
+      self.quiet_since = None;
+    }
+    self.page_pending = page_pending;
     if running {
       if !self.wanted { self.external_unknown = true; self.external_page = true; }
       self.wanted = true;
       self.quiet_since = None;
-    } else if safe && !self.pending && !self.unknown {
+    } else if safe && !self.has_pending() && !self.unknown {
       if !continuous { self.quiet_since = None; }
       let content_since = now.saturating_sub(quiet_ms.unwrap_or(0));
       let previous = *self.quiet_since.get_or_insert(now);
@@ -121,7 +152,7 @@ impl MuseDemand {
   }
 
   fn can_sleep(&self, now: u64) -> bool {
-    !self.pending && !self.external_unknown && !self.unknown && !self.checking
+    !self.has_pending() && !self.external_unknown && !self.unknown && !self.checking
       && self.last_clear.is_some_and(|t| now.saturating_sub(t) <= DISCOVERY_IDLE_MS + 30_000)
       && self.quiet_since.is_some_and(|t| now.saturating_sub(t) >= DEMAND_SETTLE_MS)
       && now.saturating_sub(self.last_local) >= DEMAND_SETTLE_MS
@@ -129,21 +160,37 @@ impl MuseDemand {
   }
 
   pub fn recovery_needed(&self) -> bool {
-    self.wanted && (!self.external_unknown || self.pending || self.page_running)
+    self.wanted && (!self.external_unknown || self.has_pending() || self.page_running)
   }
 
+  pub fn has_pending(&self) -> bool { self.pending || self.page_pending }
+
   pub fn status(&self, loaded: bool) -> &'static str {
-    if self.pending { "demandApproval" }
-    else if self.unknown { "discoveryUnknown" }
+    if self.has_pending() { "demandApproval" }
     else if self.page_running { "taskRunning" }
+    else if self.unknown { "discoveryUnknown" }
     else if self.external_unknown { "completionUnknown" }
     else if self.wanted { "taskSettling" }
     else if loaded { "standbyLoaded" }
     else { "standby" }
   }
+
+  pub fn health(&self) -> MuseDiscoveryHealth {
+    MuseDiscoveryHealth { error: self.last_error, checking: self.checking, failures: self.failures,
+      checked_at_ms: self.checked_at, last_success_at_ms: self.last_success, next_check_at_ms: self.next_check }
+  }
 }
 
 impl SessionManager {
+  // Discovery reads the authenticated account's pending list and never touches
+  // webpage input. A shell overlay must not pause it. Conflicts still block it.
+  fn next_muse_discovery_key(locked: &InnerState, keys: Vec<AccountKey>, now: u64) -> Option<AccountKey> {
+    if !locked.conflicts.is_empty() { return None; }
+    keys.into_iter().filter(|k| !locked.store.pending_cleanup.contains(k))
+      .filter(|k| locked.muse_demand.get(k).is_some_and(|d| !d.checking && now >= d.next_check))
+      .min_by_key(|k| locked.muse_demand[k].next_check)
+  }
+
   fn muse_local_approval_ids(locked: &InnerState, key: &AccountKey) -> HashSet<String> {
     let group = locked.store.group_chats.iter().flat_map(|g| &g.messages)
       .filter(|m| m.role == "assistant" && m.sender.as_ref().is_some_and(|k| base_account_key(k) == *key));
@@ -208,19 +255,17 @@ impl SessionManager {
               unknown: true, next_check: now + i as u64 * 5_000, ..Default::default()
             });
           }
-          if locked.modal_active || !locked.conflicts.is_empty() { None }
-          else {
-            let key = keys.into_iter().filter(|k| !locked.store.pending_cleanup.contains(k))
-              .filter(|k| locked.muse_demand.get(k).is_some_and(|d| !d.checking && now >= d.next_check))
-              .min_by_key(|k| locked.muse_demand[k].next_check);
+          {
+            let key = Self::next_muse_discovery_key(&locked, keys, now);
             key.and_then(|key| {
               let permit = Arc::clone(&permits).try_acquire_owned().ok()?;
               let account = locked.store.accounts.iter().find(|a| a.uuid == key.uuid && a.provider_id == key.provider_id)?;
               let proxy = match Self::resolve_account_effective_proxy(&locked.store, account) {
                 Ok(proxy) => proxy,
-                Err(error) => {
+                Err(_) => {
                   // A broken proxy on one account must not starve other due accounts.
-                  locked.muse_demand.get_mut(&key)?.discovered(now, Err(error));
+                  locked.muse_demand.get_mut(&key)?.discovered(now, Err("muse_discovery_proxy".into()));
+                  crate::observability::log_account_audit("muse", &key.uuid, "discovery", "error", "stage=proxy");
                   return None;
                 }
               };
@@ -235,9 +280,13 @@ impl SessionManager {
           let handle = app.clone();
           tauri::async_runtime::spawn(async move {
             let _permit = permit;
-            let result = tokio::time::timeout(std::time::Duration::from_secs(25), async {
+            let started = now_ms();
+            let result = async {
               #[allow(unused_mut)]
-              let mut cookies = mgr.read_protocol_cookie_header_no_spawn(&handle, &key).await?;
+              let mut cookies = tokio::time::timeout(std::time::Duration::from_secs(15),
+                mgr.read_protocol_cookie_header_no_spawn(&handle, &key)).await
+                .map_err(|_| "muse_discovery_cookie_timeout".to_string())?
+                .map_err(|_| "muse_discovery_cookie_read".to_string())?;
               // A cold Windows profile cannot refresh its in-memory cookie view
               // without creating WebView2. Reuse its last known cookie for this
               // same authenticated account only. The server still checks expiry.
@@ -246,8 +295,8 @@ impl SessionManager {
                 cookies = mgr.windows_protocol_cookie_cache.lock().ok()
                   .and_then(|cache| cache.get(&key).map(|(header, _)| header.clone())).unwrap_or_default();
               }
-              crate::protocol_muse::discover_pending_approvals(proxy.as_ref(), &cookies).await
-            }).await.unwrap_or_else(|_| Err("muse_discovery_timeout".into()));
+              crate::protocol_muse::discover_pending_approvals(proxy.as_ref(), &cookies, &key.uuid).await
+            }.await;
             let mut locked = mgr.inner.lock().await;
             // Recheck policy and identity after every network wait.
             let valid = locked.store.accounts.iter().any(|a| a.provider_id == key.provider_id && a.uuid == key.uuid
@@ -260,6 +309,11 @@ impl SessionManager {
                 // empty result can update connectivity but never clear that task.
                 for id in owned { if demand.known_local_approvals.len() < 4096 { demand.known_local_approvals.insert(id); } }
                 demand.discovered_report(now_ms(), result);
+                crate::observability::log_account_audit("muse", &key.uuid, "discovery",
+                  if demand.last_error.is_some() { "error" } else { "ok" },
+                  &format!("stage={} elapsed_ms={} failures={} retry_in_ms={}",
+                    demand.last_error.unwrap_or("complete"), now_ms().saturating_sub(started),
+                    demand.failures, demand.next_check.saturating_sub(now_ms())));
                 if demand.wanted { mgr.muse_demand_notify.notify_one(); }
               }
             }
@@ -328,6 +382,72 @@ impl SessionManager {
 #[cfg(test)]
 mod tests {
   use super::*;
+  #[tokio::test]
+  async fn shell_overlays_do_not_pause_read_only_discovery_or_skip_backoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = SessionManager::new(dir.path().to_path_buf());
+    let mut locked = manager.inner.lock().await;
+    let key = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+    locked.muse_demand.insert(key.clone(), MuseDemand { next_check: 1000, ..Default::default() });
+    locked.modal_active = true;
+    assert_eq!(SessionManager::next_muse_discovery_key(&locked, vec![key.clone()], 1000), Some(key.clone()));
+    assert_eq!(SessionManager::next_muse_discovery_key(&locked, vec![key.clone()], 999), None);
+    locked.muse_demand.get_mut(&key).unwrap().checking = true;
+    assert_eq!(SessionManager::next_muse_discovery_key(&locked, vec![key.clone()], 1000), None);
+    locked.muse_demand.get_mut(&key).unwrap().checking = false;
+    locked.store.pending_cleanup.push(key.clone());
+    assert_eq!(SessionManager::next_muse_discovery_key(&locked, vec![key.clone()], 1000), None);
+  }
+  #[test]
+  fn page_pending_evidence_activates_without_claiming_endpoint_recovery() {
+    let mut d = MuseDemand::default();
+    d.discovered(1000, Err("muse_discovery_connect_timeout".into()));
+    d.page(2000, &serde_json::json!({"pending":true,"running":false,"safe":false,"quietMs":0}));
+    assert!(d.wanted && d.has_pending() && d.recovery_needed() && d.unknown);
+    assert_eq!(d.status(true), "demandApproval");
+    assert_eq!(d.health().error, Some("connect_timeout"));
+    let epoch = d.recovery_epoch;
+    d.page(3000, &serde_json::Value::Null);
+    d.page(4000, &serde_json::json!({"pending":true,"safe":false}));
+    assert_eq!(d.recovery_epoch, epoch);
+    d.discovered(5000, Ok(false));
+    assert!(d.has_pending()); // an API empty list cannot erase page evidence
+    d.page(6000, &serde_json::json!({"pending":false,"running":false,"safe":true,"quietMs":0}));
+    assert!(!d.has_pending() && d.external_unknown && !d.can_sleep(999000));
+  }
+  #[test]
+  fn failed_discovery_keeps_safe_diagnostics_and_success_clears_them() {
+    let mut d = MuseDemand::default();
+    d.discovered(1000, Ok(false));
+    d.discovered(2000, Err("muse_discovery_connect_timeout".into()));
+    let h = d.health();
+    assert_eq!(h.error, Some("connect_timeout"));
+    assert_eq!(h.failures, 1);
+    assert_eq!(h.last_success_at_ms, 1000);
+    assert_eq!(h.checked_at_ms, 2000);
+    assert!(d.unknown && !d.can_sleep(500000));
+    d.page(3000, &sample(false, true));
+    assert_eq!(d.status(true), "taskRunning");
+    assert_eq!(d.health().error, Some("connect_timeout"));
+    d.discovered(4000, Ok(false));
+    assert_eq!(d.health().error, None);
+    assert_eq!(d.health().failures, 0);
+    assert_eq!(d.health().last_success_at_ms, 4000);
+  }
+  #[test]
+  fn new_local_assignment_rechecks_after_idle_backoff_without_pulse_retry_loops() {
+    let mut d = MuseDemand::default();
+    for now in [1000,2000,3000] { d.discovered(now, Err("muse_discovery_connection".into())); }
+    assert_eq!(d.next_check, 1803000);
+    d.local(4000);
+    assert_eq!(d.next_check, 4000);
+    d.discovered(5000, Err("muse_discovery_connection".into()));
+    let next = d.next_check;
+    d.local(4000);
+    d.page(6000, &sample(false, true));
+    assert_eq!(d.next_check, next);
+    assert!(d.unknown && d.wanted);
+  }
   fn report(ids: &[&str], unidentified: bool) -> crate::protocol_muse::MuseApprovalDiscovery {
     crate::protocol_muse::MuseApprovalDiscovery { pending: !ids.is_empty() || unidentified,
       ids: ids.iter().map(|id| id.to_string()).collect(), unidentified }

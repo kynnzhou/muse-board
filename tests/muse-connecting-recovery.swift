@@ -3,7 +3,7 @@ import AppKit
 import WebKit
 let app = NSApplication.shared
 app.setActivationPolicy(.prohibited)
-let source = try String(contentsOfFile: "src-tauri/src/session_manager/muse_web_approval.js", encoding: .utf8)
+let source = try String(contentsOfFile: "src-tauri/src/session_manager/muse_web_approval.js", encoding: .utf8).replacingOccurrences(of: "__MUSE_DEFAULT_KEYWORDS__", with: try String(contentsOfFile: "src/muse-approval-keywords.json", encoding: .utf8))
 let config = WKWebViewConfiguration()
 config.websiteDataStore = .nonPersistent()
 let page = WKWebView(frame: NSRect(x: 4200, y: 0, width: 1200, height: 800), configuration: config)

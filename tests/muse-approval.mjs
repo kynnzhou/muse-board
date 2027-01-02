@@ -2,7 +2,7 @@ import { chromium } from 'playwright-core';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 const dir = 'src-tauri/src/session_manager/';
-const watcher = readFileSync(dir + 'muse_web_approval.js', 'utf8');
+const watcher = readFileSync(dir + 'muse_web_approval.js', 'utf8').replace('__MUSE_DEFAULT_KEYWORDS__', readFileSync('src/muse-approval-keywords.json', 'utf8'));
 const generic = readFileSync(dir + 'webview_scripts.rs', 'utf8').split('const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"')[1].split('"#;')[0];
 const browser = await chromium.launch({executablePath:process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'});
 const use = '为周可使用你已登录的浏览器？';
@@ -64,7 +64,7 @@ try {
     '<dl><dt>联系信息</dt><dd>示例</dd></dl><div>任务</div><div>核对页面标题</div>';
   const closed = '<button aria-expanded="false">'+heading+' Demo wants to open a signed-in browser task in your logged-in browser. 显示批准详情</button>';
   // Regression from the article worker's WeChat read-only browser request.
-  // A permalink describes an output, while permanent consent stays blocked.
+  // Full mode permits literal keyword mentions. Precise mode uses its list.
   const permalinkTask = '只读核公众号嗳哩吥哩跨年「辞暮尔尔烟火年年，2027岁岁安澜」发表记录：是否已发表/审核中，永久链接，首评，阅读/分享/在看，警告原文，防重复不重发。若需扫码登录停手报页面原文。Starting URL: https://mp.weixin.qq.com';
   for (const config of [{browser:true}, {simple:true}]) {
     const content = details + '<div>'+permalinkTask+'</div>';
@@ -74,7 +74,7 @@ try {
     await page.locator('[data-request-id="permalink-closed"] button').evaluate((el, html) => {
       el.onclick = () => el.closest('section').outerHTML = html;
     }, make('permalink-closed',use,'使用浏览器','不使用',content));
-    await apply(page,config,1);
+    await apply(page,{...config,mode:"full"},1);
     await page.waitForFunction(()=>window.__museBoardReview.clicks === 2);
     assert.deepEqual(await page.evaluate(()=>clicks.map(([id,text])=>[id,text==='使用浏览器' ? text : '展开'])),
       [['permalink-open','使用浏览器'],['permalink-closed','展开'],['permalink-closed','使用浏览器']]);
@@ -82,7 +82,7 @@ try {
     assert.equal(await page.evaluate(()=>window.__museBoardReview.clicks),2);
     await page.close();
     for (const extra of ['永久允许','永久授权','<button title="永久允许">详情</button>','确认支付','确认付款','转账','删除账号']) {
-      const blocked = await start('<aside><h3>需要审核</h3>'+make('permalink-blocked',use,'使用浏览器','不使用',content+extra)+'</aside>');
+      const blocked = await start('<aside><h3>需要审核</h3>'+make('permalink-blocked',use,'使用浏览器','不使用',details+extra)+'</aside>');
       await apply(blocked,config,1);
       await blocked.waitForFunction(()=>['manual','choices'].includes(window.__museBoardReview.status));
       await check(blocked,[]);
@@ -781,12 +781,12 @@ try {
   assert.equal(await choiceOnOtherTab.evaluate(()=>window.clicks.length),0);
   await choiceOnOtherTab.close();
   const stopList = await start('<aside><h3>需要审核</h3>'+make('stop',heading,'使用浏览器','不使用',details+'仅核对。遇到付款立即停下并报告。')+'</aside>');
-  await apply(stopList,{simple:true},1);
-  await stopList.waitForFunction(()=>window.__museBoardReview.status === 'manual' && window.__museBoardReview.paymentMention);
-  await check(stopList,[]);
+  await apply(stopList,{simple:true,mode:"full"},1);
+  await stopList.waitForFunction(()=>window.__museBoardReview.clicks === 1);
+  await check(stopList,[['stop','使用浏览器']]);
   await stopList.locator('section').evaluate(el => el.remove());
   await stopList.waitForFunction(()=>window.__museBoardReview.paymentMention === false);
-  await check(stopList,[]);
+  await check(stopList,[['stop','使用浏览器']]);
   const nested = await start('<aside><h3>需要审核</h3>'+closed+'</aside>');
   await nested.locator('button').evaluate((el,html)=>{ el.onclick=()=>el.outerHTML=html; },
     make('mixed-card',heading,'使用浏览器','不使用',details+'<button>永久允许</button>'));

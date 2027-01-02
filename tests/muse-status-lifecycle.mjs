@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { chromium } from 'playwright-core';
-const script = readFileSync('src-tauri/src/session_manager/muse_web_approval.js','utf8');
+const script = readFileSync('src-tauri/src/session_manager/muse_web_approval.js','utf8').replace('__MUSE_DEFAULT_KEYWORDS__', readFileSync('src/muse-approval-keywords.json', 'utf8'));
 const browser = await chromium.launch({executablePath:process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'});
 const tabs = '<nav><button aria-label="动态" aria-pressed="false"></button><button aria-label="批准" aria-pressed="true"></button><button aria-label="身份" aria-pressed="false"></button></nav>';
 const receipt = '<h3>批准记录</h3>';

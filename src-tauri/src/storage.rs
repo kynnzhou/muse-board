@@ -1098,7 +1098,7 @@ pub struct AccountRecord {
   pub muse_auto_approval: MuseWebAutoApproval,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MuseWebAutoApproval {
   #[serde(default)]
@@ -1106,11 +1106,35 @@ pub struct MuseWebAutoApproval {
   pub browser: bool,
   pub web: bool,
   pub receive: bool,
+  #[serde(default)]
+  pub mode: MuseApprovalMode,
+  #[serde(default = "default_muse_approval_keywords")]
+  pub keywords: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MuseApprovalMode {
+  Full,
+  #[default]
+  Precise,
+}
+
+pub fn default_muse_approval_keywords() -> Vec<String> {
+  serde_json::from_str(include_str!("../../src/muse-approval-keywords.json"))
+    .expect("bundled Muse approval keyword defaults must be valid")
+}
+
+impl Default for MuseWebAutoApproval {
+  fn default() -> Self {
+    Self { simple: false, browser: false, web: false, receive: false,
+      mode: MuseApprovalMode::Precise, keywords: default_muse_approval_keywords() }
+  }
 }
 
 impl MuseWebAutoApproval {
-  pub fn enabled(self) -> bool {
-    self.simple || self.browser || self.web || self.receive
+  pub fn enabled(&self) -> bool {
+    self.mode == MuseApprovalMode::Full || self.simple || self.browser || self.web || self.receive
   }
 }
 

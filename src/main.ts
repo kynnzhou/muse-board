@@ -8,6 +8,7 @@ import { SendDrafts } from "./sendDrafts";
 /// <reference types="vite/client" />
 // Modified for Muse Board, 2026-12-26.
 import { planUsage, quotaPercent } from "./board/quota";
+import { approvalEnabled } from "./board/ApprovalRules";
 import boardLogo from "./board/art/mark.png";
 import { version as appVersion } from "../package.json";
 import { mountBoard, updateBoard, boardHasPendingWork } from "./board/mount";
@@ -6066,7 +6067,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       const art = museArt.get(acc.uuid) ?? 0;
       const issue = pageErrInfo.isProxyError ? "代理异常" : pageErrInfo.text ? "网页连接异常" :
         presence.state === "offline" ? "需重新登录" : presence.state === "unknown" ? "登录待确认" : "";
-      const watch = !issue && !switching && Object.values(acc.museAutoApproval ?? {}).some(Boolean);
+      const watch = !issue && !switching && approvalEnabled(acc.museAutoApproval);
       const status = switching ? "切换中…" : issue || (watch ? "正在检查" : "手动审批");
       const q = sidebarQuota;
       const used = q?.tone === "limited" ? "已限额" : q?.tone === "extra" ? q.narrowText :
@@ -19901,9 +19902,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const account = snapshot?.accounts.find(a => a.providerId === "muse" && a.uuid === uuid);
       if (account) void editBoardAccount(account);
     },
-    readReview: (uuid) => invoke<[string, number]>("muse_review_status", { uuid }),
+    readReview: (uuid) => invoke<import("./board/review-status").MuseReviewReport>("muse_review_status", { uuid }),
     approval: async (uuid, kind, enabled) => {
       const next = await invoke<ManagerSnapshot>("set_muse_auto_approval", { uuid, kind, enabled });
+      if (acceptSnapshot(next)) updateBoard(next);
+    },
+    approvalRules: async (uuid, mode, keywords) => {
+      const next = await invoke<ManagerSnapshot>("set_muse_approval_rules", { uuid, mode, keywords });
       if (acceptSnapshot(next)) updateBoard(next);
     },
     updates: () => { void openUpdates(); },

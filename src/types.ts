@@ -476,7 +476,8 @@ export interface AccountRecord {
   cueAgents?: CueAgentProfile[];
   activeCueAgentUid?: string | null;
   videoQuotaCooldownUntilMs?: number | null;
-  museAutoApproval?: { simple?: boolean; browser: boolean; web: boolean; receive: boolean };
+  museAutoApproval?: { simple?: boolean; browser: boolean; web: boolean; receive: boolean;
+    mode?: "full" | "precise"; keywords?: string[] };
 }
 
 export interface ConflictItem {

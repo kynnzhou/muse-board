@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { chromium } from "playwright-core";
 
 const source = readFileSync(process.env.MUSE_APPROVAL_SCRIPT ||
-  "src-tauri/src/session_manager/muse_web_approval.js", "utf8");
+  "src-tauri/src/session_manager/muse_web_approval.js", "utf8").replace("__MUSE_DEFAULT_KEYWORDS__", readFileSync("src/muse-approval-keywords.json", "utf8"));
 assert.equal(source.split("function scan() {").length, 2);
 const measured = source.replace("function scan() {", "function scan() {\n" +
   "const started = performance.now();\n" +

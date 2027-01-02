@@ -1,0 +1,11 @@
+[
+  "支付", "付款", "转账", "充值", "提现", "汇款", "扣款",
+  "确认购买", "立即购买", "确认订阅", "确认续费",
+  "删除账号", "删除账户", "删除帐号", "删除帐户", "注销账号", "注销账户",
+  "退出登录", "退出账户", "确认退出", "停用账号", "永久封禁", "修改密码", "更改邮箱",
+  "永久", "始终", "总是允许", "一直允许", "批量", "全部允许", "全部接受", "接受全部", "不再询问", "记住此选择",
+  "已过期", "已拒绝", "已批准", "已允许", "已接受", "审批失败", "请求失败", "已撤销", "超时",
+  "always", "forever", "permanent", "allowall", "acceptall",
+  "delete account", "delete my account", "logout", "log out", "sign out", "deactivate account", "reset account",
+  "payment checkout", "purchase now", "transfer money", "confirm payment", "confirm purchase", "confirm subscription", "pay now", "top up", "withdraw money", "withdraw funds"
+]
