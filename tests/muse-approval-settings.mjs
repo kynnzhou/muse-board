@@ -8,7 +8,7 @@ mkdirSync(screenshots, {recursive:true});
 const browser = await chromium.launch({executablePath:process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'});
 try {
   for (const layout of ['classic','lake']) {
-    const page = await browser.newPage({viewport:{width:1440,height:1080}});
+    const page = await browser.newPage({locale:'zh-CN',viewport:{width:1440,height:1080}});
     page.setDefaultTimeout(6000);
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
@@ -20,7 +20,10 @@ try {
       catch { return route.abort(); }
     });
     await setupDesktop(page, true);
-    await page.addInitScript(layout => localStorage.setItem('muse.board.layout',layout),layout);
+    await page.addInitScript(layout => {
+      localStorage.setItem('muse.board.layout',layout);
+      localStorage.setItem('maam_language','zh-CN');
+    },layout);
     await page.goto('https://mock.local/');
     const nav = page.locator(layout === 'lake' ? '.lake-shell > nav' : '.mb-nav');
     await nav.getByRole('button',{name:'账号管理',exact:true}).click();
