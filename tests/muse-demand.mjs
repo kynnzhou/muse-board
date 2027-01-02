@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { chromium } from 'playwright-core';
-const source = readFileSync('src-tauri/src/session_manager/muse_web_approval.js', 'utf8');
+const source = readFileSync('src-tauri/src/session_manager/muse_web_approval.js', 'utf8').replace('__MUSE_DEFAULT_KEYWORDS__', readFileSync('src/muse-approval-keywords.json', 'utf8'));
 const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' });
 const context = await browser.newContext();
 const html = '<!doctype html><meta charset="utf-8"><div id="root"><aside><header>示例 空闲中</header><nav>' +
@@ -43,6 +43,7 @@ try {
   console.log('PASS 12 simulated idle minutes cause no wake, reload, tab switching or approval, including foreground idle');
   await p.locator('#content').evaluate(el=>el.innerHTML='<h3>需要审核</h3><section data-request-id="task">允许助手访问网页来完成这项任务？<button>允许一次</button><button>拒绝</button></section><h3>批准记录</h3>');
   assert.equal((await pulse(4000)).sample.safe,false);
+  assert.equal((await pulse(0)).sample.pending,true);
   assert.equal(await p.evaluate(()=>window.clicks),0);
   await pulse(4000,true); await pulse(4000,true);
   assert.deepEqual(await p.evaluate(()=>window.tabs),['批准']);
@@ -51,6 +52,7 @@ try {
   assert.equal(await p.evaluate(()=>window.clicks),1);
   console.log('PASS dormant approval is observed without execution, activation opens Approval and uses existing approval policy once');
   await p.locator('#content').evaluate(el=>el.innerHTML='<h3>批准记录</h3>');
+  assert.equal((await pulse(0)).sample.pending,false);
   await pulse(180000);
   for(const content of ['<textarea>保留草稿</textarea>','<input type="file">','<div data-uploading="true"></div>','<button>停止生成</button>','<dialog open>确认</dialog>','<div data-request-id="new" data-status="pending"></div>']) {
     await p.locator('main').evaluate((el,v)=>el.innerHTML=v,content);

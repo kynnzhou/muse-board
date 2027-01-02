@@ -17,6 +17,7 @@ import { readDrafts } from "./queue";
 import { quotaLabel, type Policy } from "./taskScheduler";
 import type { ManagerSnapshot, ProxyTestResult } from "../types";
 import { planUsage } from "./quota";
+import { ApprovalRules, approvalEnabled, type SaveApprovalRules } from "./ApprovalRules";
 import { AssignmentReview } from "./AssignmentReview";
 import {
   assignmentCurrent,
@@ -29,6 +30,7 @@ import {
 import { libraryStore } from "./library";
 import { Button } from "./Button";
 import { reviewMessages } from "./review";
+import { discoveryMessage, type MuseReviewReport } from "./review-status";
 import {
   ArrowUpRight,
   BookOpen,
@@ -69,6 +71,7 @@ import {
 import { BoardQueue, busy, executing, type Job, type Phase } from "./queue";
 import logo from "./art/mark.png";
 import "./board.css";
+import "./schedule.css";
 import { text } from "./productionLanguage";
 import { LakeShell, preference, remember, type LakeHost } from "./LakeShell";
 
@@ -157,9 +160,9 @@ const action = (r: Job) =>
     : r.phase === "review"
       ? "前往审批"
       : "打开单聊";
-type ReadReview = (uuid: string) => Promise<[string, number]>;
+type ReadReview = (uuid: string) => Promise<MuseReviewReport>;
 function ReviewStatus({ id, read }: { id: string; read: ReadReview }) {
-  const [report, setReport] = useState<[string, number]>(["starting", 0]);
+  const [report, setReport] = useState<MuseReviewReport>(["starting", 0]);
   useEffect(() => {
     let stopped = false;
     let timer: number | undefined;
@@ -175,10 +178,11 @@ function ReviewStatus({ id, read }: { id: string; read: ReadReview }) {
     void update();
     return () => { stopped = true; window.clearTimeout(timer); };
   }, [id, read]);
-  const [status, count] = report;
+  const [status, count, health] = report;
   return (
     <div className="mb-review-status" role="status">
       <span>{tr(reviewMessages[status] ?? reviewMessages.missing)}</span>
+      {health && <span>{discoveryMessage(health)}</span>}
       {count > 0 && <strong>{tr("本页已点击 {0} 次", count)}</strong>}
     </div>
   );
@@ -211,6 +215,7 @@ export type BoardProps = {
   manage?(id: string): void;
   readReview?: ReadReview;
   approval?(id: string, kind: "simple" | "browser" | "web" | "receive", enabled: boolean): Promise<void>;
+  approvalRules?: SaveApprovalRules;
   theme?(dark: boolean): void;
   windowAction?(action: string): void;
   demo?: () => void;
@@ -229,6 +234,7 @@ export function Board({
   manage,
   readReview,
   approval,
+  approvalRules,
   theme,
   windowAction,
   demo,
@@ -792,23 +798,29 @@ export function Board({
                 await visit(id, false);
               } catch (e) { notify(String(e)); }
             }}>{t.message.status === "waiting_approval" ? tr("切回待审批话题") : tr("切回进行中话题")} · {t.topicId.slice(-8)}</Button>)}
-          {accounts && !demo && <section className="tc-schedule">
+          {accounts && !demo && <section className="mb-account-schedule">
             <div className="mb-caption">{tr("工作台派发 · 协议发送")}</div>
-            <label>{tr("每账号话题上限")} <select aria-label={tr("每账号话题上限")} disabled={scheduling}
+            <label className="mb-account-field"><span>{tr("每账号话题上限")}</span><select aria-label={tr("每账号话题上限")} disabled={scheduling}
               value={queue.policy.perAccount} onChange={e => schedule("perAccount", Number(e.target.value))}>
               <option value={1}>{tr("1 · 串行")}</option><option value={2}>{tr("2 · 待审批时另开话题")}</option>
             </select></label>
-            <small>{tr("网页仅供人工操作。接管会停止新派发，已发送的任务继续执行。")}</small>
-            {queue.policy.modes[id] ? <Button disabled={scheduling} onClick={() => schedule("mode", "resume", id)}>
-              {queue.policy.modes[id] === "paused" ? tr("恢复账号派发") : tr("退出接管并恢复派发")}</Button> : <>
-              <Button disabled={scheduling} onClick={() => schedule("mode", "now", id)}>{tr("立即接管")}</Button>
-              <Button disabled={scheduling} onClick={() => schedule("mode", "afterCurrent", id)}>{tr("当前任务结束后接管")}</Button>
-              <Button disabled={scheduling} onClick={() => schedule("mode", "paused", id)}>{tr("暂停账号派发")}</Button>
-            </>}
-            <small>{a.proxyPoolId ? tr("代理池") : a.proxyViaRelay ? tr("中转代理") : a.proxyUrl ? tr("独立代理") : a.proxySkipSystemProxy ? tr("直连") : tr("系统网络")}</small>
-            <Button disabled={scheduling || !!checkingProxy} onClick={() => checkProxy(r)}>
-              {checkingProxy === id ? tr("检查中…") : tr("检查出口")}</Button>
-            <Button onClick={() => void invoke<ManagerSnapshot>("trigger_quota_sync").then(s => queue.update(s)).catch(e => notify(String(e)))}>{tr("刷新额度")}</Button>
+            <small className="mb-account-help">{tr("网页仅供人工操作。接管会停止新派发，已发送的任务继续执行。")}</small>
+            <div className="mb-account-actions">
+              {queue.policy.modes[id] ? <Button disabled={scheduling} onClick={() => schedule("mode", "resume", id)}>
+                {queue.policy.modes[id] === "paused" ? tr("恢复账号派发") : tr("退出接管并恢复派发")}</Button> : <>
+                <Button disabled={scheduling} onClick={() => schedule("mode", "now", id)}>{tr("立即接管")}</Button>
+                <Button disabled={scheduling} onClick={() => schedule("mode", "afterCurrent", id)}>{tr("当前任务结束后接管")}</Button>
+                <Button disabled={scheduling} onClick={() => schedule("mode", "paused", id)}>{tr("暂停账号派发")}</Button>
+              </>}
+            </div>
+            <div className="mb-account-network">
+              <small>{a.proxyPoolId ? tr("代理池") : a.proxyViaRelay ? tr("中转代理") : a.proxyUrl ? tr("独立代理") : a.proxySkipSystemProxy ? tr("直连") : tr("系统网络")}</small>
+              <div className="mb-account-tools">
+                <Button disabled={scheduling || !!checkingProxy} onClick={() => checkProxy(r)}>
+                  {checkingProxy === id ? tr("检查中…") : tr("检查出口")}</Button>
+                <Button onClick={() => void invoke<ManagerSnapshot>("trigger_quota_sync").then(s => queue.update(s)).catch(e => notify(String(e)))}>{tr("刷新额度")}</Button>
+              </div>
+            </div>
           </section>}
           {accounts && (
             <>
@@ -828,13 +840,14 @@ export function Board({
                 <div className="mb-approval-settings">
                   <div className="mb-approval-head">
                     <strong>{tr("自动审批")}</strong>
-                    <span>{demo ? tr("本地模拟") : savingApproval ? tr("保存中…") : Object.values(a.museAutoApproval ?? {}).some(Boolean) ? tr("后台运行已开启") : tr("仅此账号")}</span>
+                    <span>{demo ? tr("本地模拟") : savingApproval ? tr("保存中…") : approvalEnabled(a.museAutoApproval) ? tr("后台运行已开启") : tr("仅此账号")}</span>
                   </div>
-                  <div className="mb-approval-scope"><strong>{name(r)}</strong> · {approvalScope} {scriptScope}</div>
-                  {!a.museAutoApproval?.simple && running.length > 0 && <strong role="status">
+                  <div className="mb-approval-scope"><strong>{name(r)}</strong> · {approvalScope} {a.museAutoApproval?.mode !== "full" && scriptScope}</div>
+                  {approvalRules && <ApprovalRules key={id} id={id} policy={a.museAutoApproval} save={approvalRules} disabled={savingApproval} />}
+                  {a.museAutoApproval?.mode !== "full" && !a.museAutoApproval?.simple && running.length > 0 && <strong role="status">
                     {text("运行中的分项：", "Active rules: ")}{running.map(([, label]) => label).join(" / ")}
                   </strong>}
-                  {switches.filter(([kind]) => !a.museAutoApproval?.simple || kind === "simple").map(([kind, label]) => (
+                  {switches.filter(([kind]) => a.museAutoApproval?.mode !== "full" && (!a.museAutoApproval?.simple || kind === "simple")).map(([kind, label]) => (
                     <label className="mb-approval-toggle" key={kind}>
                       <span>{label}</span>
                       <input
@@ -849,7 +862,7 @@ export function Board({
                       />
                     </label>
                   ))}
-                  {readReview && Object.values(a.museAutoApproval ?? {}).some(Boolean) && (
+                  {readReview && approvalEnabled(a.museAutoApproval) && (
                     <ReviewStatus key={id} id={id} read={readReview} />
                   )}
                 </div>

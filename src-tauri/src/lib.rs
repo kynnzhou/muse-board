@@ -96,7 +96,7 @@ async fn muse_review_status(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   uuid: String,
-) -> Result<(String, u64), String> {
+) -> Result<(String, u64, Option<serde_json::Value>), String> {
   if webview.label() != "manager" {
     return Err("仅工作台可以读取审批状态".to_string());
   }
@@ -107,7 +107,7 @@ async fn muse_review_status(
   #[cfg(not(desktop))]
   {
     let _ = (app, mgr, uuid);
-    Ok(("absent".to_string(), 0))
+    Ok(("absent".to_string(), 0, None))
   }
 }
 
@@ -124,6 +124,21 @@ async fn set_muse_auto_approval(
     return Err("仅工作台可以修改 Muse 审批设置".to_string());
   }
   let snapshot = mgr.set_muse_auto_approval(&uuid, &kind, enabled).await?;
+  mgr.emit_snapshot(&app, &snapshot);
+  #[cfg(desktop)]
+  mgr.sync_muse_web_approval(&app, &uuid).await?;
+  Ok(snapshot)
+}
+
+#[tauri::command]
+async fn set_muse_approval_rules(
+  app: AppHandle, mgr: State<'_, Arc<SessionManager>>, webview: tauri::Webview,
+  uuid: String, mode: crate::storage::MuseApprovalMode, keywords: Vec<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅工作台可以修改 Muse 审批设置".to_string());
+  }
+  let snapshot = mgr.set_muse_approval_rules(&uuid, mode, keywords).await?;
   mgr.emit_snapshot(&app, &snapshot);
   #[cfg(desktop)]
   mgr.sync_muse_web_approval(&app, &uuid).await?;
@@ -4664,6 +4679,7 @@ pub fn run() {
       get_manager_state,
       get_board_state,
       set_muse_auto_approval,
+      set_muse_approval_rules,
       muse_review_status,
       mark_manager_ui_painted,
       select_provider,

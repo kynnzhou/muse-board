@@ -8,7 +8,7 @@ app.setActivationPolicy(.prohibited)
 let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Local WebView benchmark")
 let count = 4
 let scriptPath = CommandLine.arguments.dropFirst().first ?? "src-tauri/src/session_manager/muse_web_approval.js"
-let source = try String(contentsOfFile: scriptPath, encoding: .utf8)
+let source = try String(contentsOfFile: scriptPath, encoding: .utf8).replacingOccurrences(of: "__MUSE_DEFAULT_KEYWORDS__", with: try String(contentsOfFile: "src/muse-approval-keywords.json", encoding: .utf8))
 let watcher = source.replacingOccurrences(of: "function scan() {", with: "function scan() { window.scans++;")
 precondition(watcher != source)
 let html = """

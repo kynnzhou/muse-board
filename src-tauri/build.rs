@@ -3,6 +3,7 @@ const APP_COMMANDS: &[&str] = &[
   "get_manager_state",
   "get_board_state",
   "set_muse_auto_approval",
+  "set_muse_approval_rules",
   "muse_review_status",
   "mark_manager_ui_painted",
   "select_provider",

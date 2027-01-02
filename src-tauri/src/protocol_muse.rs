@@ -765,10 +765,34 @@ async fn post_muse_json_with_retry(
   Err(last_err.unwrap_or_else(|| "Muse 请求失败".to_string()))
 }
 
+// Discovery has one connection-level retry budget. Do not multiply it by the
+// interactive HTTP retries, especially after an access denial or rate limit.
+async fn post_muse_gateway_json(
+  client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
+  url: &str,
+  cookie_header: &str,
+  body: &Value,
+  timeout_secs: u64,
+  allow_vm_wake: bool,
+) -> Result<reqwest::Response, String> {
+  if allow_vm_wake {
+    return post_muse_json_with_retry(client, proxy_url, url, cookie_header, body, timeout_secs).await;
+  }
+  let response = client.post(url).headers(muse_headers(cookie_header))
+    .timeout(Duration::from_secs(timeout_secs.min(8))).json(body).send().await
+    .map_err(|error| discovery_http_transport_error(&error).to_string())?;
+  if let Some(code) = discovery_http_failure(response.status().as_u16()) {
+    return Err(code.to_string());
+  }
+  Ok(response)
+}
+
 pub async fn fetch_gateway_creds(
   client: &reqwest::Client,
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
+  allow_vm_wake: bool,
 ) -> ProtocolOutcome<MuseGatewayCreds> {
   let mut leased: Option<(String, String, String)> = None;
   let mut fatal_status: Option<String> = None;
@@ -776,14 +800,14 @@ pub async fn fetch_gateway_creds(
   let deadline = tokio::time::Instant::now() + Duration::from_secs(50);
   let mut consecutive_net_errs = 0usize;
 
-  'wake_loop: for round in 0..14usize {
+  'wake_loop: for round in 0..if allow_vm_wake { 14usize } else { 1usize } {
     let rem_secs = deadline
       .saturating_duration_since(tokio::time::Instant::now())
       .as_secs();
     if rem_secs < 2 {
       break 'wake_loop;
     }
-    if round % 3 == 0 {
+    if allow_vm_wake && round % 3 == 0 {
       let wake_url = format!("{MUSE_ORIGIN}/api/hatch/vm/wake");
       let wake_body = serde_json::json!({ "retry_count": round });
       let _ = post_muse_json_with_retry(
@@ -806,13 +830,14 @@ pub async fn fetch_gateway_creds(
       }
       let lease_url = format!("{MUSE_ORIGIN}/api/hatch/lease-vm");
       let lease_body = serde_json::json!({ "vmType": vm_type });
-      let resp = match post_muse_json_with_retry(
+      let resp = match post_muse_gateway_json(
         client,
         proxy_url,
         &lease_url,
         cookie_header,
         &lease_body,
         step_rem_secs.min(15),
+        allow_vm_wake,
       )
       .await
       {
@@ -821,6 +846,7 @@ pub async fn fetch_gateway_creds(
           r
         }
         Err(e) => {
+          if !allow_vm_wake { return ProtocolOutcome::FallbackWebView(e); }
           consecutive_net_errs += 1;
           last_lease_err = Some(e);
           if consecutive_net_errs >= 3 {
@@ -863,7 +889,7 @@ pub async fn fetch_gateway_creds(
       }
     }
 
-    if round < 13 {
+    if allow_vm_wake && round < 13 {
       let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
       if rem <= Duration::from_millis(200) {
         break 'wake_loop;
@@ -882,18 +908,21 @@ pub async fn fetch_gateway_creds(
 
   let token_url = format!("{MUSE_ORIGIN}/api/hatch/token");
   let token_body = serde_json::json!({ "vmAddress": gateway_url, "vmName": vm_name });
-  let tok_resp = match post_muse_json_with_retry(
+  let tok_resp = match post_muse_gateway_json(
     client,
     proxy_url,
     &token_url,
     cookie_header,
     &token_body,
     30,
+    allow_vm_wake,
   )
   .await
   {
     Ok(r) => r,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Muse 获取 token 失败: {e}")),
+    Err(e) => return ProtocolOutcome::FallbackWebView(if allow_vm_wake {
+      format!("Muse 获取 token 失败: {e}")
+    } else { e }),
   };
   let tok_status = tok_resp.status().as_u16();
   if tok_status == 401 {
@@ -929,16 +958,20 @@ pub async fn fetch_gateway_creds(
   if notary_token.is_none() {
     let notary_url = format!("{MUSE_ORIGIN}/api/hatch/noise-notary-token");
     let notary_body = serde_json::json!({ "vmName": vm_name });
-    if let Ok(nr) = post_muse_json_with_retry(
+    let notary_result = post_muse_gateway_json(
       client,
       proxy_url,
       &notary_url,
       cookie_header,
       &notary_body,
       15,
+      allow_vm_wake,
     )
-    .await
-    {
+    .await;
+    if !allow_vm_wake {
+      if let Err(error) = &notary_result { return ProtocolOutcome::FallbackWebView(error.clone()); }
+    }
+    if let Ok(nr) = notary_result {
       if let Ok(nv) = nr.json::<Value>().await {
         notary_token = nv
           .get("notaryToken")
@@ -1158,6 +1191,7 @@ async fn get_cached_or_fetch_creds(
   cookie_header: &str,
   proxy_url: Option<&url::Url>,
   force_refresh: bool,
+  allow_vm_wake: bool,
 ) -> ProtocolOutcome<MuseGatewayCreds> {
   let key = muse_creds_cache_key(cookie_header, proxy_url);
   let cache = MUSE_CREDS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -1174,7 +1208,7 @@ async fn get_cached_or_fetch_creds(
     }
   }
 
-  match fetch_gateway_creds(client, proxy_url, cookie_header).await {
+  match fetch_gateway_creds(client, proxy_url, cookie_header, allow_vm_wake).await {
     ProtocolOutcome::Ok(creds) => {
       if let Ok(mut guard) = cache.lock() {
         if guard.len() > 64 {
@@ -2945,16 +2979,60 @@ async fn connect_muse_noise_with_refresh(
   cookie_header: &str,
   force_refresh_first: bool,
 ) -> ProtocolOutcome<MuseNoiseConn> {
+  connect_muse_noise_with_options(client, proxy_url, cookie_header, force_refresh_first, true, None).await
+}
+
+fn muse_connection_ws_url(gateway_url: &str, attempt: usize, allow_vm_wake: bool) -> url::Url {
+  let assigned = allow_vm_wake && attempt == 0;
+  let url = if assigned { resolve_noise_ws_url(gateway_url) }
+    else { url::Url::parse(DEFAULT_MUSE_NOISE_WS).unwrap() };
+  if !allow_vm_wake && (url.scheme() != "wss" || !url.username().is_empty() || url.password().is_some()) {
+    return url::Url::parse(DEFAULT_MUSE_NOISE_WS).unwrap();
+  }
+  url
+}
+
+async fn connect_muse_noise_with_options(
+  client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  force_refresh_first: bool,
+  allow_vm_wake: bool,
+  discovery_account: Option<&str>,
+) -> ProtocolOutcome<MuseNoiseConn> {
   let mut last_ws_err = None;
-  for attempt in 0..3 {
+  // Discovery permits one bounded transport retry and credential refresh,
+  // without the VM wake loop. Its caller also bounds the total connection time.
+  let attempts = if allow_vm_wake { 3 } else { 2 };
+  for attempt in 0..attempts {
+    let mut audit = MuseDiscoveryAttemptAudit::new(discovery_account, attempt + 1);
     if attempt > 0 {
       tokio::time::sleep(Duration::from_millis(800)).await;
     }
-    let creds = match get_cached_or_fetch_creds(client, cookie_header, proxy_url, force_refresh_first || attempt > 0).await {
+    // Evicting the shared cache alone leaves this borrowed client attached to
+    // its old connection pool. A retry must actually use a fresh client.
+    let fresh_client = if !allow_vm_wake && attempt > 0 {
+      match crate::protocol_client::build_fresh_http1_protocol_client(proxy_url, 8) {
+        Ok(client) => Some(client),
+        Err(_) => {
+          audit.stage = "muse_discovery_proxy";
+          return ProtocolOutcome::FallbackWebView("muse_discovery_proxy".into());
+        }
+      }
+    } else { None };
+    let attempt_client = fresh_client.as_ref().unwrap_or(client);
+    let creds = match get_cached_or_fetch_creds(attempt_client, cookie_header, proxy_url, force_refresh_first || attempt > 0, allow_vm_wake).await {
       ProtocolOutcome::Ok(c) => c,
-      ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+      ProtocolOutcome::NeedsAuth(m) => {
+        audit.stage = "muse_discovery_needs_auth";
+        return ProtocolOutcome::NeedsAuth(m);
+      }
       ProtocolOutcome::FallbackWebView(m) => {
-        if attempt < 2 && crate::protocol_client::is_transient_pre_send_error_message(&m) {
+        audit.stage = discovery_connection_error(&m);
+        let retryable = if allow_vm_wake {
+          crate::protocol_client::is_transient_pre_send_error_message(&m)
+        } else { discovery_connection_retryable(&m) };
+        if attempt + 1 < attempts && retryable {
           evict_protocol_http_client(proxy_url);
           last_ws_err = Some(m);
           continue;
@@ -2965,11 +3043,12 @@ async fn connect_muse_noise_with_refresh(
     };
 
     let request_id = Uuid::new_v4().hyphenated().to_string();
-    let mut ws_url = if attempt == 0 {
-      resolve_noise_ws_url(&creds.gateway_url)
-    } else {
-      url::Url::parse(DEFAULT_MUSE_NOISE_WS).unwrap()
-    };
+    // Discovery retries the public endpoint with refreshed credentials. The
+    // assigned VM address is not guaranteed to expose a public TLS endpoint.
+    // Keep the normal interactive route order unchanged.
+    let mut ws_url = muse_connection_ws_url(&creds.gateway_url, attempt, allow_vm_wake);
+    audit.route = if ws_url.as_str() == DEFAULT_MUSE_NOISE_WS { "shared" } else { "assigned" };
+    audit.stage = "muse_discovery_transport";
     let Some(ws_host) = ws_url.host_str().map(ToString::to_string) else {
       last_ws_err = Some("Muse 网关地址缺少主机名".to_string());
       continue;
@@ -2986,7 +3065,19 @@ async fn connect_muse_noise_with_refresh(
       q.append_pair("request_id", &request_id);
     }
 
-    let tcp_stream = match crate::proxy_bridge::connect_proxied_tcp(proxy_url, &ws_host, ws_port).await {
+    let tcp_result = if allow_vm_wake {
+      crate::proxy_bridge::connect_proxied_tcp(proxy_url, &ws_host, ws_port).await
+    } else {
+      match tokio::time::timeout(Duration::from_secs(6),
+        crate::proxy_bridge::connect_proxied_tcp(proxy_url, &ws_host, ws_port)).await {
+        Ok(result) => result,
+        Err(_) => {
+          last_ws_err = Some("muse_discovery_transport".into());
+          continue;
+        }
+      }
+    };
+    let tcp_stream = match tcp_result {
       Ok(s) => s,
       Err(e) => {
         last_ws_err = Some(format!("Muse Noise 代理隧道建立失败: {e}"));
@@ -2994,6 +3085,7 @@ async fn connect_muse_noise_with_refresh(
       }
     };
 
+    audit.stage = "muse_discovery_ws_connect";
     let mut ws = match tokio::time::timeout(
       Duration::from_secs(12),
       tokio_tungstenite::client_async_tls(ws_url.as_str(), tcp_stream),
@@ -3002,15 +3094,27 @@ async fn connect_muse_noise_with_refresh(
     {
       Ok(Ok((ws, _))) => ws,
       Ok(Err(e)) => {
+        if !allow_vm_wake {
+          let (code, retryable) = discovery_ws_failure(&e);
+          if let tokio_tungstenite::tungstenite::Error::Http(response) = &e {
+            audit.http_status = Some(response.status().as_u16());
+          }
+          audit.stage = code;
+          if !retryable { return ProtocolOutcome::FallbackWebView(code.to_string()); }
+          last_ws_err = Some(code.to_string());
+          continue;
+        }
         last_ws_err = Some(format!("Muse Noise WS 连接失败: {e}"));
         continue;
       }
       Err(_) => {
-        last_ws_err = Some("Muse Noise WS 连接超时".to_string());
+        audit.stage = "muse_discovery_ws_timeout";
+        last_ws_err = Some(if allow_vm_wake { "Muse Noise WS 连接超时" } else { audit.stage }.to_string());
         continue;
       }
     };
 
+    audit.stage = "muse_discovery_secure_channel";
     let builder = snow::Builder::new(NOISE_PATTERN.parse().unwrap());
     let keypair = match builder.generate_keypair() {
       Ok(kp) => kp,
@@ -3105,6 +3209,7 @@ async fn connect_muse_noise_with_refresh(
       }
     };
 
+    audit.stage = "complete";
     return ProtocolOutcome::Ok(MuseNoiseConn {
       ws,
       transport,
@@ -9698,19 +9803,204 @@ pub(crate) struct MuseApprovalDiscovery {
   pub unidentified: bool,
 }
 
+struct MuseDiscoveryAttemptAudit<'a> {
+  account: Option<&'a str>,
+  attempt: usize,
+  route: &'static str,
+  stage: &'static str,
+  http_status: Option<u16>,
+  started: Instant,
+}
+
+impl<'a> MuseDiscoveryAttemptAudit<'a> {
+  fn new(account: Option<&'a str>, attempt: usize) -> Self {
+    Self { account, attempt, route: "credentials", stage: "muse_discovery_gateway", http_status: None, started: Instant::now() }
+  }
+}
+
+impl Drop for MuseDiscoveryAttemptAudit<'_> {
+  fn drop(&mut self) {
+    let Some(account) = self.account else { return; };
+    crate::observability::log_account_audit("muse", account, "discovery_connect",
+      if self.stage == "complete" { "ok" } else { "error" },
+      &format!("attempt={} route={} stage={} http_status={} elapsed_ms={}", self.attempt, self.route,
+        if self.stage == "complete" { "complete" } else { discovery_failure_code(self.stage) },
+        self.http_status.unwrap_or(0),
+        self.started.elapsed().as_millis()));
+  }
+}
+
+fn discovery_http_failure(status: u16) -> Option<&'static str> {
+  Some(match status {
+    200..=299 => return None,
+    401 => "muse_discovery_needs_auth",
+    403 => "muse_discovery_http_forbidden",
+    429 => "muse_discovery_http_rate_limit",
+    408 => "muse_discovery_http_timeout",
+    500 => "muse_discovery_http_500",
+    502 => "muse_discovery_http_502",
+    503 => "muse_discovery_http_503",
+    504 => "muse_discovery_http_504",
+    501 | 505..=599 => "muse_discovery_http_server",
+    _ => "muse_discovery_http_error",
+  })
+}
+
+fn discovery_error_is_tls(error: &(dyn std::error::Error + 'static)) -> bool {
+  let mut next = Some(error);
+  while let Some(error) = next {
+    let message = error.to_string().to_ascii_lowercase();
+    if error.is::<rustls::Error>() || ["certificate", "tls", "ssl", "invalid peer"]
+      .iter().any(|word| message.contains(word)) { return true; }
+    next = error.source();
+  }
+  false
+}
+
+fn discovery_http_transport_error(error: &reqwest::Error) -> &'static str {
+  if discovery_error_is_tls(error) { "muse_discovery_tls" }
+  else if error.is_timeout() { "muse_discovery_http_timeout" }
+  else if error.is_connect() { "muse_discovery_transport" }
+  else { "muse_discovery_request_failed" }
+}
+
+fn discovery_connection_retryable(error: &str) -> bool {
+  matches!(error, "muse_discovery_transport" | "muse_discovery_http_timeout"
+    | "muse_discovery_http_500" | "muse_discovery_http_502" | "muse_discovery_http_503"
+    | "muse_discovery_http_504" | "muse_discovery_ws_timeout" | "muse_discovery_ws_closed")
+}
+
+// Fixed diagnostic codes only. Never retain server messages, URLs, credentials
+// or approval content in lifecycle status or diagnostic logs.
+pub(crate) fn discovery_failure_code(error: &str) -> &'static str {
+  match error {
+    "muse_discovery_needs_auth" => "auth",
+    "muse_discovery_cookie_read" => "cookies",
+    "muse_discovery_cookie_timeout" => "cookie_timeout",
+    "muse_discovery_proxy" => "proxy",
+    "muse_discovery_connect_timeout" => "connect_timeout",
+    "muse_discovery_web_required" => "web_required",
+    "muse_discovery_gateway" => "gateway",
+    "muse_discovery_ws_connect" => "ws_connect",
+    "muse_discovery_ws_timeout" => "ws_timeout",
+    "muse_discovery_ws_closed" => "ws_closed",
+    "muse_discovery_ws_protocol" => "ws_protocol",
+    "muse_discovery_secure_channel" => "secure_channel",
+    "muse_discovery_transport" => "transport",
+    "muse_discovery_tls" => "tls",
+    "muse_discovery_ws_rejected" => "ws_rejected",
+    "muse_discovery_connection" => "connection",
+    "muse_discovery_request_timeout" => "request_timeout",
+    "muse_discovery_request_failed" => "request",
+    "muse_discovery_http_forbidden" => "forbidden",
+    "muse_discovery_http_rate_limit" => "rate_limit",
+    "muse_discovery_http_timeout" => "http_timeout",
+    "muse_discovery_http_500" => "http_500",
+    "muse_discovery_http_502" => "http_502",
+    "muse_discovery_http_503" => "http_503",
+    "muse_discovery_http_504" => "http_504",
+    "muse_discovery_http_server" => "http_server",
+    "muse_discovery_http_error" => "http",
+    "muse_discovery_invalid_response" => "invalid_response",
+    "muse_discovery_unknown_schema" => "schema",
+    _ => "unavailable",
+  }
+}
+
+fn discovery_connection_error(error: &str) -> &'static str {
+  let fixed = match error {
+    "muse_discovery_needs_auth" => Some("muse_discovery_needs_auth"),
+    "muse_discovery_http_forbidden" => Some("muse_discovery_http_forbidden"),
+    "muse_discovery_http_rate_limit" => Some("muse_discovery_http_rate_limit"),
+    "muse_discovery_tls" => Some("muse_discovery_tls"),
+    "muse_discovery_ws_rejected" => Some("muse_discovery_ws_rejected"),
+    "muse_discovery_transport" => Some("muse_discovery_transport"),
+    "muse_discovery_ws_connect" => Some("muse_discovery_ws_connect"),
+    "muse_discovery_ws_timeout" => Some("muse_discovery_ws_timeout"),
+    "muse_discovery_ws_closed" => Some("muse_discovery_ws_closed"),
+    "muse_discovery_ws_protocol" => Some("muse_discovery_ws_protocol"),
+    "muse_discovery_http_timeout" => Some("muse_discovery_http_timeout"),
+    "muse_discovery_http_500" => Some("muse_discovery_http_500"),
+    "muse_discovery_http_502" => Some("muse_discovery_http_502"),
+    "muse_discovery_http_503" => Some("muse_discovery_http_503"),
+    "muse_discovery_http_504" => Some("muse_discovery_http_504"),
+    "muse_discovery_http_server" => Some("muse_discovery_http_server"),
+    "muse_discovery_http_error" => Some("muse_discovery_http_error"),
+    "muse_discovery_request_failed" => Some("muse_discovery_request_failed"),
+    _ => None,
+  };
+  if let Some(code) = fixed { return code; }
+  if error.contains("CVM") || error.contains("网页端证明") || error.contains("机密实例") {
+    "muse_discovery_web_required"
+  } else if error.contains("token") || error.contains("lease-vm") || error.contains("VM 暂未分配") || error.contains("VM 状态异常") {
+    "muse_discovery_gateway"
+  } else if error.contains("超时") {
+    "muse_discovery_connect_timeout"
+  } else if error.starts_with("Muse Noise 代理隧道") {
+    "muse_discovery_transport"
+  } else if error.starts_with("Muse Noise WS") {
+    "muse_discovery_ws_connect"
+  } else if error.starts_with("Noise ") || error.starts_with("Muse Noise Msg") {
+    "muse_discovery_secure_channel"
+  } else { "muse_discovery_connection" }
+}
+
+fn discovery_ws_failure(error: &tokio_tungstenite::tungstenite::Error) -> (&'static str, bool) {
+  use tokio_tungstenite::tungstenite::Error;
+  match error {
+    Error::Http(response) => {
+      let code = discovery_http_failure(response.status().as_u16()).unwrap_or("muse_discovery_ws_rejected");
+      (code, discovery_connection_retryable(code))
+    }
+    Error::Tls(_) => ("muse_discovery_tls", false),
+    Error::Io(_) if discovery_error_is_tls(error) => ("muse_discovery_tls", false),
+    Error::Io(_) => ("muse_discovery_transport", true),
+    Error::ConnectionClosed | Error::AlreadyClosed => ("muse_discovery_ws_closed", true),
+    Error::Protocol(tokio_tungstenite::tungstenite::error::ProtocolError::HandshakeIncomplete)
+      => ("muse_discovery_ws_closed", true),
+    _ => ("muse_discovery_ws_protocol", false),
+  }
+}
+
 pub(crate) async fn discover_pending_approvals(
   proxy_url: Option<&url::Url>, cookie_header: &str,
+  account_uuid: &str,
 ) -> Result<MuseApprovalDiscovery, String> {
   if cookie_header.trim().is_empty() { return Err("muse_discovery_needs_auth".into()); }
-  let client = build_protocol_http_client(proxy_url, 15)?;
-  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+  let client = build_protocol_http_client(proxy_url, 15).map_err(|_| "muse_discovery_proxy".to_string())?;
+  // Pending discovery must not run the interactive /vm/wake retry loop. The
+  // established lease/token flow still performs normal server authentication.
+  let connected = match tokio::time::timeout(Duration::from_secs(25),
+    connect_muse_noise_with_options(&client, proxy_url, cookie_header, false, false, Some(account_uuid)))
+    .await {
+      Ok(connected) => connected,
+      Err(_) => {
+        evict_muse_creds_cache(cookie_header, proxy_url);
+        return Err("muse_discovery_connect_timeout".into());
+      }
+    };
+  let mut conn = match connected {
     ProtocolOutcome::Ok(c) => c,
+    ProtocolOutcome::NeedsAuth(_) => {
+      evict_muse_creds_cache(cookie_header, proxy_url);
+      return Err("muse_discovery_needs_auth".into());
+    }
+    ProtocolOutcome::FallbackWebView(error) => {
+      // Do not retain credentials from a failed connection for the next idle
+      // check. The scheduler still enforces its normal failure backoff.
+      evict_muse_creds_cache(cookie_header, proxy_url);
+      return Err(discovery_connection_error(&error).into());
+    }
     _ => return Err("muse_discovery_unavailable".into()),
   };
   let (status, value) = conn.unary_json(
     SERVICE_SENTINEL, "GET", "/approvals", &[], Duration::from_secs(8),
-  ).await.map_err(|_| "muse_discovery_unavailable".to_string())?;
-  if !(200..300).contains(&status) { return Err("muse_discovery_http_error".into()); }
+  ).await.map_err(|error| if error.contains("超时") {
+    "muse_discovery_request_timeout".to_string()
+  } else { "muse_discovery_request_failed".to_string() })?;
+  if !(200..300).contains(&status) {
+    return Err(discovery_http_failure(status as u16).unwrap_or("muse_discovery_http_error").into());
+  }
   discovery_report(&value)
 }
 
@@ -9727,7 +10017,8 @@ fn discovery_report(value: &Value) -> Result<MuseApprovalDiscovery, String> {
   let mut recognized = false;
   let mut report = MuseApprovalDiscovery::default();
   for node in nodes {
-    if node.get("error").is_some_and(|e| !e.is_null()) || node.get("success") == Some(&Value::Bool(false)) {
+    if node.get("error").is_some_and(|e| !e.is_null()) || node.get("success") == Some(&Value::Bool(false))
+      || node.get("ok") == Some(&Value::Bool(false)) {
       return Err("muse_discovery_invalid_response".into());
     }
     let mut lists = Vec::new();
@@ -9757,6 +10048,85 @@ mod demand_discovery_tests {
   use super::*;
   fn discovery_has_pending(value: &Value) -> Result<bool, String> { discovery_report(value).map(|r| r.pending) }
   #[test]
+  fn discovery_retries_transient_ws_errors_without_retrying_auth_denial_or_limits() {
+    use tokio_tungstenite::tungstenite::{Error, http::Response};
+    for (status, code, retryable) in [
+      (401, "muse_discovery_needs_auth", false),
+      (403, "muse_discovery_http_forbidden", false),
+      (429, "muse_discovery_http_rate_limit", false),
+      (404, "muse_discovery_http_error", false),
+      (408, "muse_discovery_http_timeout", true),
+      (500, "muse_discovery_http_500", true),
+      (502, "muse_discovery_http_502", true),
+      (503, "muse_discovery_http_503", true),
+      (504, "muse_discovery_http_504", true),
+      (501, "muse_discovery_http_server", false),
+    ] {
+      let error = Error::Http(Response::builder().status(status).body(None).unwrap());
+      assert_eq!(discovery_ws_failure(&error), (code, retryable));
+      assert_eq!(discovery_connection_error(code), code);
+      assert_ne!(discovery_failure_code(code), "unavailable");
+    }
+    let error = Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "private detail"));
+    assert_eq!(discovery_ws_failure(&error), ("muse_discovery_transport", true));
+    let error = Error::Io(std::io::Error::other(rustls::Error::General("certificate rejected".into())));
+    assert_eq!(discovery_ws_failure(&error), ("muse_discovery_tls", false));
+    let error = Error::Protocol(tokio_tungstenite::tungstenite::error::ProtocolError::HandshakeIncomplete);
+    assert_eq!(discovery_ws_failure(&error), ("muse_discovery_ws_closed", true));
+    let error = Error::Protocol(tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake);
+    assert_eq!(discovery_ws_failure(&error), ("muse_discovery_ws_protocol", false));
+  }
+  #[test]
+  fn discovery_routes_preserve_tls_and_interactive_order() {
+    let gateway = "https://assigned.metaaivm.com/";
+    assert_eq!(muse_connection_ws_url(gateway, 0, false).as_str(), DEFAULT_MUSE_NOISE_WS);
+    assert_eq!(muse_connection_ws_url(gateway, 1, false).as_str(), DEFAULT_MUSE_NOISE_WS);
+    assert_eq!(muse_connection_ws_url(gateway, 0, true).as_str(), "wss://assigned.metaaivm.com/v1/noise");
+    assert_eq!(muse_connection_ws_url(gateway, 1, true).as_str(), DEFAULT_MUSE_NOISE_WS);
+    for invalid in ["http://assigned.metaaivm.com", "https://untrusted.invalid", "https://user:secret@assigned.metaaivm.com"] {
+      assert_eq!(muse_connection_ws_url(invalid, 1, false).as_str(), DEFAULT_MUSE_NOISE_WS);
+    }
+    for code in ["muse_discovery_needs_auth", "muse_discovery_http_forbidden", "muse_discovery_http_rate_limit", "muse_discovery_tls"] {
+      assert!(!discovery_connection_retryable(code));
+    }
+  }
+  #[tokio::test]
+  async fn discovery_http_has_no_hidden_retries_and_drops_response_secrets() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    for status in [401, 403, 429, 502, 503] {
+      let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let address = listener.local_addr().unwrap();
+      let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf).await.unwrap();
+        let body = "private-token=secret task=private";
+        let response = format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(150), listener.accept()).await.is_err(), "hidden credential HTTP retry");
+      });
+      let client = reqwest::Client::builder().no_proxy().build().unwrap();
+      let result = post_muse_gateway_json(&client, None, &format!("http://{address}"), "test=local", &serde_json::json!({}), 2, false).await;
+      assert_eq!(result.unwrap_err(), discovery_http_failure(status).unwrap());
+      server.await.unwrap();
+    }
+  }
+  #[test]
+  fn diagnostics_only_expose_fixed_codes_and_preserve_connection_stage() {
+    assert_eq!(discovery_failure_code("muse_discovery_needs_auth"), "auth");
+    assert_eq!(discovery_failure_code("muse_discovery_connect_timeout"), "connect_timeout");
+    assert_eq!(discovery_failure_code("HTTP 500 secret task cookie=value https://private.invalid"), "unavailable");
+    assert_eq!(discovery_connection_error("机密 VM (CVM) 需网页端证明，自动回退 WebView"), "muse_discovery_web_required");
+    assert_eq!(discovery_connection_error("Muse 获取 token 失败: private detail"), "muse_discovery_gateway");
+    assert_eq!(discovery_connection_error("Muse Noise WS 连接超时"), "muse_discovery_connect_timeout");
+    assert_eq!(discovery_connection_error("Muse Noise WS 连接失败: private-url"), "muse_discovery_ws_connect");
+    assert_eq!(discovery_connection_error("Muse Noise 代理隧道建立失败: private-host"), "muse_discovery_transport");
+    assert_eq!(discovery_connection_error("Muse Noise Msg2 读取失败: private-detail"), "muse_discovery_secure_channel");
+    assert_eq!(discovery_connection_error("untrusted server detail"), "muse_discovery_connection");
+  }
+  #[test]
   fn discovery_keeps_pending_identifiers_and_unknown_items_separate() {
     let r = discovery_report(&serde_json::json!({"data":{"approvals":[
       {"approval_id":"one","status":"pending"},
@@ -9773,7 +10143,9 @@ mod demand_discovery_tests {
       assert_eq!(discovery_has_pending(&value), Ok(false));
     }
     for value in [serde_json::json!({}), serde_json::json!(null),
-      serde_json::json!({"error":"offline"}), serde_json::json!({"success":false,"approvals":[]})] {
+      serde_json::json!({"error":"offline"}), serde_json::json!({"success":false,"approvals":[]}),
+      serde_json::json!({"ok":false,"approvals":[]}),
+      serde_json::json!({"result":{"ok":false,"items":[]}})] {
       assert!(discovery_has_pending(&value).is_err());
     }
     for value in [serde_json::json!([{}]), serde_json::json!({"approvals":[{"id":"one","status":"pending"}]}),

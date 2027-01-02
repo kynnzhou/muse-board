@@ -4,7 +4,7 @@ import WebKit
 
 let app = NSApplication.shared
 app.setActivationPolicy(.prohibited)
-let watcher = try String(contentsOfFile: "src-tauri/src/session_manager/muse_web_approval.js", encoding: .utf8)
+let watcher = try String(contentsOfFile: "src-tauri/src/session_manager/muse_web_approval.js", encoding: .utf8).replacingOccurrences(of: "__MUSE_DEFAULT_KEYWORDS__", with: try String(contentsOfFile: "src/muse-approval-keywords.json", encoding: .utf8))
 let stage = NSView(frame: NSRect(x: 0, y: 0, width: 1280, height: 900))
 let pending = """
 <!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'">

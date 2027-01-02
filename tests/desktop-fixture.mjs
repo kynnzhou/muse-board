@@ -193,6 +193,7 @@ export async function setupDesktop(page, session = false) {
                     "row-3": "submitted",
                   }[args.uuid],
                 args.uuid === "row-3" ? 2 : 0,
+                window.discoveryHealth,
               ];
             return args.uuid === "row-0" ? ["submitted", 2] : ["waiting", 0];
           }
@@ -205,6 +206,15 @@ export async function setupDesktop(page, session = false) {
               receive: false,
             };
             a.museAutoApproval[args.kind] = args.enabled;
+            state.stateVersion++;
+            return structuredClone(state);
+          }
+          if (cmd === "set_muse_approval_rules") {
+            (window.ruleWrites ??= []).push(args);
+            const account = accounts.find(account => account.uuid === args.uuid);
+            account.museAutoApproval ??= {simple:false,browser:false,web:false,receive:false};
+            account.museAutoApproval.mode = args.mode;
+            account.museAutoApproval.keywords = args.keywords;
             state.stateVersion++;
             return structuredClone(state);
           }

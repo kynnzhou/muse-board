@@ -10,6 +10,7 @@
     "allow-get-manager-state",
     "allow-get-board-state",
     "allow-set-muse-auto-approval",
+    "allow-set-muse-approval-rules",
     "allow-muse-review-status",
     "allow-mark-manager-ui-painted",
     "allow-select-provider",
